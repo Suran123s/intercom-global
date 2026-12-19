@@ -12,6 +12,7 @@ const {
   withLock,
   atomicWriteFile
 } = require('../core/mesh');
+const { validateCommandPolicy } = require('../core/command-policy');
 
 const MAX_PROCESSED_MESSAGE_IDS = 2000;
 const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
@@ -38,23 +39,35 @@ function trackProcessedId(processedSet, id) {
   processedSet.add(id);
 }
 
-function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.random().toString(36).substring(2, 8), command = 'powershell', cmdArgs = [], options = {}) {
+function startSessionBridge(agentName = 'cli-agent', sessionId = null, command = 'node', cmdArgs = [], options = {}) {
+  const validated = validateCommandPolicy(command, cmdArgs, {
+    shell: options && options.shell
+  });
+
+  const hasSession = typeof sessionId === 'string' && sessionId.trim().length > 0;
   const safeAgent = sanitizeName(agentName, 'cli-agent');
-  const safeSession = sanitizeName(sessionId, 's-' + Math.random().toString(36).substring(2, 8));
-  const fullAgentTag = `${safeAgent}#${safeSession}`;
+  const safeSession = hasSession ? sanitizeName(sessionId, '') : '';
+  const isScopedSession = Boolean(hasSession && safeSession);
+  const fullAgentTag = isScopedSession ? `${safeAgent}#${safeSession}` : safeAgent;
+  const discreteSessionTag = isScopedSession ? `${safeAgent}-${safeSession}` : safeAgent;
+  const claimBaseMailbox = Boolean(options && options.claimBaseMailbox) || !isScopedSession;
+  const discretePollTargets = isScopedSession
+    ? (claimBaseMailbox ? [fullAgentTag, discreteSessionTag, safeAgent] : [fullAgentTag, discreteSessionTag])
+    : [safeAgent];
+
   const meshDir = (options && options.meshDir) || getMeshDir();
   const inboxFile = getInboxFile(safeAgent, meshDir);
-  const sessionInboxFile = getInboxFile(`${safeAgent}#${safeSession}`, meshDir);
+  const sessionInboxFile = isScopedSession ? getInboxFile(fullAgentTag, meshDir) : inboxFile;
 
   console.log(`\n=============================================================`);
   console.log(`🚀 [GLOBAL INTERCOM SESSION BRIDGE ACTIVE]`);
   console.log(`👤 Agent Tag     : ${fullAgentTag.toUpperCase()}`);
-  console.log(`🆔 Session ID    : ${sessionId}`);
+  console.log(`🆔 Session ID    : ${isScopedSession ? sessionId : '(unscoped)'}`);
   console.log(`📁 Session Inbox : ${path.basename(sessionInboxFile)}`);
-  console.log(`▶️  Running CLI   : ${command} ${cmdArgs.join(' ')}`);
+  console.log(`▶️  Running CLI   : ${validated.command} ${validated.args.join(' ')}`);
   console.log(`=============================================================\n`);
 
-  const child = spawn(command, cmdArgs, {
+  const child = spawn(validated.command, validated.args, {
     stdio: ['pipe', process.stdout, process.stderr],
     shell: false
   });
@@ -113,8 +126,10 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
     try {
       // 0. Discrete Inbox Polling (Safe-Path Mesh)
-      for (const target of [fullAgentTag, safeAgent]) {
+      for (const target of discretePollTargets) {
         try {
+          const discreteDir = path.join(meshDir, 'inbox', target);
+          if (!fs.existsSync(discreteDir)) continue;
           const discreteMsgs = await readInbox(target, { meshDir });
           for (const msg of discreteMsgs) {
             if (!msg) continue;
@@ -140,15 +155,17 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       }
 
       // 1. Session specific legacy fallback
-      const sessionMessages = await checkInbox(sessionInboxFile, `legacy_inbox_${safeAgent}_${safeSession}`);
-      sessionMessages.forEach(msg => {
-        if (!msg) return;
-        if (msg.id && processedMessageIds.has(msg.id)) return;
-        if (msg.id) trackProcessedId(processedMessageIds, msg.id);
-        const sender = msg.sender || msg.from || 'UNKNOWN';
-        console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-        safeWriteStdin(msg.message || '');
-      });
+      if (isScopedSession) {
+        const sessionMessages = await checkInbox(sessionInboxFile, `legacy_inbox_${safeAgent}_${safeSession}`);
+        sessionMessages.forEach(msg => {
+          if (!msg) return;
+          if (msg.id && processedMessageIds.has(msg.id)) return;
+          if (msg.id) trackProcessedId(processedMessageIds, msg.id);
+          const sender = msg.sender || msg.from || 'UNKNOWN';
+          console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
+          safeWriteStdin(msg.message || '');
+        });
+      }
 
       // 2. Targeted general legacy fallback
       if (fs.existsSync(inboxFile)) {
@@ -165,17 +182,18 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
               const targetTo = typeof m.to === 'string' ? m.to.toLowerCase() : '';
               if (!targetTo) return;
 
-              if (targetTo === fullAgentTag || targetTo === agentLower || targetTo === safeAgent) {
-                if (targetTo === fullAgentTag || !targetTo.includes('#')) {
-                  if (!m.id || !processedMessageIds.has(m.id)) {
-                    if (m.id) trackProcessedId(processedMessageIds, m.id);
-                    const sender = m.sender || m.from || 'UNKNOWN';
-                    console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-                    safeWriteStdin(m.message || '');
-                  }
-                  m.read = true;
-                  modified = true;
+              const matchesScoped = targetTo === fullAgentTag;
+              const matchesBase = claimBaseMailbox && (targetTo === agentLower || targetTo === safeAgent) && !targetTo.includes('#');
+
+              if (matchesScoped || matchesBase) {
+                if (!m.id || !processedMessageIds.has(m.id)) {
+                  if (m.id) trackProcessedId(processedMessageIds, m.id);
+                  const sender = m.sender || m.from || 'UNKNOWN';
+                  console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
+                  safeWriteStdin(m.message || '');
                 }
+                m.read = true;
+                modified = true;
               }
             });
 
@@ -231,16 +249,26 @@ module.exports = { startSessionBridge, sanitizeName };
 if (require.main === module) {
   const args = process.argv.slice(2);
   let agent = 'cli-agent';
-  let sessionId = 's-' + Math.random().toString(36).substring(2, 8);
-  let cmdIndex = args.indexOf('--');
+  let sessionId = null;
+  let claimBaseMailbox = false;
+  const cmdIndex = args.indexOf('--');
+  const flagLimit = cmdIndex !== -1 ? cmdIndex : args.length;
 
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--agent' && args[i + 1]) agent = args[i + 1].toLowerCase();
-    if (args[i] === '--session' && args[i + 1]) sessionId = args[i + 1];
+  for (let i = 0; i < flagLimit; i++) {
+    if (args[i] === '--agent' && args[i + 1]) {
+      agent = args[i + 1].toLowerCase();
+      i++;
+    } else if (args[i] === '--session' && args[i + 1]) {
+      sessionId = args[i + 1];
+      i++;
+    } else if (args[i] === '--claim-base-mailbox') {
+      claimBaseMailbox = true;
+    }
   }
 
-  const commandArgs = cmdIndex !== -1 ? args.slice(cmdIndex + 1) : ['powershell'];
+  const commandArgs = cmdIndex !== -1 ? args.slice(cmdIndex + 1) : ['node'];
   startSessionBridge(agent, sessionId, commandArgs[0], commandArgs.slice(1), {
+    claimBaseMailbox,
     onClose: (code) => process.exit(code ?? 0),
     onError: () => process.exit(1)
   });

@@ -40,13 +40,14 @@ test('Improvement #22: session-bridge routes discrete inbox messages to child st
     stdout += d.toString();
     if (!injected && stdout.includes('GLOBAL INTERCOM SESSION BRIDGE ACTIVE')) {
       injected = true;
+      const discreteTag = `${agent}-${session}`;
       const envMsg = MessageEnvelope.create({
         sender: 'controller',
-        recipient: agent,
+        recipient: discreteTag,
         type: 'task_dispatch',
         payload: { message: 'execute-discrete-task' }
       });
-      await writeMessage(agent, envMsg);
+      await writeMessage(discreteTag, envMsg);
     }
   });
 

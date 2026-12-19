@@ -20,6 +20,12 @@ const OFFLINE_CACHE_TTL_MS = 5000;
 const MAX_URL_CACHE_ENTRIES = 64;
 const MAX_CONFIG_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB response cap
 
+const SAFE_MESSAGE_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
+const SAFE_ENVELOPE_FILENAME_REGEX = /^\d+_[a-zA-Z0-9._-]{1,128}\.json$/;
+const TOMBSTONE_FILE_NAME = '.acked.json';
+const TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const TOMBSTONE_MAX_ENTRIES = 10000;
+
 const configCache = new Map();
 const offlineCache = new Map();
 
@@ -237,14 +243,339 @@ function getDualMailboxDirs() {
 }
 
 /**
+ * Validates a message ID against a strict safe identifier pattern and rejects
+ * path separators, traversal tokens, and null bytes.
+ * @param {string} messageId
+ * @returns {string}
+ */
+function validateMessageId(messageId) {
+  if (typeof messageId !== 'string') {
+    throw new Error('Invalid message ID: must be a non-empty string');
+  }
+  if (
+    messageId.includes('\0') ||
+    messageId.includes('/') ||
+    messageId.includes('\\') ||
+    messageId.includes('..') ||
+    !SAFE_MESSAGE_ID_REGEX.test(messageId)
+  ) {
+    throw new Error(`Invalid message ID rejected: "${messageId.replace(/\0/g, '\\0')}"`);
+  }
+  return messageId;
+}
+
+/**
+ * Resolves a filename inside dir and asserts strict canonical directory containment.
+ * @param {string} dir
+ * @param {string} fileName
+ * @returns {string}
+ */
+function resolveContainedPath(dir, fileName) {
+  if (typeof fileName !== 'string' || !fileName || fileName.includes('\0')) {
+    throw new Error('Invalid envelope filename rejected');
+  }
+  const resolvedDir = path.resolve(dir);
+  const resolvedTarget = path.resolve(resolvedDir, fileName);
+  const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
+  if (!resolvedTarget.startsWith(dirPrefix)) {
+    throw new Error(`Path containment violation: "${fileName}" escapes "${resolvedDir}"`);
+  }
+  return resolvedTarget;
+}
+
+function isSafeEnvelopeFilename(fileName) {
+  return (
+    typeof fileName === 'string' &&
+    !fileName.includes('\0') &&
+    !fileName.includes('..') &&
+    !fileName.includes('/') &&
+    !fileName.includes('\\') &&
+    SAFE_ENVELOPE_FILENAME_REGEX.test(fileName)
+  );
+}
+
+function extractMessageIdFromFilename(fileName) {
+  if (typeof fileName !== 'string' || !fileName.endsWith('.json')) return null;
+  const sepIdx = fileName.indexOf('_');
+  if (sepIdx > 0 && /^\d+$/.test(fileName.slice(0, sepIdx))) {
+    return fileName.slice(sepIdx + 1, -5) || null;
+  }
+  return null;
+}
+
+function pruneTombstoneMap(map, options = {}) {
+  const now = typeof options.now === 'number' ? options.now : Date.now();
+  const ttlMs = typeof options.ttlMs === 'number' ? options.ttlMs : TOMBSTONE_TTL_MS;
+  const maxEntries = typeof options.maxEntries === 'number' ? options.maxEntries : TOMBSTONE_MAX_ENTRIES;
+
+  for (const [id, ackedAt] of map.entries()) {
+    if (typeof ackedAt !== 'number' || !Number.isFinite(ackedAt) || (now - ackedAt) > ttlMs) {
+      map.delete(id);
+    }
+  }
+
+  if (map.size > maxEntries) {
+    const sorted = Array.from(map.entries()).sort((a, b) => a[1] - b[1]);
+    const excess = sorted.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      map.delete(sorted[i][0]);
+    }
+  }
+
+  return map;
+}
+
+function parseTombstonePayload(raw, now = Date.now()) {
+  const map = new Map();
+  if (!raw) return map;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return map;
+  }
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (typeof item === 'string' && item) {
+        map.set(item, now);
+      } else if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+        const ts = typeof item.ackedAt === 'number' && Number.isFinite(item.ackedAt) ? item.ackedAt : now;
+        map.set(item.id, ts);
+      }
+    }
+  } else if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.entries)) {
+      for (const item of parsed.entries) {
+        if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+          const ts = typeof item.ackedAt === 'number' && Number.isFinite(item.ackedAt) ? item.ackedAt : now;
+          map.set(item.id, ts);
+        }
+      }
+    } else {
+      for (const [id, ts] of Object.entries(parsed)) {
+        if (id === 'version' || !id) continue;
+        if (typeof ts === 'number' && Number.isFinite(ts)) {
+          map.set(id, ts);
+        }
+      }
+    }
+  }
+
+  return map;
+}
+
+function serializeTombstoneMap(map) {
+  const entries = Array.from(map.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([id, ackedAt]) => ({ id, ackedAt }));
+  return JSON.stringify({ version: 1, entries }, null, 2);
+}
+
+function loadTombstonesSync(dir, options = {}) {
+  const tombstonePath = path.join(dir, TOMBSTONE_FILE_NAME);
+  if (!fs.existsSync(tombstonePath)) {
+    return new Map();
+  }
+  try {
+    const raw = retryNtfsOperationSync(() => fs.readFileSync(tombstonePath, 'utf8'));
+    const now = typeof options.now === 'number' ? options.now : Date.now();
+    return pruneTombstoneMap(parseTombstonePayload(raw, now), options);
+  } catch {
+    return new Map();
+  }
+}
+
+async function loadTombstones(dir, options = {}) {
+  const tombstonePath = path.join(dir, TOMBSTONE_FILE_NAME);
+  if (!fs.existsSync(tombstonePath)) {
+    return new Map();
+  }
+  try {
+    const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+    const now = typeof options.now === 'number' ? options.now : Date.now();
+    return pruneTombstoneMap(parseTombstonePayload(raw, now), options);
+  } catch {
+    return new Map();
+  }
+}
+
+function saveTombstonesSync(dir, map, options = {}) {
+  const pruned = pruneTombstoneMap(new Map(map), options);
+  const tombstonePath = resolveContainedPath(dir, TOMBSTONE_FILE_NAME);
+  atomicWriteFileSync(tombstonePath, serializeTombstoneMap(pruned));
+  return pruned;
+}
+
+async function saveTombstones(dir, map, options = {}) {
+  const pruned = pruneTombstoneMap(new Map(map), options);
+  const tombstonePath = resolveContainedPath(dir, TOMBSTONE_FILE_NAME);
+  await atomicWriteFile(tombstonePath, serializeTombstoneMap(pruned));
+  return pruned;
+}
+
+function getCandidateArchiveDirs(inboxDir) {
+  const resolvedInbox = path.resolve(inboxDir);
+  const agentName = path.basename(resolvedInbox);
+  const meshDir = path.resolve(resolvedInbox, '..', '..');
+  return {
+    agentName,
+    localArchiveDir: path.join(resolvedInbox, 'archive'),
+    meshArchiveRoot: path.join(meshDir, 'archive')
+  };
+}
+
+function collectArchivedIdsFromDirSync(dirPath, outSet) {
+  if (!fs.existsSync(dirPath)) return;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const extracted = extractMessageIdFromFilename(entry.name) || entry.name.slice(0, -5);
+      if (extracted) outSet.add(extracted);
+    }
+  } catch {}
+}
+
+function collectArchivedMessageIdsSync(inboxDir) {
+  const archivedIds = new Set();
+  const { agentName, localArchiveDir, meshArchiveRoot } = getCandidateArchiveDirs(inboxDir);
+
+  collectArchivedIdsFromDirSync(localArchiveDir, archivedIds);
+
+  if (fs.existsSync(meshArchiveRoot)) {
+    collectArchivedIdsFromDirSync(meshArchiveRoot, archivedIds);
+    collectArchivedIdsFromDirSync(path.join(meshArchiveRoot, agentName), archivedIds);
+    try {
+      const entries = fs.readdirSync(meshArchiveRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory() && entry.name !== agentName) {
+          collectArchivedIdsFromDirSync(path.join(meshArchiveRoot, entry.name, agentName), archivedIds);
+        }
+      }
+    } catch {}
+  }
+
+  return archivedIds;
+}
+
+async function collectArchivedIdsFromDir(dirPath, outSet) {
+  if (!fs.existsSync(dirPath)) return;
+  try {
+    const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const extracted = extractMessageIdFromFilename(entry.name) || entry.name.slice(0, -5);
+      if (extracted) outSet.add(extracted);
+    }
+  } catch {}
+}
+
+async function collectArchivedMessageIds(inboxDir) {
+  const archivedIds = new Set();
+  const { agentName, localArchiveDir, meshArchiveRoot } = getCandidateArchiveDirs(inboxDir);
+
+  await collectArchivedIdsFromDir(localArchiveDir, archivedIds);
+
+  if (fs.existsSync(meshArchiveRoot)) {
+    await collectArchivedIdsFromDir(meshArchiveRoot, archivedIds);
+    await collectArchivedIdsFromDir(path.join(meshArchiveRoot, agentName), archivedIds);
+    try {
+      const entries = await fs.promises.readdir(meshArchiveRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory() && entry.name !== agentName) {
+          await collectArchivedIdsFromDir(path.join(meshArchiveRoot, entry.name, agentName), archivedIds);
+        }
+      }
+    } catch {}
+  }
+
+  return archivedIds;
+}
+
+/**
+ * Acknowledges an Antigravity message across dual mailboxes by removing/archiving
+ * matching envelope files and appending a tombstone entry to `.acked.json`.
+ * @param {string} messageId
+ * @param {object} [options]
+ * @returns {Promise<{ acknowledged: boolean, messageId: string, removedPaths: string[] }>}
+ */
+async function ackAntigravityMessage(messageId, options = {}) {
+  const safeId = validateMessageId(messageId);
+  const dirs = getDualMailboxDirs();
+  const now = typeof options.now === 'number' ? options.now : Date.now();
+  const removedPaths = [];
+
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) {
+      try { await fs.promises.mkdir(dir, { recursive: true }); } catch {}
+    }
+
+    try {
+      const files = await fs.promises.readdir(dir);
+      for (const f of files) {
+        if (!isSafeEnvelopeFilename(f)) continue;
+        if (extractMessageIdFromFilename(f) !== safeId) continue;
+        const srcPath = resolveContainedPath(dir, f);
+        if (options.unlink === true) {
+          await retryNtfsOperation(async () => {
+            if (fs.existsSync(srcPath)) {
+              await fs.promises.unlink(srcPath);
+            }
+          });
+        } else {
+          const { agentName, meshArchiveRoot } = getCandidateArchiveDirs(dir);
+          const today = new Date(now).toISOString().slice(0, 10);
+          const archiveDir = path.join(meshArchiveRoot, today, agentName);
+          await fs.promises.mkdir(archiveDir, { recursive: true });
+          const destPath = resolveContainedPath(archiveDir, f);
+          await retryNtfsOperation(() => fs.promises.rename(srcPath, destPath));
+        }
+        removedPaths.push(srcPath);
+      }
+    } catch {}
+
+    try {
+      const map = await loadTombstones(dir, { now });
+      map.set(safeId, now);
+      await saveTombstones(dir, map, { now });
+    } catch {}
+  }
+
+  agInboxDirCache.clear();
+  return {
+    acknowledged: true,
+    messageId: safeId,
+    removedPaths
+  };
+}
+
+/**
  * Routes a message envelope into Antigravity's dual mailboxes and checks webview status
  * @param {object} messageData
  * @param {object} [options]
  * @returns {Promise<{ success: boolean, messageId: string, dualMailboxes: string[], csrfTokenPresent: boolean, webViewOnline: boolean }>}
  */
 async function routeMessageToAntigravity(messageData, options = {}) {
-  const messageId = messageData.id || crypto.randomUUID();
-  const epochMs = messageData.epochMs || Date.now();
+  if (!messageData || typeof messageData !== 'object') {
+    throw new Error('Invalid messageData: expected an object');
+  }
+
+  const rawId = messageData.id !== undefined && messageData.id !== null
+    ? messageData.id
+    : crypto.randomUUID();
+  const messageId = validateMessageId(rawId);
+
+  let epochMs;
+  if (messageData.epochMs !== undefined && messageData.epochMs !== null) {
+    if (typeof messageData.epochMs !== 'number' || !Number.isFinite(messageData.epochMs) || messageData.epochMs < 0) {
+      throw new Error('Invalid epochMs: must be a non-negative finite number');
+    }
+    epochMs = Math.floor(messageData.epochMs);
+  } else {
+    epochMs = Date.now();
+  }
+
   const timestamp = messageData.timestamp || new Date().toISOString();
 
   // 1. Check Antigravity webview connectivity & CSRF token
@@ -273,8 +604,8 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   // 2. Deliver to Dual Mailboxes (User home/configured mesh & Workspace)
   const targetDirs = getDualMailboxDirs();
   for (const dir of targetDirs) {
+    const finalPath = resolveContainedPath(dir, fileName);
     try {
-      const finalPath = path.join(dir, fileName);
       await atomicWriteFile(finalPath, serialized);
       agInboxDirCache.delete(dir);
       writtenPaths.push(finalPath);
@@ -395,6 +726,7 @@ async function syncDualMailboxes(options = {}) {
     syncedCount: 0,
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
+    prunedStale: 0,
     files: []
   };
 
@@ -403,6 +735,7 @@ async function syncDualMailboxes(options = {}) {
   }
 
   const [globalDir, workspaceDir] = dirs;
+  const now = typeof options.now === 'number' ? options.now : Date.now();
 
   if (!fs.existsSync(globalDir)) {
     try { await fs.promises.mkdir(globalDir, { recursive: true }); } catch {}
@@ -416,22 +749,56 @@ async function syncDualMailboxes(options = {}) {
 
   try {
     const gList = await fs.promises.readdir(globalDir);
-    globalFiles = gList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    globalFiles = gList.filter(isSafeEnvelopeFilename);
   } catch {}
 
   try {
     const wList = await fs.promises.readdir(workspaceDir);
-    workspaceFiles = wList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    workspaceFiles = wList.filter(isSafeEnvelopeFilename);
   } catch {}
+
+  // Load tombstones and archived message IDs from both peers
+  const [globalTombstones, workspaceTombstones, globalArchived, workspaceArchived] = await Promise.all([
+    loadTombstones(globalDir, { now }),
+    loadTombstones(workspaceDir, { now }),
+    collectArchivedMessageIds(globalDir),
+    collectArchivedMessageIds(workspaceDir)
+  ]);
+
+  const mergedTombstones = new Map();
+  for (const [id, ts] of globalTombstones.entries()) {
+    mergedTombstones.set(id, ts);
+  }
+  for (const [id, ts] of workspaceTombstones.entries()) {
+    const prev = mergedTombstones.get(id);
+    if (prev === undefined || ts > prev) mergedTombstones.set(id, ts);
+  }
+  for (const id of globalArchived) {
+    if (!mergedTombstones.has(id)) mergedTombstones.set(id, now);
+  }
+  for (const id of workspaceArchived) {
+    if (!mergedTombstones.has(id)) mergedTombstones.set(id, now);
+  }
+  pruneTombstoneMap(mergedTombstones, { now });
 
   const gSet = new Set(globalFiles);
   const wSet = new Set(workspaceFiles);
 
-  // 1. Copy files in globalDir missing from workspaceDir
+  // 1. Process files in globalDir (delete if tombstoned/archived, else copy missing to workspaceDir)
   for (const f of globalFiles) {
+    const msgId = extractMessageIdFromFilename(f);
+    const src = resolveContainedPath(globalDir, f);
+    if (msgId && mergedTombstones.has(msgId)) {
+      try {
+        await retryNtfsOperation(async () => {
+          if (fs.existsSync(src)) await fs.promises.unlink(src);
+        });
+        report.prunedStale++;
+      } catch {}
+      continue;
+    }
     if (!wSet.has(f)) {
-      const src = path.join(globalDir, f);
-      const dst = path.join(workspaceDir, f);
+      const dst = resolveContainedPath(workspaceDir, f);
       try {
         const content = await retryNtfsOperation(() => fs.promises.readFile(src, 'utf8'));
         await atomicWriteFile(dst, content);
@@ -442,11 +809,21 @@ async function syncDualMailboxes(options = {}) {
     }
   }
 
-  // 2. Copy files in workspaceDir missing from globalDir
+  // 2. Process files in workspaceDir (delete if tombstoned/archived, else copy missing to globalDir)
   for (const f of workspaceFiles) {
+    const msgId = extractMessageIdFromFilename(f);
+    const src = resolveContainedPath(workspaceDir, f);
+    if (msgId && mergedTombstones.has(msgId)) {
+      try {
+        await retryNtfsOperation(async () => {
+          if (fs.existsSync(src)) await fs.promises.unlink(src);
+        });
+        report.prunedStale++;
+      } catch {}
+      continue;
+    }
     if (!gSet.has(f)) {
-      const src = path.join(workspaceDir, f);
-      const dst = path.join(globalDir, f);
+      const dst = resolveContainedPath(globalDir, f);
       try {
         const content = await retryNtfsOperation(() => fs.promises.readFile(src, 'utf8'));
         await atomicWriteFile(dst, content);
@@ -457,7 +834,17 @@ async function syncDualMailboxes(options = {}) {
     }
   }
 
-  if (report.syncedCount > 0) {
+  // Persist merged bounded tombstone log to both peers if any tombstones exist and changed
+  if (mergedTombstones.size > 0) {
+    if (mergedTombstones.size !== globalTombstones.size || report.prunedStale > 0) {
+      try { await saveTombstones(globalDir, mergedTombstones, { now }); } catch {}
+    }
+    if (mergedTombstones.size !== workspaceTombstones.size || report.prunedStale > 0) {
+      try { await saveTombstones(workspaceDir, mergedTombstones, { now }); } catch {}
+    }
+  }
+
+  if (report.syncedCount > 0 || report.prunedStale > 0) {
     agInboxDirCache.clear();
   }
 
@@ -473,11 +860,13 @@ function syncDualMailboxesSync(options = {}) {
     syncedCount: 0,
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
+    prunedStale: 0,
     files: []
   };
 
   if (dirs.length < 2) return report;
   const [globalDir, workspaceDir] = dirs;
+  const now = typeof options.now === 'number' ? options.now : Date.now();
 
   if (!fs.existsSync(globalDir)) {
     try { fs.mkdirSync(globalDir, { recursive: true }); } catch {}
@@ -490,19 +879,50 @@ function syncDualMailboxesSync(options = {}) {
   let workspaceFiles = [];
 
   try {
-    globalFiles = fs.readdirSync(globalDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    globalFiles = fs.readdirSync(globalDir).filter(isSafeEnvelopeFilename);
   } catch {}
   try {
-    workspaceFiles = fs.readdirSync(workspaceDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    workspaceFiles = fs.readdirSync(workspaceDir).filter(isSafeEnvelopeFilename);
   } catch {}
+
+  const globalTombstones = loadTombstonesSync(globalDir, { now });
+  const workspaceTombstones = loadTombstonesSync(workspaceDir, { now });
+  const globalArchived = collectArchivedMessageIdsSync(globalDir);
+  const workspaceArchived = collectArchivedMessageIdsSync(workspaceDir);
+
+  const mergedTombstones = new Map();
+  for (const [id, ts] of globalTombstones.entries()) {
+    mergedTombstones.set(id, ts);
+  }
+  for (const [id, ts] of workspaceTombstones.entries()) {
+    const prev = mergedTombstones.get(id);
+    if (prev === undefined || ts > prev) mergedTombstones.set(id, ts);
+  }
+  for (const id of globalArchived) {
+    if (!mergedTombstones.has(id)) mergedTombstones.set(id, now);
+  }
+  for (const id of workspaceArchived) {
+    if (!mergedTombstones.has(id)) mergedTombstones.set(id, now);
+  }
+  pruneTombstoneMap(mergedTombstones, { now });
 
   const gSet = new Set(globalFiles);
   const wSet = new Set(workspaceFiles);
 
   for (const f of globalFiles) {
+    const msgId = extractMessageIdFromFilename(f);
+    const src = resolveContainedPath(globalDir, f);
+    if (msgId && mergedTombstones.has(msgId)) {
+      try {
+        retryNtfsOperationSync(() => {
+          if (fs.existsSync(src)) fs.unlinkSync(src);
+        });
+        report.prunedStale++;
+      } catch {}
+      continue;
+    }
     if (!wSet.has(f)) {
-      const src = path.join(globalDir, f);
-      const dst = path.join(workspaceDir, f);
+      const dst = resolveContainedPath(workspaceDir, f);
       try {
         const content = retryNtfsOperationSync(() => fs.readFileSync(src, 'utf8'));
         atomicWriteFileSync(dst, content);
@@ -514,9 +934,19 @@ function syncDualMailboxesSync(options = {}) {
   }
 
   for (const f of workspaceFiles) {
+    const msgId = extractMessageIdFromFilename(f);
+    const src = resolveContainedPath(workspaceDir, f);
+    if (msgId && mergedTombstones.has(msgId)) {
+      try {
+        retryNtfsOperationSync(() => {
+          if (fs.existsSync(src)) fs.unlinkSync(src);
+        });
+        report.prunedStale++;
+      } catch {}
+      continue;
+    }
     if (!gSet.has(f)) {
-      const src = path.join(workspaceDir, f);
-      const dst = path.join(globalDir, f);
+      const dst = resolveContainedPath(globalDir, f);
       try {
         const content = retryNtfsOperationSync(() => fs.readFileSync(src, 'utf8'));
         atomicWriteFileSync(dst, content);
@@ -527,7 +957,16 @@ function syncDualMailboxesSync(options = {}) {
     }
   }
 
-  if (report.syncedCount > 0) {
+  if (mergedTombstones.size > 0) {
+    if (mergedTombstones.size !== globalTombstones.size || report.prunedStale > 0) {
+      try { saveTombstonesSync(globalDir, mergedTombstones, { now }); } catch {}
+    }
+    if (mergedTombstones.size !== workspaceTombstones.size || report.prunedStale > 0) {
+      try { saveTombstonesSync(workspaceDir, mergedTombstones, { now }); } catch {}
+    }
+  }
+
+  if (report.syncedCount > 0 || report.prunedStale > 0) {
     agInboxDirCache.clear();
   }
 
@@ -566,5 +1005,14 @@ module.exports = {
   syncDualMailboxes,
   syncDualMailboxesSync,
   startAutoSyncDaemon,
+  ackAntigravityMessage,
+  validateMessageId,
+  resolveContainedPath,
+  loadTombstonesSync,
+  saveTombstonesSync,
+  pruneTombstoneMap,
+  TOMBSTONE_FILE_NAME,
+  TOMBSTONE_TTL_MS,
+  TOMBSTONE_MAX_ENTRIES,
   ANTIGRAVITY_DEFAULT_URL
 };

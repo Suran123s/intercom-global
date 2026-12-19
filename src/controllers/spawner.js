@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { tryAutoSpawnPiBroker } = require('../bridges/pi-intercom');
 const { getMeshDir } = require('../config');
+const { validateCommandPolicy, assertSafeConfigFile } = require('../core/command-policy');
 
 const UNSAFE_CMD_ARG_REGEX = /[\r\n\0&|;<>^%!]/;
 
@@ -38,6 +39,7 @@ function getProfiles() {
   let custom = {};
   const configFile = getConfigFile();
   if (fs.existsSync(configFile)) {
+    assertSafeConfigFile(configFile);
     try {
       custom = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     } catch {}
@@ -54,13 +56,17 @@ async function isEndpointReady(url, timeoutMs = 1000) {
   }
 }
 
-function resolveCommandInvocation(command, args) {
-  const safeArgs = Array.isArray(args) ? args.map(String) : [];
-  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(command || ''));
+function resolveCommandInvocation(command, args, spawnOptions = {}) {
+  const validated = validateCommandPolicy(command, args, {
+    shell: spawnOptions && spawnOptions.shell
+  });
+  const safeCommand = validated.command;
+  const safeArgs = validated.args;
+  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(safeCommand);
 
   if (isWinBatch) {
-    if (UNSAFE_CMD_ARG_REGEX.test(String(command))) {
-      throw new Error(`Unsafe batch command rejected: ${command}`);
+    if (UNSAFE_CMD_ARG_REGEX.test(safeCommand)) {
+      throw new Error(`Unsafe batch command rejected: ${safeCommand}`);
     }
     for (const arg of safeArgs) {
       if (UNSAFE_CMD_ARG_REGEX.test(arg)) {
@@ -69,18 +75,18 @@ function resolveCommandInvocation(command, args) {
     }
     return {
       file: process.env.ComSpec || 'cmd.exe',
-      spawnArgs: ['/d', '/c', command, ...safeArgs]
+      spawnArgs: ['/d', '/c', safeCommand, ...safeArgs]
     };
   }
 
   return {
-    file: command,
+    file: safeCommand,
     spawnArgs: safeArgs
   };
 }
 
 async function launchChild(command, args, spawnOptions) {
-  const { file, spawnArgs } = resolveCommandInvocation(command, args);
+  const { file, spawnArgs } = resolveCommandInvocation(command, args, spawnOptions);
   let spawnError = null;
 
   const child = cp.spawn(file, spawnArgs, {
@@ -108,7 +114,12 @@ async function spawnAgent(agentName, options = {}) {
   }
 
   const clean = agentName.toLowerCase().trim();
-  const profiles = getProfiles();
+  let profiles;
+  try {
+    profiles = getProfiles();
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
   const profile = profiles[clean];
 
   if (!profile) {
@@ -126,8 +137,9 @@ async function spawnAgent(agentName, options = {}) {
     return { success: true, message: `${profile.name} is already online`, alreadyRunning: true, port: profile.port };
   }
 
-  const args = Array.isArray(profile.args) ? profile.args : [];
-  console.log(`🚀 [AUTO-SPAWN] Launching agent process: "${profile.name}" (${profile.command} ${args.join(' ')})...`);
+  const args = profile.args === undefined ? [] : profile.args;
+  const formattedArgs = Array.isArray(args) ? args.join(' ') : String(args);
+  console.log(`🚀 [AUTO-SPAWN] Launching agent process: "${profile.name}" (${profile.command} ${formattedArgs})...`);
 
   const spawnOptions = {
     detached: true,

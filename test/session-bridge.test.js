@@ -82,6 +82,7 @@ test('session-bridge CLI spawns command and routes inbox messages to child stdin
     path.join(__dirname, '../src/bridges/session-bridge.js'),
     '--agent', agent,
     '--session', session,
+    '--claim-base-mailbox',
     '--',
     'node', helperScript
   ], { env });
