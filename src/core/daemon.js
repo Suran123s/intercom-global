@@ -2,7 +2,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { getPort, getMeshDir } = require('../config');
+const { getPort, getMeshDir, getAuthTokenPath, loadAuthToken, ensureAuthToken, getAuthHeaders } = require('../config');
 const { MessageEnvelope } = require('./message');
 const { writeMessage, writeMessageSync, readInbox, validateAgentName } = require('./mesh');
 const { listActiveAgents } = require('./registry');
@@ -34,6 +34,8 @@ class IntercomDaemon {
     this.sseClients = new Map(); // agentName -> Set<http.ServerResponse>
     this.pidFile = getDefaultPidPath();
     this.heartbeatTimer = null;
+    this.authToken = options.authToken || null;
+    this._writeMessage = typeof options.writeMessage === 'function' ? options.writeMessage : writeMessage;
   }
 
   /**
@@ -43,6 +45,10 @@ class IntercomDaemon {
   async start() {
     if (this.server) {
       return this.server;
+    }
+
+    if (!this.authToken) {
+      this.authToken = ensureAuthToken();
     }
 
     return new Promise((resolve, reject) => {
@@ -163,6 +169,8 @@ class IntercomDaemon {
     return handleRequest(req, res, {
       AUTO_REPLY_ENABLED: false,
       sseClients: new Set(),
+      port: this.port,
+      authToken: this.authToken || ensureAuthToken(),
       getHealth: () => ({
         status: 'ONLINE',
         pid: process.pid,
@@ -235,9 +243,20 @@ class IntercomDaemon {
     }
 
     const recipient = envelope.recipient;
-    const clientSet = this.sseClients.get(recipient);
 
-    // Fast-Path: In-memory live delivery if recipient has active SSE stream
+    // Persist durably to the discrete file-mesh BEFORE Fast-Path SSE fanout
+    let writeResult;
+    try {
+      writeResult = await this._writeMessage(recipient, envelope);
+    } catch (err) {
+      if (err && err.name !== 'SecurityError' && !Number.isInteger(err.statusCode)) {
+        err.statusCode = 500;
+      }
+      throw err;
+    }
+
+    // Fast-Path: In-memory live delivery only after durable persistence succeeds
+    const clientSet = this.sseClients.get(recipient);
     let deliveredCount = 0;
     if (clientSet && clientSet.size > 0) {
       const ssePacket = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
@@ -247,9 +266,6 @@ class IntercomDaemon {
         }
       }
     }
-
-    // Always persist durably to the discrete file-mesh even on Fast-Path SSE delivery
-    const writeResult = await writeMessage(recipient, envelope);
 
     if (deliveredCount > 0) {
       return {
@@ -359,9 +375,15 @@ class IntercomDaemon {
 
     // Delegate to interrupter module for full 3-tier execution (prevent recursive HTTP loop)
     const interrupter = require('./interrupter');
+    const reqOptions = body.options && typeof body.options === 'object' ? body.options : {};
+    const hasStream = Boolean(reqOptions.stream && !reqOptions.stream.destroyed);
+    const effectiveMode = (reqOptions.mode === 'jsonrpc' && !hasStream)
+      ? 'auto'
+      : (reqOptions.mode || 'mesh');
     const interruptResult = await interrupter.interruptAgent(cleanAgent, reason, {
-      mode: 'mesh',
-      ...(body.options || {}),
+      ...reqOptions,
+      mode: effectiveMode,
+      fallbackToMesh: true,
       skipHttp: true
     });
 
@@ -479,6 +501,7 @@ function requestHttpShutdown(port, timeoutMs = 1500) {
       port,
       path: '/api/intercom/shutdown',
       method: 'POST',
+      headers: getAuthHeaders(),
       timeout: timeoutMs
     }, (res) => {
       res.resume();
@@ -575,5 +598,8 @@ module.exports = {
   IntercomDaemon,
   startDaemon,
   stopDaemon,
-  getDaemonStatus
+  getDaemonStatus,
+  getAuthTokenPath,
+  loadAuthToken,
+  ensureAuthToken
 };

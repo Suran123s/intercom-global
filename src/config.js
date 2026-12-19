@@ -2,6 +2,7 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const crypto = require('crypto');
 
 const USER_HOME = os.homedir();
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -73,11 +74,58 @@ function getBrokerConnectTarget() {
   return path.join(intercomDir, 'broker.sock');
 }
 
+function getAuthTokenPath(meshDir = getMeshDir()) {
+  return path.join(meshDir, 'daemon.token');
+}
+
+function loadAuthToken(meshDir = getMeshDir()) {
+  const envToken = process.env.INTERCOM_AUTH_TOKEN && process.env.INTERCOM_AUTH_TOKEN.trim();
+  if (envToken) {
+    return envToken;
+  }
+  const tokenPath = getAuthTokenPath(meshDir);
+  try {
+    if (fs.existsSync(tokenPath)) {
+      const fileToken = fs.readFileSync(tokenPath, 'utf8').trim();
+      if (fileToken) return fileToken;
+    }
+  } catch {}
+  return null;
+}
+
+function ensureAuthToken(meshDir = getMeshDir()) {
+  const existing = loadAuthToken(meshDir);
+  if (existing) {
+    return existing;
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenPath = getAuthTokenPath(meshDir);
+  fs.mkdirSync(meshDir, { recursive: true });
+  fs.writeFileSync(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tokenPath, 0o600);
+  } catch {}
+  return token;
+}
+
+function getAuthHeaders(extraHeaders = {}, meshDir = getMeshDir()) {
+  const token = loadAuthToken(meshDir);
+  if (!token) return { ...extraHeaders };
+  return {
+    ...extraHeaders,
+    Authorization: `Bearer ${token}`
+  };
+}
+
 module.exports = {
   USER_HOME,
   ROOT_DIR,
   getMeshDir,
   getPort,
+  getAuthTokenPath,
+  loadAuthToken,
+  ensureAuthToken,
+  getAuthHeaders,
   getAgentDirPath,
   getBrokerConnectTarget,
   get MESH_DIR() {

@@ -1,6 +1,6 @@
 // src/controllers/autowake.js - Universal Multi-Agent Auto-Wake & Interrupt Controller
 const net = require('net');
-const { getBrokerConnectTarget, getPort } = require('../config');
+const { getBrokerConnectTarget, getPort, getAuthHeaders } = require('../config');
 const { validateAgentName, sanitizeAgentName, writeMessageSync, listActiveMailboxes } = require('../core/mesh');
 const { MessageEnvelope } = require('../core/message');
 const piIntercom = require('../bridges/pi-intercom');
@@ -346,7 +346,10 @@ async function diagnoseMesh() {
     .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
 
   // 4. Global Intercom Daemon
-  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, { signal: AbortSignal.timeout(1000) })
+  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, {
+    headers: getAuthHeaders(),
+    signal: AbortSignal.timeout(1000)
+  })
     .then(async res => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const card = await res.json();

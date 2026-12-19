@@ -4,7 +4,7 @@
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { getMeshDir } = require('../config');
+const { getMeshDir, loadAuthToken } = require('../config');
 
 const BIN_FILE = path.join(__dirname, '../../bin/intercom.js');
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -96,7 +96,9 @@ function probeHealthSync(port) {
 function sendGracefulShutdownSync(port) {
   if (!port || !Number.isInteger(Number(port))) return false;
   try {
-    const script = `const h=require('http');const r=h.request({hostname:'127.0.0.1',port:${Number(port)},path:'/api/intercom/shutdown',method:'POST',timeout:800},res=>{res.resume();process.exit(res.statusCode>=200&&res.statusCode<300?0:1)});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1);});r.end();`;
+    const token = loadAuthToken();
+    const headersJson = JSON.stringify(token ? { Authorization: `Bearer ${token}` } : {});
+    const script = `const h=require('http');const r=h.request({hostname:'127.0.0.1',port:${Number(port)},path:'/api/intercom/shutdown',method:'POST',headers:${headersJson},timeout:800},res=>{res.resume();process.exit(res.statusCode>=200&&res.statusCode<300?0:1)});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1);});r.end();`;
     execFileSync(process.execPath, ['-e', script], { timeout: 1200, stdio: 'ignore', windowsHide: true });
     return true;
   } catch {

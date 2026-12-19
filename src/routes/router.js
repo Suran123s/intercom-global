@@ -1,5 +1,6 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
-const { getPort } = require('../config');
+const crypto = require('crypto');
+const { getPort, ensureAuthToken } = require('../config');
 const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
 const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
@@ -8,36 +9,108 @@ const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB strict cap
 const BODY_TIMEOUT_MS = 10000;
 
-function setCorsHeaders(req, res) {
-  const requestOrigin = req.headers ? req.headers.origin : null;
-  const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.INTERCOM_ALLOWED_ORIGINS;
+function setSecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+}
 
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+function getAllowedOrigins() {
+  const configured = process.env.ALLOWED_ORIGINS || process.env.INTERCOM_ALLOWED_ORIGINS || '';
+  return configured
+    .split(',')
+    .map(o => o.trim())
+    .filter(o => Boolean(o) && o !== '*' && o.toLowerCase() !== 'null');
+}
+
+function validateHostHeader(req, expectedPort) {
+  const rawHost = req.headers && typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (!rawHost) {
+    return { allowed: false, reason: 'Forbidden: missing Host header' };
+  }
+  const port = Number(expectedPort) || getPort();
+  const allowedHosts = new Set([
+    `127.0.0.1:${port}`,
+    `localhost:${port}`,
+    `[::1]:${port}`
+  ]);
+  if (!allowedHosts.has(rawHost)) {
+    return { allowed: false, reason: 'Forbidden: invalid Host header' };
+  }
+  return { allowed: true, host: rawHost };
+}
+
+function setCorsHeaders(req, res) {
+  const requestOrigin = req.headers && typeof req.headers.origin === 'string'
+    ? req.headers.origin.trim()
+    : null;
+
   res.setHeader('Vary', 'Origin');
 
-  if (configuredOrigins) {
-    if (configuredOrigins === '*') {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      return;
-    }
-
-    const allowedList = configuredOrigins.split(',').map(o => o.trim()).filter(Boolean);
-    if (requestOrigin && allowedList.includes(requestOrigin)) {
-      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
-    }
-  } else if (requestOrigin) {
-    try {
-      if (requestOrigin === 'null') {
-        res.setHeader('Access-Control-Allow-Origin', 'null');
-      } else {
-        const originUrl = new URL(requestOrigin);
-        if (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1' || originUrl.hostname === '[::1]') {
-          res.setHeader('Access-Control-Allow-Origin', requestOrigin);
-        }
-      }
-    } catch {}
+  if (!requestOrigin) {
+    return { allowed: true };
   }
+
+  // Strictly reject Origin: null (sandboxed iframes / file:// / data: origins)
+  if (requestOrigin.toLowerCase() === 'null') {
+    return { allowed: false, reason: 'Forbidden: null Origin is not allowed' };
+  }
+
+  const allowedList = getAllowedOrigins();
+  if (!allowedList.includes(requestOrigin)) {
+    return { allowed: false, reason: 'Forbidden: Origin not allowed' };
+  }
+
+  res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  return { allowed: true };
+}
+
+function timingSafeTokenMatch(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !provided || !expected) {
+    return false;
+  }
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function isHealthRoute(method, pathname) {
+  return method === 'GET' && (pathname === '/health' || pathname === '/api/intercom/health');
+}
+
+function isSseRoute(method, pathname) {
+  return method === 'GET' && (pathname === '/api/intercom/events' || pathname === '/api/intercom/stream');
+}
+
+function isQueryTokenAllowed(ctx) {
+  if (ctx && ctx.allowQueryToken === true) return true;
+  const envVal = String(process.env.INTERCOM_ALLOW_QUERY_TOKEN || '').trim().toLowerCase();
+  return envVal === '1' || envVal === 'true';
+}
+
+function authenticateRequest(req, parsedUrl, method, expectedToken, ctx = {}) {
+  const authHeader = req.headers && typeof req.headers.authorization === 'string'
+    ? req.headers.authorization.trim()
+    : '';
+
+  let providedToken = null;
+  if (authHeader) {
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    if (match) {
+      providedToken = match[1];
+    }
+  } else if (isSseRoute(method, parsedUrl.pathname) && isQueryTokenAllowed(ctx)) {
+    const queryToken = parsedUrl.searchParams.get('token');
+    if (queryToken) {
+      providedToken = queryToken.trim();
+    }
+  }
+
+  return timingSafeTokenMatch(providedToken, expectedToken);
 }
 
 function sendError(res, err, statusCode = 400) {
@@ -414,9 +487,15 @@ async function handleInterrupt(req, res, ctx) {
     const reason = body.reason || 'User requested immediate interruption';
     const cleanAgent = validateAgentName(agent);
     const interrupter = require('../core/interrupter');
+    const reqOptions = body.options && typeof body.options === 'object' ? body.options : {};
+    const hasStream = Boolean(reqOptions.stream && !reqOptions.stream.destroyed);
+    const effectiveMode = (reqOptions.mode === 'jsonrpc' && !hasStream)
+      ? 'auto'
+      : (reqOptions.mode || 'mesh');
     const details = await interrupter.interruptAgent(cleanAgent, reason, {
-      mode: 'mesh',
-      ...(body.options || {}),
+      ...reqOptions,
+      mode: effectiveMode,
+      fallbackToMesh: true,
       skipHttp: true
     });
     return sendJson(res, 200, { status: 'INTERRUPTED', fastPathSseNotified: false, details });
@@ -548,7 +627,18 @@ const routes = [
 ];
 
 function handleRequest(req, res, ctx = {}) {
-  setCorsHeaders(req, res);
+  setSecurityHeaders(res);
+
+  const expectedPort = ctx.port || (req.socket && req.socket.localPort) || getPort();
+  const hostCheck = validateHostHeader(req, expectedPort);
+  if (!hostCheck.allowed) {
+    return sendError(res, hostCheck.reason, 403);
+  }
+
+  const corsCheck = setCorsHeaders(req, res);
+  if (!corsCheck.allowed) {
+    return sendError(res, corsCheck.reason, 403);
+  }
 
   const method = (req.method || 'GET').toUpperCase();
   if (method === 'OPTIONS') {
@@ -556,12 +646,20 @@ function handleRequest(req, res, ctx = {}) {
     return res.end();
   }
 
-  const host = req.headers && req.headers.host ? `http://${req.headers.host}` : `http://127.0.0.1:${getPort()}`;
+  const host = `http://${hostCheck.host}`;
   let parsedUrl;
   try {
     parsedUrl = new URL(req.url || '/', host);
   } catch {
     return sendError(res, 'Invalid request URL', 400);
+  }
+
+  if (!isHealthRoute(method, parsedUrl.pathname)) {
+    const expectedToken = ctx.authToken || ensureAuthToken();
+    if (!authenticateRequest(req, parsedUrl, method, expectedToken, ctx)) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return sendError(res, 'Unauthorized: valid Bearer token required', 401);
+    }
   }
 
   const routeContext = {
@@ -591,7 +689,10 @@ function handleRequest(req, res, ctx = {}) {
 }
 
 module.exports = {
+  setSecurityHeaders,
+  validateHostHeader,
   setCorsHeaders,
+  authenticateRequest,
   sendError,
   sendJson,
   parseJsonBody,

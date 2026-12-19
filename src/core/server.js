@@ -1,5 +1,6 @@
 // src/core/server.js - HTTP Intercom Daemon (Silent, No Audio, No Unsolicited Prompts)
 const http = require('http');
+const { getPort, ensureAuthToken } = require('../config');
 const { writeMessageSync, migrateLegacyMailboxSync } = require('./mesh');
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
@@ -62,7 +63,8 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
   return msgObj;
 }
 
-function createServer() {
+function createServer(options = {}) {
+  const authToken = options.authToken || ensureAuthToken();
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
     for (const client of sseClients) {
@@ -86,13 +88,19 @@ function createServer() {
   }
 
   const server = http.createServer((req, res) => {
+    const addr = server.address();
+    const port = (addr && typeof addr === 'object' && addr.port) ? addr.port : getPort();
     handleRequest(req, res, {
       dispatchMessage,
       broadcastEvent,
       sseClients,
-      AUTO_REPLY_ENABLED
+      AUTO_REPLY_ENABLED,
+      authToken,
+      port
     });
   });
+
+  server.authToken = authToken;
 
   server.on('close', () => {
     clearInterval(heartbeatTimer);
