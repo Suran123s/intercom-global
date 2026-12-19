@@ -23,6 +23,7 @@ const {
   listActiveAgents
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
+const { getAuthHeaders } = require('../core/auth');
 const { getPort, getMeshDir } = require('../config');
 
 const MCP_TOOLS = [
@@ -222,9 +223,13 @@ function startMcpServer() {
 
         // Fast-Path attempt via daemon with strict timeout
         try {
-          const res = await fetch(`http://127.0.0.1:${getPort()}/api/intercom/send`, {
+          const daemonPort = getPort();
+          const res = await fetch(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...getAuthHeaders(daemonPort)
+            },
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)
           });

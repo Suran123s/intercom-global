@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { getMeshDir, getPort } = require('../config');
 const { MessageEnvelope } = require('./message');
 const { writeMessage, validateAgentName, retryNtfsOperation, atomicWriteFile } = require('./mesh');
+const { getAuthHeaders } = require('./auth');
 
 /**
  * Strips ANSI escape sequences and ASCII control characters from PTY steering text.
@@ -169,7 +170,8 @@ class Interrupter {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
+          'Content-Length': Buffer.byteLength(payload),
+          ...getAuthHeaders(this.port, this._explicitMeshDir)
         },
         timeout: 1500
       }, (res) => {

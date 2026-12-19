@@ -5,6 +5,7 @@ const { validateAgentName, sanitizeAgentName, writeMessageSync, listActiveMailbo
 const { MessageEnvelope } = require('../core/message');
 const piIntercom = require('../bridges/pi-intercom');
 const { spawnAgent } = require('./spawner');
+const { getAuthHeaders } = require('../core/auth');
 
 const connectSocket = piIntercom.connectSocket || ((target, connectListener) => {
   if (typeof target === 'object' && target !== null && target.host && target.port) {
@@ -346,7 +347,10 @@ async function diagnoseMesh() {
     .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
 
   // 4. Global Intercom Daemon
-  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, { signal: AbortSignal.timeout(1000) })
+  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, {
+    headers: getAuthHeaders(port),
+    signal: AbortSignal.timeout(1000)
+  })
     .then(async res => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const card = await res.json();
