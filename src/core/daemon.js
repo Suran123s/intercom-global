@@ -2,11 +2,13 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { performance } = require('perf_hooks');
 const { getPort, getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
 const { writeMessage, writeMessageSync, readInbox, validateAgentName } = require('./mesh');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
+const { metrics } = require('./metrics');
 
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
 
@@ -188,13 +190,17 @@ class IntercomDaemon {
       onShutdown: () => this.stop(),
       broadcastEvent: (type, payload) => this.broadcastEvent(type, payload),
       dispatchMessage: (from, to, message) => {
+        const startMs = performance.now();
         const envelope = MessageEnvelope.create({
           sender: from,
           recipient: to,
           type: 'task_dispatch',
           payload: { message }
         });
-        writeMessageSync(to, envelope);
+        try {
+          metrics.recordMessageSent(envelope.type, envelope.priority, envelope.recipient);
+        } catch {}
+        writeMessageSync(to, envelope, { skipMetrics: true });
         const packet = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
         const clientSet = this.sseClients.get(envelope.recipient);
         if (clientSet && clientSet.size > 0) {
@@ -202,6 +208,10 @@ class IntercomDaemon {
             this._writeSsePacket(envelope.recipient, clientRes, packet);
           }
         }
+        try {
+          const latencyMs = Math.max(0.001, performance.now() - startMs);
+          metrics.recordMessageDelivered(envelope.type, envelope.recipient, 'delivered', latencyMs);
+        } catch {}
         return {
           id: envelope.id,
           from,
@@ -219,6 +229,7 @@ class IntercomDaemon {
    * Handles message send with Fast-Path in-memory delivery and durable Safe-Path discrete persistence
    */
   async handleSend(body = {}) {
+    const startMs = performance.now();
     let envelope;
     if (body.id && body.timestamp && body.sender && body.recipient) {
       envelope = MessageEnvelope.fromJSON(body);
@@ -235,6 +246,9 @@ class IntercomDaemon {
     }
 
     const recipient = envelope.recipient;
+    try {
+      metrics.recordMessageSent(envelope.type, envelope.priority, recipient);
+    } catch {}
     const clientSet = this.sseClients.get(recipient);
 
     // Fast-Path: In-memory live delivery if recipient has active SSE stream
@@ -249,7 +263,12 @@ class IntercomDaemon {
     }
 
     // Always persist durably to the discrete file-mesh even on Fast-Path SSE delivery
-    const writeResult = await writeMessage(recipient, envelope);
+    const writeResult = await writeMessage(recipient, envelope, { skipMetrics: true });
+
+    try {
+      const latencyMs = Math.max(0.001, performance.now() - startMs);
+      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered', latencyMs);
+    } catch {}
 
     if (deliveredCount > 0) {
       return {

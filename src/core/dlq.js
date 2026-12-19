@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
+const { metrics } = require('./metrics');
 const {
   readInbox,
   safeWriteJson,
@@ -145,6 +146,10 @@ function enqueueDlq(msgObj, failureReason) {
 
     const targetFile = path.join(dlqDir, `${entryId}.json`);
     atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2));
+
+    try {
+      metrics.recordDlqEnqueue(entry.failureReason);
+    } catch {}
 
     console.error(`[DLQ ENQUEUED] Message #${entry.id} to "${entry.to}" added to Dead Letter Queue (${entry.failureReason})`);
     return entry;

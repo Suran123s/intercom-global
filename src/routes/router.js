@@ -1,6 +1,6 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
-const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName, compactMailboxes } = require('../core/mesh');
 const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
@@ -402,6 +402,35 @@ async function handleGetMetrics(req, res, ctx) {
   }
 }
 
+// 15b. Mailbox Compaction (loopback daemon compaction trigger)
+async function handleCompact(req, res, ctx) {
+  try {
+    const body = await parseJsonBody(req);
+    const options = {};
+    if (body && typeof body === 'object') {
+      if (body.dryRun !== undefined) options.dryRun = Boolean(body.dryRun);
+      if (body.removeEmpty !== undefined) options.removeEmpty = Boolean(body.removeEmpty);
+      else if (body.pruneEmpty !== undefined) options.pruneEmpty = Boolean(body.pruneEmpty);
+      if (body.pruneTemp !== undefined) options.pruneTemp = Boolean(body.pruneTemp);
+      if (body.pruneExpired !== undefined) options.pruneExpired = Boolean(body.pruneExpired);
+      if (body.tempTtlMs !== undefined) {
+        const ttl = Number(body.tempTtlMs);
+        if (!Number.isFinite(ttl) || ttl < 0) {
+          return sendError(res, 'Invalid tempTtlMs: expected non-negative number', 400);
+        }
+        options.tempTtlMs = Math.floor(ttl);
+      }
+      if (body.targetMailbox) {
+        options.targetMailbox = String(body.targetMailbox);
+      }
+    }
+    const report = await compactMailboxes(options);
+    sendJson(res, 200, report);
+  } catch (err) {
+    sendError(res, err, err.statusCode || (err.name === 'SecurityError' ? 400 : 500));
+  }
+}
+
 // 16. Interrupt Agent
 async function handleInterrupt(req, res, ctx) {
   try {
@@ -539,6 +568,11 @@ const routes = [
     method: 'POST',
     match: pathname => pathname === '/api/intercom/shutdown',
     handler: handleShutdown
+  },
+  {
+    method: 'POST',
+    match: pathname => pathname === '/api/intercom/compact',
+    handler: handleCompact
   },
   {
     method: 'GET',

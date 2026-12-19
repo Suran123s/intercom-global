@@ -526,12 +526,29 @@ async function run(rawArgv = process.argv.slice(2)) {
         }
 
         console.log(`[INTERCOM COMPACT] Starting mailbox compaction${isDryRun ? ' [DRY RUN]' : ''}...`);
-        const report = await compactMailboxes({
+        const compactOptions = {
           dryRun: isDryRun,
           pruneEmpty,
           tempTtlMs,
           targetMailbox: agent
-        });
+        };
+        const compactPort = flags.port ? parseInt(flags.port, 10) : getPort();
+        let report = null;
+        try {
+          const res = await fetch(`http://127.0.0.1:${compactPort}/api/intercom/compact`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(compactOptions),
+            signal: AbortSignal.timeout(1500)
+          });
+          if (res.ok) {
+            report = await res.json();
+          }
+        } catch {}
+
+        if (!report) {
+          report = await compactMailboxes(compactOptions);
+        }
 
         console.log(`  Mailboxes Examined     : ${report.examined}`);
         console.log(`  Empty Mailboxes Pruned : ${report.prunedDirs}${report.prunedEmptyMailboxes.length > 0 ? ` (${report.prunedEmptyMailboxes.join(', ')})` : ''}`);
@@ -664,7 +681,23 @@ async function run(rawArgv = process.argv.slice(2)) {
             mailboxCounts: Object.fromEntries(gauges.mailboxCounts || [])
           }, null, 2));
         } else {
-          console.log(metrics.formatPrometheus());
+          const port = flags.port ? parseInt(flags.port, 10) : getPort();
+          let daemonMetrics = null;
+          try {
+            const res = await fetch(`http://127.0.0.1:${port}/metrics`, {
+              signal: AbortSignal.timeout(1500)
+            });
+            if (res.ok) {
+              daemonMetrics = await res.text();
+            }
+          } catch {}
+
+          if (daemonMetrics !== null) {
+            process.stdout.write(daemonMetrics.endsWith('\n') ? daemonMetrics : `${daemonMetrics}\n`);
+          } else {
+            console.error(`[intercom metrics] Live daemon unreachable on 127.0.0.1:${port}; showing local filesystem gauges only (live daemon counters unavailable).`);
+            console.log(metrics.formatPrometheus());
+          }
         }
         break;
       }

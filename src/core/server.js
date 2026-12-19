@@ -1,8 +1,10 @@
 // src/core/server.js - HTTP Intercom Daemon (Silent, No Audio, No Unsolicited Prompts)
 const http = require('http');
+const { performance } = require('perf_hooks');
 const { writeMessageSync, migrateLegacyMailboxSync } = require('./mesh');
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
+const { metrics } = require('./metrics');
 
 const AUTO_REPLY_ENABLED = process.argv.includes('--auto-reply') || process.env.INTERCOM_AUTO_REPLY === 'true';
 
@@ -34,6 +36,7 @@ function notifySystem(from, to, message) {
 }
 
 function dispatchMessage(from, to, message, isAutoReply = false) {
+  const startMs = performance.now();
   // Migrate any existing legacy monolithic mailbox
   migrateLegacyMailboxSync(to);
 
@@ -44,7 +47,11 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
     payload: { message }
   });
 
-  writeMessageSync(to, envelope);
+  try {
+    metrics.recordMessageSent(envelope.type, envelope.priority, envelope.recipient);
+  } catch {}
+
+  writeMessageSync(to, envelope, { skipMetrics: true });
 
   const msgObj = {
     id: envelope.id,
@@ -58,6 +65,11 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
 
   // Broadcast to all live SSE consumers
   broadcastEvent('message', msgObj);
+
+  try {
+    const latencyMs = Math.max(0.001, performance.now() - startMs);
+    metrics.recordMessageDelivered(envelope.type, envelope.recipient, 'delivered', latencyMs);
+  } catch {}
 
   return msgObj;
 }

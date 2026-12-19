@@ -2,8 +2,10 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { performance } = require('perf_hooks');
 const { getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
+const { metrics } = require('./metrics');
 
 // Strict path traversal and DOS device regexes (ARCHITECTURE.md Section 8)
 const PATH_TRAVERSAL_REGEX = /(\.\.|\/|\\|%2e%2e|%2f|%5c)/i;
@@ -530,9 +532,17 @@ function cloneEnvelope(env) {
  * @returns {Promise<{ messageId: string, path: string, envelope: MessageEnvelope }>}
  */
 async function writeMessage(recipient, envelopeData, options = {}) {
+  const skipMetrics = Boolean(options && options.skipMetrics);
+  const startMs = skipMetrics ? 0 : performance.now();
   const cleanRecipient = validateAgentName(recipient);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const envelope = normalizeEnvelope(cleanRecipient, envelopeData);
+
+  if (!skipMetrics) {
+    try {
+      metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
+    } catch {}
+  }
 
   const inboxDir = getInboxDir(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
@@ -543,6 +553,13 @@ async function writeMessage(recipient, envelopeData, options = {}) {
   await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir);
 
   invalidateInboxCache(inboxDir, finalFilePath);
+
+  if (!skipMetrics) {
+    try {
+      const latencyMs = Math.max(0.001, performance.now() - startMs);
+      metrics.recordMessageDelivered(envelope.type, cleanRecipient, 'delivered', latencyMs);
+    } catch {}
+  }
 
   return {
     messageId: envelope.id,
@@ -559,9 +576,17 @@ async function writeMessage(recipient, envelopeData, options = {}) {
  * @returns {{ messageId: string, path: string, envelope: MessageEnvelope }}
  */
 function writeMessageSync(recipient, envelopeData, options = {}) {
+  const skipMetrics = Boolean(options && options.skipMetrics);
+  const startMs = skipMetrics ? 0 : performance.now();
   const cleanRecipient = validateAgentName(recipient);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const envelope = normalizeEnvelope(cleanRecipient, envelopeData);
+
+  if (!skipMetrics) {
+    try {
+      metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
+    } catch {}
+  }
 
   const inboxDir = getInboxDir(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
@@ -572,6 +597,13 @@ function writeMessageSync(recipient, envelopeData, options = {}) {
   mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir);
 
   invalidateInboxCache(inboxDir, finalFilePath);
+
+  if (!skipMetrics) {
+    try {
+      const latencyMs = Math.max(0.001, performance.now() - startMs);
+      metrics.recordMessageDelivered(envelope.type, cleanRecipient, 'delivered', latencyMs);
+    } catch {}
+  }
 
   return {
     messageId: envelope.id,
@@ -615,6 +647,12 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
 
     for (let i = 0; i < prepared.length; i++) {
       const envelope = prepared[i];
+      const msgStartMs = (options && options.skipMetrics) ? 0 : performance.now();
+      if (!(options && options.skipMetrics)) {
+        try {
+          metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
+        } catch {}
+      }
       const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
       const finalFilePath = path.join(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
@@ -622,6 +660,13 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
       await atomicWriteFile(finalFilePath, serialized);
       await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir);
       fileEnvelopeCache.delete(finalFilePath);
+
+      if (!(options && options.skipMetrics)) {
+        try {
+          const latencyMs = Math.max(0.001, performance.now() - msgStartMs);
+          metrics.recordMessageDelivered(envelope.type, cleanRecipient, 'delivered', latencyMs);
+        } catch {}
+      }
 
       results.push({
         messageId: envelope.id,
@@ -666,6 +711,12 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
 
     for (let i = 0; i < prepared.length; i++) {
       const envelope = prepared[i];
+      const msgStartMs = (options && options.skipMetrics) ? 0 : performance.now();
+      if (!(options && options.skipMetrics)) {
+        try {
+          metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
+        } catch {}
+      }
       const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
       const finalFilePath = path.join(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
@@ -673,6 +724,13 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
       atomicWriteFileSync(finalFilePath, serialized);
       mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir);
       fileEnvelopeCache.delete(finalFilePath);
+
+      if (!(options && options.skipMetrics)) {
+        try {
+          const latencyMs = Math.max(0.001, performance.now() - msgStartMs);
+          metrics.recordMessageDelivered(envelope.type, cleanRecipient, 'delivered', latencyMs);
+        } catch {}
+      }
 
       results.push({
         messageId: envelope.id,
@@ -747,7 +805,7 @@ function migrateLegacyMailboxSync(agentName) {
           payload: { message: item.message || '' },
           timestamp: item.timestamp || new Date().toISOString()
         });
-        writeMessageSync(clean, env);
+        writeMessageSync(clean, env, { skipMetrics: true });
         count++;
       }
     }
@@ -863,6 +921,11 @@ async function compactMailboxes(options = {}) {
   try {
     await fs.promises.access(inboxBase);
   } catch {
+    if (!dryRun) {
+      try {
+        metrics.recordCompactionRun(0, 0);
+      } catch {}
+    }
     return report;
   }
 
@@ -991,6 +1054,11 @@ async function compactMailboxes(options = {}) {
   }
 
   report.prunedDirs = report.prunedEmptyMailboxes.length;
+  if (!dryRun) {
+    try {
+      metrics.recordCompactionRun(report.prunedDirs, report.reclaimedBytes);
+    } catch {}
+  }
   return report;
 }
 

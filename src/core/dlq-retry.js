@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
+const { metrics } = require('./metrics');
 const {
   retryNtfsOperation,
   withLock,
@@ -125,6 +126,9 @@ class DlqRetryDaemon {
     };
 
     atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2));
+    try {
+      metrics.recordDlqEnqueue(dlqItem.lastError);
+    } catch {}
     return dlqItem;
   }
 

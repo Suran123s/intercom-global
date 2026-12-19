@@ -1,6 +1,7 @@
 // src/core/fast-queue.js - High-Throughput Local In-Memory Event Queue with Safe-Path Disk Fallback
 const { EventEmitter } = require('events');
 const { MessageEnvelope } = require('./message');
+const { metrics } = require('./metrics');
 
 function validateAgent(name) {
   try {
@@ -285,6 +286,16 @@ class FastQueue extends EventEmitter {
     return this.isLocal(agent);
   }
 
+  _recordQueueDepth() {
+    try {
+      let totalDepth = 0;
+      for (const q of this.agentQueues.values()) {
+        totalDepth += q.length;
+      }
+      metrics.setGauge('intercom_fast_queue_depth', {}, totalDepth);
+    } catch {}
+  }
+
   async dispatch(recipient, envelopeData) {
     let cleanRecipient;
     try {
@@ -313,18 +324,24 @@ class FastQueue extends EventEmitter {
           const { writeMessage } = require('./mesh');
           await writeMessage(cleanRecipient, envelopeData);
           this.stats.fallbackDelivered++;
+          try { metrics.recordFastQueueDelivery('safe-path-file-mesh'); } catch {}
+          this._recordQueueDepth();
           return { mode: 'safe-path-file-mesh', delivered: true, fallback: true, error: err.message };
         }
         // Delivered to worker; also notify any active subscribers without retaining in agentQueues
         if (hasSubscribers) {
           this.emit(eventName, envelopeData);
         }
+        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+        this._recordQueueDepth();
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
       if (hasSubscribers) {
         // Active subscriber(s) receive the message immediately; dequeue/do not retain in agentQueues
         this.emit(eventName, envelopeData);
+        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+        this._recordQueueDepth();
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
@@ -334,6 +351,8 @@ class FastQueue extends EventEmitter {
       }
       q.push(envelopeData);
       this.agentQueues.set(cleanRecipient, q);
+      try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+      this._recordQueueDepth();
       return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
     }
 
@@ -350,6 +369,8 @@ class FastQueue extends EventEmitter {
 
     await writeMessage(cleanRecipient, envelope);
     this.stats.fallbackDelivered++;
+    try { metrics.recordFastQueueDelivery('safe-path-file-mesh'); } catch {}
+    this._recordQueueDepth();
     return { mode: 'safe-path-file-mesh', delivered: true, inMemory: false };
   }
 
