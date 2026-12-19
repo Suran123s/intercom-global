@@ -18,6 +18,7 @@ const { getMeshDir } = require('../config');
 
 const MAX_RECIPIENT_CARDINALITY = 200;
 const MAX_DLQ_REASON_CARDINALITY = 50;
+const DEFAULT_LATENCY_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 
 function normalizeDlqReason(reason) {
   if (!reason) return 'UNKNOWN';
@@ -74,14 +75,36 @@ class MetricsRegistry {
   }
 
   /**
+   * Returns a new label object with keys sorted alphabetically for deterministic series identity.
+   * @param {object} [labels={}]
+   * @returns {object}
+   */
+  _normalizeLabels(labels = {}) {
+    if (!labels || typeof labels !== 'object') return {};
+    const sorted = {};
+    for (const key of Object.keys(labels).sort()) {
+      if (labels[key] !== undefined) {
+        sorted[key] = labels[key];
+      }
+    }
+    return sorted;
+  }
+
+  _seriesKey(name, normalizedLabels) {
+    return `${name}:${JSON.stringify(normalizedLabels)}`;
+  }
+
+  /**
    * Increments a counter metric.
    * @param {string} name
    * @param {object} [labels={}]
    * @param {number} [value=1]
    */
   increment(name, labels = {}, value = 1) {
-    const key = `${name}:${JSON.stringify(labels)}`;
-    const current = this.counters.get(key) || { name, labels, value: 0 };
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
+    const current = this.counters.get(key) || { name, labels: normalizedLabels, value: 0 };
     current.value += value;
     this.counters.set(key, current);
   }
@@ -93,36 +116,53 @@ class MetricsRegistry {
    * @param {number} [value=0]
    */
   setGauge(name, labels = {}, value = 0) {
-    const key = `${name}:${JSON.stringify(labels)}`;
-    this.gauges.set(key, { name, labels, value });
+    if (typeof value !== 'number' || !Number.isFinite(value)) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
+    this.gauges.set(key, { name, labels: normalizedLabels, value });
   }
 
   /**
-   * Records an observation in a histogram metric.
+   * Records an observation in a histogram metric with cumulative bucket counts.
    * @param {string} name
    * @param {object} [labels={}]
    * @param {number} [value=0]
    */
   observe(name, labels = {}, value = 0) {
-    const key = `${name}:${JSON.stringify(labels)}`;
-    const current = this.histograms.get(key) || { name, labels, count: 0, sum: 0 };
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
+    const current = this.histograms.get(key) || {
+      name,
+      labels: normalizedLabels,
+      count: 0,
+      sum: 0,
+      buckets: new Array(DEFAULT_LATENCY_BUCKETS.length).fill(0)
+    };
     current.count++;
     current.sum += value;
+    for (let i = 0; i < DEFAULT_LATENCY_BUCKETS.length; i++) {
+      if (value <= DEFAULT_LATENCY_BUCKETS[i]) {
+        current.buckets[i]++;
+      }
+    }
     this.histograms.set(key, current);
   }
 
   /**
    * Formats a label dictionary into Prometheus label syntax: {k="v",...}
+   * Keys are sorted alphabetically for deterministic exposition.
    * Escapes backslash, double-quote, CR, and LF per Prometheus Text Format 0.0.4.
    * @param {object} [labels={}]
    * @returns {string}
    */
   formatLabels(labels = {}) {
-    const entries = Object.entries(labels);
-    if (entries.length === 0) return '';
-    const formatted = entries
-      .map(([k, v]) => {
-        const escaped = String(v)
+    if (!labels || typeof labels !== 'object') return '';
+    const keys = Object.keys(labels).filter((k) => labels[k] !== undefined).sort();
+    if (keys.length === 0) return '';
+    const formatted = keys
+      .map((k) => {
+        const escaped = String(labels[k])
           .replace(/\\/g, '\\\\')
           .replace(/"/g, '\\"')
           .replace(/\r/g, '\\r')
@@ -154,11 +194,13 @@ class MetricsRegistry {
   }
 
   /**
-   * Records a sent message event.
+   * Records a sent message event with bounded recipient label cardinality.
    */
   recordMessageSent(type = 'task_dispatch', priority = 'NORMAL', recipient = 'unknown') {
+    const boundedRecipient = this._boundRecipientLabel(recipient);
     this.increment('intercom_messages_total', {
       status: 'sent',
+      recipient: boundedRecipient,
       type: String(type || 'task_dispatch').slice(0, 48),
       priority: String(priority || 'NORMAL').toUpperCase().slice(0, 16)
     });
@@ -174,7 +216,7 @@ class MetricsRegistry {
       recipient: boundedRecipient,
       type: String(type || 'task_dispatch').slice(0, 48)
     });
-    if (latencyMs > 0) {
+    if (typeof latencyMs === 'number' && Number.isFinite(latencyMs) && latencyMs > 0) {
       this.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, latencyMs);
     }
   }
@@ -199,8 +241,12 @@ class MetricsRegistry {
    */
   recordCompactionRun(prunedDirs = 0, reclaimedBytes = 0) {
     this.compactionRuns++;
-    this.compactionPrunedDirs += prunedDirs;
-    this.compactionReclaimedBytes += reclaimedBytes;
+    if (typeof prunedDirs === 'number' && Number.isFinite(prunedDirs) && prunedDirs >= 0) {
+      this.compactionPrunedDirs += prunedDirs;
+    }
+    if (typeof reclaimedBytes === 'number' && Number.isFinite(reclaimedBytes) && reclaimedBytes >= 0) {
+      this.compactionReclaimedBytes += reclaimedBytes;
+    }
   }
 
   /**
@@ -272,7 +318,8 @@ class MetricsRegistry {
     const fsGauges = this.gatherFilesystemGauges(meshDir, options);
 
     this.setGauge('intercom_mailboxes_total', {}, fsGauges.activeMailboxes);
-    this.setGauge('intercom_dlq_messages_total', {}, fsGauges.dlqCount);
+    this.setGauge('intercom_dlq_messages_total', {}, fsGauges.dlqCount + fsGauges.dlqPoisonCount);
+    this.setGauge('intercom_dlq_poison_messages_total', {}, fsGauges.dlqPoisonCount);
     this.setGauge('intercom_active_locks_total', {}, fsGauges.activeLocks);
 
     return fsGauges;
@@ -305,11 +352,24 @@ class MetricsRegistry {
     lines.push('# TYPE intercom_delivery_latency_ms histogram');
     const latencies = Array.from(this.histograms.values()).filter((h) => h.name === 'intercom_delivery_latency_ms');
     if (latencies.length === 0) {
+      for (const bound of DEFAULT_LATENCY_BUCKETS) {
+        lines.push(`intercom_delivery_latency_ms_bucket{le="${bound}"} 0`);
+      }
+      lines.push('intercom_delivery_latency_ms_bucket{le="+Inf"} 0');
       lines.push('intercom_delivery_latency_ms_count 0');
       lines.push('intercom_delivery_latency_ms_sum 0');
     } else {
       for (const h of latencies) {
         const lbl = this.formatLabels(h.labels);
+        const buckets = Array.isArray(h.buckets)
+          ? h.buckets
+          : new Array(DEFAULT_LATENCY_BUCKETS.length).fill(0);
+        for (let i = 0; i < DEFAULT_LATENCY_BUCKETS.length; i++) {
+          const bucketLbl = this.formatLabels({ ...h.labels, le: String(DEFAULT_LATENCY_BUCKETS[i]) });
+          lines.push(`intercom_delivery_latency_ms_bucket${bucketLbl} ${buckets[i]}`);
+        }
+        const infLbl = this.formatLabels({ ...h.labels, le: '+Inf' });
+        lines.push(`intercom_delivery_latency_ms_bucket${infLbl} ${h.count}`);
         lines.push(`intercom_delivery_latency_ms_count${lbl} ${h.count}`);
         lines.push(`intercom_delivery_latency_ms_sum${lbl} ${h.sum.toFixed(2)}`);
       }
@@ -339,6 +399,18 @@ class MetricsRegistry {
       }
     }
 
+    // 4b. intercom_dlq_poison_messages_total
+    lines.push('# HELP intercom_dlq_poison_messages_total Total count of poison-pill dead-letter messages in DLQ');
+    lines.push('# TYPE intercom_dlq_poison_messages_total gauge');
+    const dlqPoisonGauges = Array.from(this.gauges.values()).filter((g) => g.name === 'intercom_dlq_poison_messages_total');
+    if (dlqPoisonGauges.length === 0) {
+      lines.push('intercom_dlq_poison_messages_total 0');
+    } else {
+      for (const g of dlqPoisonGauges) {
+        lines.push(`intercom_dlq_poison_messages_total${this.formatLabels(g.labels)} ${g.value}`);
+      }
+    }
+
     // 5. intercom_active_locks_total
     lines.push('# HELP intercom_active_locks_total Current number of held NTFS CAS locks');
     lines.push('# TYPE intercom_active_locks_total gauge');
@@ -360,6 +432,10 @@ class MetricsRegistry {
       lines.push('# HELP intercom_compaction_pruned_dirs_total Total empty directories pruned');
       lines.push('# TYPE intercom_compaction_pruned_dirs_total counter');
       lines.push(`intercom_compaction_pruned_dirs_total ${this.compactionPrunedDirs}`);
+
+      lines.push('# HELP intercom_compaction_reclaimed_bytes_total Total bytes reclaimed by mailbox compaction');
+      lines.push('# TYPE intercom_compaction_reclaimed_bytes_total counter');
+      lines.push(`intercom_compaction_reclaimed_bytes_total ${this.compactionReclaimedBytes}`);
     }
 
     // 6b. FastQueue & DLQ enqueue counters (when recorded)
@@ -369,6 +445,15 @@ class MetricsRegistry {
       lines.push('# TYPE intercom_fast_queue_delivered_total counter');
       for (const c of fastCounters) {
         lines.push(`intercom_fast_queue_delivered_total${this.formatLabels(c.labels)} ${c.value}`);
+      }
+    }
+
+    const fastDepthGauges = Array.from(this.gauges.values()).filter((g) => g.name === 'intercom_fast_queue_depth');
+    if (fastDepthGauges.length > 0) {
+      lines.push('# HELP intercom_fast_queue_depth Current number of buffered messages in FastQueue');
+      lines.push('# TYPE intercom_fast_queue_depth gauge');
+      for (const g of fastDepthGauges) {
+        lines.push(`intercom_fast_queue_depth${this.formatLabels(g.labels)} ${g.value}`);
       }
     }
 
@@ -440,5 +525,6 @@ module.exports = {
   MetricsRegistry,
   MetricsCollector,
   metrics,
-  startMetricsServer
+  startMetricsServer,
+  DEFAULT_LATENCY_BUCKETS
 };

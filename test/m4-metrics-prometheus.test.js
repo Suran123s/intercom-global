@@ -59,23 +59,104 @@ describe('Milestone 4 — #94: Prometheus Metrics Exporter Suite', () => {
 
   test('Counter Tracking: increment correctly aggregates messages_total with status labels', () => {
     registry.increment('intercom_messages_total', { status: 'delivered', recipient: 'worker-1' }, 1);
-    registry.increment('intercom_messages_total', { status: 'delivered', recipient: 'worker-1' }, 2);
+    registry.increment('intercom_messages_total', { recipient: 'worker-1', status: 'delivered' }, 2);
     registry.increment('intercom_messages_total', { status: 'failed', recipient: 'worker-2' }, 1);
 
     const output = registry.render();
 
-    assert.ok(output.includes('intercom_messages_total{status="delivered",recipient="worker-1"} 3'));
-    assert.ok(output.includes('intercom_messages_total{status="failed",recipient="worker-2"} 1'));
+    assert.ok(output.includes('intercom_messages_total{recipient="worker-1",status="delivered"} 3'));
+    assert.ok(output.includes('intercom_messages_total{recipient="worker-2",status="failed"} 1'));
   });
 
-  test('Histogram Tracking: observe accumulates count and sum for delivery latency', () => {
+  test('Histogram Tracking: observe accumulates cumulative buckets (+Inf), count, and sum for delivery latency', () => {
+    // Empty histogram must still emit zeroed default buckets including +Inf
+    const emptyOutput = registry.render();
+    assert.ok(emptyOutput.includes('intercom_delivery_latency_ms_bucket{le="1"} 0'));
+    assert.ok(emptyOutput.includes('intercom_delivery_latency_ms_bucket{le="5000"} 0'));
+    assert.ok(emptyOutput.includes('intercom_delivery_latency_ms_bucket{le="+Inf"} 0'));
+    assert.ok(emptyOutput.includes('intercom_delivery_latency_ms_count 0'));
+    assert.ok(emptyOutput.includes('intercom_delivery_latency_ms_sum 0'));
+
     registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, 12.5);
     registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, 7.5);
+    registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, 6000);
 
     const output = registry.render();
 
-    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="atomic_discrete"} 2'));
-    assert.ok(output.includes('intercom_delivery_latency_ms_sum{transport="atomic_discrete"} 20.00'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_bucket{le="5",transport="atomic_discrete"} 0'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_bucket{le="10",transport="atomic_discrete"} 1'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_bucket{le="25",transport="atomic_discrete"} 2'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_bucket{le="5000",transport="atomic_discrete"} 2'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_bucket{le="+Inf",transport="atomic_discrete"} 3'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="atomic_discrete"} 3'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_sum{transport="atomic_discrete"} 6020.00'));
+  });
+
+  test('Numeric & Label Guards: rejects NaN/Infinity/negative inputs and deduplicates reordered labels', () => {
+    registry.increment('intercom_messages_total', { b: '2', a: '1' }, 4);
+    registry.increment('intercom_messages_total', { a: '1', b: '2' }, 3);
+    registry.increment('intercom_messages_total', { a: '1', b: '2' }, NaN);
+    registry.increment('intercom_messages_total', { a: '1', b: '2' }, Infinity);
+    registry.increment('intercom_messages_total', { a: '1', b: '2' }, -Infinity);
+    registry.increment('intercom_messages_total', { a: '1', b: '2' }, -5);
+
+    registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, 15);
+    registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, NaN);
+    registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, Infinity);
+    registry.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, -10);
+
+    registry.setGauge('intercom_active_locks_total', {}, NaN);
+    registry.setGauge('intercom_active_locks_total', {}, Infinity);
+
+    registry.recordMessageSent('task_dispatch', 'high', 'worker-alpha');
+    registry.recordCompactionRun(2, 4096);
+    registry.recordCompactionRun(NaN, Infinity);
+    registry.recordCompactionRun(-1, -500);
+
+    const output = registry.render();
+
+    // No NaN or Infinity tokens anywhere in exposition text
+    assert.ok(!output.includes('NaN'), 'Prometheus output must not contain NaN');
+    assert.ok(!output.includes(' Infinity'), 'Prometheus output must not contain bare Infinity');
+    assert.ok(!output.includes('-Infinity'), 'Prometheus output must not contain -Infinity');
+
+    // Reordered labels merged into a single series
+    const matches = output.match(/intercom_messages_total\{a="1",b="2"\}/g) || [];
+    assert.equal(matches.length, 1);
+    assert.ok(output.includes('intercom_messages_total{a="1",b="2"} 7'));
+
+    // Sent message includes bounded recipient label in sorted order
+    assert.ok(output.includes('intercom_messages_total{priority="HIGH",recipient="worker-alpha",status="sent",type="task_dispatch"} 1'));
+
+    // Histogram ignored invalid inputs
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="atomic_discrete"} 1'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_sum{transport="atomic_discrete"} 15.00'));
+
+    // Compaction metrics exported including reclaimed bytes and unaffected by NaN/Infinity/negative inputs
+    assert.ok(output.includes('intercom_compaction_runs_total 3'));
+    assert.ok(output.includes('intercom_compaction_pruned_dirs_total 2'));
+    assert.ok(output.includes('intercom_compaction_reclaimed_bytes_total 4096'));
+  });
+
+  test('DLQ Poison Gauge: exports intercom_dlq_poison_messages_total and includes poison in intercom_dlq_messages_total', () => {
+    // Missing poison dir defaults to 0
+    const initialOutput = registry.render();
+    assert.ok(initialOutput.includes('# HELP intercom_dlq_poison_messages_total'));
+    assert.ok(initialOutput.includes('# TYPE intercom_dlq_poison_messages_total gauge'));
+    assert.ok(initialOutput.includes('intercom_dlq_messages_total 0'));
+    assert.ok(initialOutput.includes('intercom_dlq_poison_messages_total 0'));
+
+    // Add 2 active DLQ files and 3 poison-pill files
+    fs.writeFileSync(path.join(tempMeshDir, 'dlq', 'msg1.json'), '{}');
+    fs.writeFileSync(path.join(tempMeshDir, 'dlq', 'msg2.json'), '{}');
+    fs.mkdirSync(path.join(tempMeshDir, 'dlq', 'poison'), { recursive: true });
+    fs.writeFileSync(path.join(tempMeshDir, 'dlq', 'poison', 'p1.json'), '{}');
+    fs.writeFileSync(path.join(tempMeshDir, 'dlq', 'poison', 'p2.json'), '{}');
+    fs.writeFileSync(path.join(tempMeshDir, 'dlq', 'poison', 'p3.json'), '{}');
+
+    const output = registry.render();
+    assert.ok(output.includes('intercom_dlq_messages_total 5'), 'intercom_dlq_messages_total must include poison-pill messages');
+    assert.ok(output.includes('intercom_dlq_poison_messages_total 3'), 'intercom_dlq_poison_messages_total must reflect poison count');
   });
 
   test('Gauge Tracking: setGauge updates live gauges for active mailboxes and DLQ size', () => {
