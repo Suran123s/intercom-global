@@ -7,6 +7,15 @@ const { MessageEnvelope } = require('./message');
 const { writeMessage, writeMessageSync, readInbox, validateAgentName } = require('./mesh');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
+const {
+  initServerAuthToken,
+  persistServerAuthToken,
+  cleanupServerAuthToken,
+  getAuthHeaders,
+  isAuthorizedRequest,
+  getSecurityHeaders,
+  sanitizeInterruptOptions
+} = require('./auth');
 
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
 
@@ -34,6 +43,9 @@ class IntercomDaemon {
     this.sseClients = new Map(); // agentName -> Set<http.ServerResponse>
     this.pidFile = getDefaultPidPath();
     this.heartbeatTimer = null;
+    this._explicitAuthToken = options.authToken || null;
+    this.authToken = null;
+    this._ownedTokenFiles = [];
   }
 
   /**
@@ -45,10 +57,17 @@ class IntercomDaemon {
       return this.server;
     }
 
+    const authInit = initServerAuthToken({ token: this._explicitAuthToken });
+    this.authToken = authInit.token;
+    this._ownedTokenFiles = [...authInit.ownedFiles];
+
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => this.handleRequest(req, res));
 
       this.server.on('error', (err) => {
+        cleanupServerAuthToken(this.authToken, this._ownedTokenFiles);
+        this._ownedTokenFiles = [];
+        this.server = null;
         if (err.code === 'EADDRINUSE') {
           // Port collision: check if an existing daemon is healthy
           this.checkExistingDaemon()
@@ -71,6 +90,12 @@ class IntercomDaemon {
         const addr = this.server.address();
         if (addr && typeof addr === 'object' && addr.port) {
           this.port = addr.port;
+        }
+        const portFiles = persistServerAuthToken(this.authToken, this.port);
+        for (const f of portFiles) {
+          if (!this._ownedTokenFiles.includes(f)) {
+            this._ownedTokenFiles.push(f);
+          }
         }
         this.writePidFile();
         this.startHeartbeatBroadcast();
@@ -115,6 +140,8 @@ class IntercomDaemon {
     }
 
     this.removePidFile();
+    cleanupServerAuthToken(this.authToken, this._ownedTokenFiles);
+    this._ownedTokenFiles = [];
   }
 
   _removeSseClient(agentName, clientRes) {
@@ -162,6 +189,7 @@ class IntercomDaemon {
   handleRequest(req, res) {
     return handleRequest(req, res, {
       AUTO_REPLY_ENABLED: false,
+      authToken: this.authToken,
       sseClients: new Set(),
       getHealth: () => ({
         status: 'ONLINE',
@@ -249,14 +277,13 @@ class IntercomDaemon {
     }
 
     // Always persist durably to the discrete file-mesh even on Fast-Path SSE delivery
-    const writeResult = await writeMessage(recipient, envelope);
+    await writeMessage(recipient, envelope);
 
     if (deliveredCount > 0) {
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
         deliveredClients: deliveredCount,
-        path: writeResult.path,
         envelope: envelope.toJSON()
       };
     }
@@ -264,7 +291,6 @@ class IntercomDaemon {
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
-      path: writeResult.path,
       envelope: envelope.toJSON()
     };
   }
@@ -273,6 +299,11 @@ class IntercomDaemon {
    * Handles SSE connection registration and inbox backlog draining
    */
   async handleSseConnect(rawAgentName, req, res) {
+    if (!isAuthorizedRequest(req, this.authToken)) {
+      sendError(res, 'Unauthorized', 401);
+      return;
+    }
+
     let agentName;
     try {
       agentName = validateAgentName(rawAgentName);
@@ -281,13 +312,13 @@ class IntercomDaemon {
       return;
     }
 
-    // Set SSE headers
-    res.writeHead(200, {
+    // Set SSE headers with baseline security headers
+    res.writeHead(200, getSecurityHeaders({
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
+      'Cache-Control': 'no-cache, no-store, no-transform',
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no'
-    });
+    }));
 
     // Register in active clients map
     if (!this.sseClients.has(agentName)) {
@@ -359,11 +390,8 @@ class IntercomDaemon {
 
     // Delegate to interrupter module for full 3-tier execution (prevent recursive HTTP loop)
     const interrupter = require('./interrupter');
-    const interruptResult = await interrupter.interruptAgent(cleanAgent, reason, {
-      mode: 'mesh',
-      ...(body.options || {}),
-      skipHttp: true
-    });
+    const safeOptions = sanitizeInterruptOptions(body.options);
+    const interruptResult = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
 
     return {
       status: 'INTERRUPTED',
@@ -479,6 +507,7 @@ function requestHttpShutdown(port, timeoutMs = 1500) {
       port,
       path: '/api/intercom/shutdown',
       method: 'POST',
+      headers: getAuthHeaders(port),
       timeout: timeoutMs
     }, (res) => {
       res.resume();
