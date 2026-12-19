@@ -58,7 +58,7 @@
   "author": "Suran",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "blessed": "^0.1.81",
     "chokidar": "^5.0.0"
   }
