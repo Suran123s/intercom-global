@@ -9,7 +9,12 @@ const {
   validateAgentName,
   resolveSafePath,
   atomicWriteFile,
-  atomicWriteFileSync
+  atomicWriteFileSync,
+  safeMkdirSync,
+  safeReadFile,
+  safeRename,
+  DIR_MODE,
+  SecurityError
 } = require('./mesh');
 
 const TRANSIENT_PATTERNS = [
@@ -77,10 +82,10 @@ class DlqRetryDaemon {
     this.isProcessing = false;
 
     if (!fs.existsSync(this.dlqDir)) {
-      try { fs.mkdirSync(this.dlqDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
     if (!fs.existsSync(this.poisonDir)) {
-      try { fs.mkdirSync(this.poisonDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
 
     this.stats = {
@@ -111,7 +116,7 @@ class DlqRetryDaemon {
     const filePath = resolveSafePath(this.dlqDir, `${id}.json`);
 
     if (!fs.existsSync(this.dlqDir)) {
-      fs.mkdirSync(this.dlqDir, { recursive: true });
+      safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
     }
 
     const dlqItem = {
@@ -146,8 +151,9 @@ class DlqRetryDaemon {
           const filePath = resolveSafePath(this.dlqDir, file);
           let item;
           try {
-            item = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
-          } catch {
+            item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.meshDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             continue;
           }
 
@@ -160,7 +166,7 @@ class DlqRetryDaemon {
           if (!transient) {
             try {
               const poisonPath = resolveSafePath(this.poisonDir, file);
-              await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+              await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.meshDir }));
             } catch {}
             this.stats.poisoned++;
             continue;
@@ -176,7 +182,7 @@ class DlqRetryDaemon {
           if ((item.retryCount || 0) >= this.maxRetries) {
             try {
               const poisonPath = resolveSafePath(this.poisonDir, file);
-              await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+              await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.meshDir }));
             } catch {}
             this.stats.poisoned++;
             continue;
@@ -210,15 +216,15 @@ class DlqRetryDaemon {
               // Fatal error on retry (e.g. SecurityError): poison-pill immediately
               try {
                 const poisonPath = resolveSafePath(this.poisonDir, file);
-                await atomicWriteFile(filePath, JSON.stringify(item, null, 2));
-                await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+                await atomicWriteFile(filePath, JSON.stringify(item, null, 2), { baseDir: this.meshDir });
+                await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.meshDir }));
               } catch {}
               this.stats.poisoned++;
             } else {
               const delay = this.calculateBackoff(item.retryCount);
               item.nextRetryAt = Date.now() + delay;
               try {
-                await atomicWriteFile(filePath, JSON.stringify(item, null, 2));
+                await atomicWriteFile(filePath, JSON.stringify(item, null, 2), { baseDir: this.meshDir });
               } catch {}
             }
           }
