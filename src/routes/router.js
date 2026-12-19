@@ -1,7 +1,7 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
-const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
-const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
+const { readInbox, clearInbox, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { updateMessageStatus, getMessageStatus, getDlq, clearDlq, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
 
@@ -12,7 +12,7 @@ function setCorsHeaders(req, res) {
   const requestOrigin = req.headers ? req.headers.origin : null;
   const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.INTERCOM_ALLOWED_ORIGINS;
 
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
   res.setHeader('Vary', 'Origin');
 
@@ -298,7 +298,13 @@ async function handleListChannels(req, res, ctx) {
 
 // 9. Read Pub/Sub Channel
 async function handleReadChannel(req, res, ctx) {
-  const channel = ctx.parsedUrl.pathname.replace('/api/intercom/channels/', '');
+  const rawChannel = ctx.parsedUrl.pathname.replace('/api/intercom/channels/', '');
+  let channel;
+  try {
+    channel = decodeURIComponent(rawChannel);
+  } catch {
+    return sendError(res, 'Malformed channel URI encoding', 400);
+  }
   try {
     const messages = readChannel(channel);
     sendJson(res, 200, messages);
@@ -307,18 +313,38 @@ async function handleReadChannel(req, res, ctx) {
   }
 }
 
-// 10. Read Mailbox
+// 10. Read Mailbox (non-destructive v2 discrete inbox read)
 async function handleReadInbox(req, res, ctx) {
   const agent = ctx.parsedUrl.searchParams.get('agent');
   if (!agent) {
     return sendError(res, 'agent query param required', 400);
   }
   try {
-    const unread = checkAndMarkRead(agent);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(unread));
+    const cleanAgent = validateAgentName(agent);
+    const messages = await readInbox(cleanAgent);
+    const serialized = messages.map(m => (m && typeof m.toJSON === 'function' ? m.toJSON() : m));
+    sendJson(res, 200, serialized);
   } catch (err) {
-    sendError(res, err, 400);
+    sendError(res, err, err.statusCode || 400);
+  }
+}
+
+// 10b. Clear Mailbox
+async function handleClearInbox(req, res, ctx) {
+  try {
+    let agent = ctx.parsedUrl.searchParams.get('agent');
+    if (!agent) {
+      const body = await parseJsonBody(req);
+      agent = body && body.agent;
+    }
+    if (!agent) {
+      return sendError(res, 'agent query param or body field required', 400);
+    }
+    const cleanAgent = validateAgentName(agent);
+    const cleared = await clearInbox(cleanAgent);
+    sendJson(res, 200, { status: 'cleared', agent: cleanAgent, cleared });
+  } catch (err) {
+    sendError(res, err, err.statusCode || 400);
   }
 }
 
@@ -328,7 +354,9 @@ async function handleTaskAck(req, res, ctx) {
     const body = await parseJsonBody(req);
     const { agent, messageId, status, result } = body;
     if (!agent || !messageId) throw new Error('Missing agent or messageId');
-    const updated = updateMessageStatus(agent, messageId, status || 'COMPLETED', result);
+    const targetStatus = (status === undefined || status === null || status === '') ? 'COMPLETED' : status;
+    validateMessageStatus(targetStatus);
+    const updated = updateMessageStatus(agent, messageId, targetStatus, result);
     if (!updated) {
       return sendError(res, `Message #${messageId} not found for agent ${agent}`, 404);
     }
@@ -504,6 +532,16 @@ const routes = [
     method: 'GET',
     match: pathname => pathname === '/api/intercom/inbox',
     handler: handleReadInbox
+  },
+  {
+    method: 'DELETE',
+    match: pathname => pathname === '/api/intercom/inbox',
+    handler: handleClearInbox
+  },
+  {
+    method: 'POST',
+    match: pathname => pathname === '/api/intercom/inbox/clear',
+    handler: handleClearInbox
   },
   {
     method: 'POST',
