@@ -5,6 +5,8 @@ const path = require('path');
 const { ROOT_DIR, getMeshDir } = require('../src/config');
 const { resolveSafePath, atomicWriteFileSync } = require('../src/core/mesh');
 const {
+  DEFAULT_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
   syncLiveRegistry,
   scrapeUrl,
   buildDynamicContext,
@@ -29,16 +31,17 @@ function resolveContainedRelativePath(baseDir, filePath) {
   return current;
 }
 
-function parseNumericArg(flagName, rawValue, { min = 0, integer = true } = {}) {
+function parseNumericArg(flagName, rawValue, { min = 0, max = Infinity, integer = true } = {}) {
   if (rawValue === undefined || rawValue === null || rawValue === '') {
     return { ok: false, error: `Missing value for ${flagName}` };
   }
   const trimmed = String(rawValue).trim();
   const num = Number(trimmed);
-  if (!Number.isFinite(num) || (integer && !Number.isInteger(num)) || num < min) {
+  if (!Number.isFinite(num) || (integer && !Number.isInteger(num)) || num < min || num > max) {
+    const rangeDesc = Number.isFinite(max) ? `between ${min} and ${max}` : `>= ${min}`;
     return {
       ok: false,
-      error: `Invalid numeric value for ${flagName}: "${rawValue}" (expected ${integer ? 'integer' : 'number'} >= ${min})`
+      error: `Invalid numeric value for ${flagName}: "${rawValue}" (expected ${integer ? 'integer' : 'number'} ${rangeDesc})`
     };
   }
   return { ok: true, value: num };
@@ -125,7 +128,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
       const { val, nextIdx } = readValue(i, eqVal, '--timeout');
       i = nextIdx;
       if (val !== null) {
-        const parsed = parseNumericArg('--timeout', val, { min: 0, integer: true });
+        const parsed = parseNumericArg('--timeout', val, { min: 1, max: MAX_TIMEOUT_MS, integer: true });
         if (!parsed.ok) opts.errors.push(parsed.error);
         else opts.timeoutMs = parsed.value;
       }
@@ -154,7 +157,7 @@ Usage: intercom sync [options]
 Options:
   -f, --force               Bypass cache TTL and force fresh live scrape
       --offline             Skip network calls and resolve from cache/local state
-      --timeout <ms>        Per-endpoint network timeout in ms (0 = unlimited)
+      --timeout <ms>        Per-endpoint network timeout in ms (1-${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS})
       --ttl <minutes>       Cache TTL in minutes (0 = bypass cache)
       --cache <path>        Override purified cache file path
       --url <url>           Scrape and ultra-purify a specific web URL
