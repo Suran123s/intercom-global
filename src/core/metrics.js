@@ -18,6 +18,8 @@ const { getMeshDir } = require('../config');
 
 const MAX_RECIPIENT_CARDINALITY = 200;
 const MAX_DLQ_REASON_CARDINALITY = 50;
+const DEFAULT_LATENCY_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
+const DEFAULT_GAUGE_CACHE_TTL_MS = 1500;
 
 function normalizeDlqReason(reason) {
   if (!reason) return 'UNKNOWN';
@@ -63,6 +65,11 @@ class MetricsRegistry {
     this.compactionRuns = 0;
     this.compactionPrunedDirs = 0;
     this.compactionReclaimedBytes = 0;
+
+    // Short TTL cache for async filesystem gauge scans (protects against scrape storms)
+    this.gaugeCacheTtlMs = DEFAULT_GAUGE_CACHE_TTL_MS;
+    this._gaugeCache = new Map(); // cacheKey -> { expiresAt, data }
+    this._inFlightGaugeScans = new Map(); // cacheKey -> Promise
   }
 
   get baseMeshDir() {
@@ -98,16 +105,28 @@ class MetricsRegistry {
   }
 
   /**
-   * Records an observation in a histogram metric.
+   * Records an observation in a histogram metric with cumulative bucket counts.
    * @param {string} name
    * @param {object} [labels={}]
    * @param {number} [value=0]
    */
   observe(name, labels = {}, value = 0) {
+    const numValue = Number.isFinite(value) ? value : 0;
     const key = `${name}:${JSON.stringify(labels)}`;
-    const current = this.histograms.get(key) || { name, labels, count: 0, sum: 0 };
+    const current = this.histograms.get(key) || {
+      name,
+      labels,
+      count: 0,
+      sum: 0,
+      buckets: DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }))
+    };
     current.count++;
-    current.sum += value;
+    current.sum += numValue;
+    for (const bucket of current.buckets) {
+      if (numValue <= bucket.le) {
+        bucket.count++;
+      }
+    }
     this.histograms.set(key, current);
   }
 
@@ -204,10 +223,123 @@ class MetricsRegistry {
   }
 
   /**
-   * Scans filesystem for active mailboxes, DLQ messages, and held CAS locks.
+   * Clears any cached filesystem gauge snapshots.
+   */
+  invalidateGaugeCache() {
+    this._gaugeCache.clear();
+  }
+
+  /**
+   * Asynchronously scans filesystem for active mailboxes, DLQ messages, poison pills, and held CAS locks.
+   * Caches results briefly (default 1500ms) to protect the daemon against Prometheus scrape storms.
    * Skips per-mailbox message file scans unless options.includeMailboxCounts is true.
    */
-  gatherFilesystemGauges(meshDir = this.baseMeshDir, options = {}) {
+  async gatherFilesystemGauges(meshDir = this.baseMeshDir, options = {}) {
+    const includeMailboxCounts = Boolean(options && options.includeMailboxCounts === true);
+    const forceRefresh = Boolean(options && options.forceRefresh === true);
+    const ttlMs = (options && Number.isFinite(options.cacheTtlMs))
+      ? options.cacheTtlMs
+      : this.gaugeCacheTtlMs;
+    const cacheKey = `${meshDir}:${includeMailboxCounts ? '1' : '0'}`;
+
+    if (!forceRefresh && ttlMs > 0) {
+      const cached = this._gaugeCache.get(cacheKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        return cached.data;
+      }
+      const inFlight = this._inFlightGaugeScans.get(cacheKey);
+      if (inFlight) {
+        return inFlight;
+      }
+    }
+
+    const scanPromise = (async () => {
+      let activeMailboxes = 0;
+      const mailboxCounts = new Map();
+      let dlqCount = 0;
+      let dlqPoisonCount = 0;
+      let activeLocks = 0;
+
+      const inboxBase = path.join(meshDir, 'inbox');
+      try {
+        const dirs = await fs.promises.readdir(inboxBase, { withFileTypes: true });
+        const subdirs = dirs.filter((d) => d.isDirectory());
+        activeMailboxes = subdirs.length;
+        if (includeMailboxCounts && subdirs.length > 0) {
+          const BATCH_SIZE = 32;
+          for (let i = 0; i < subdirs.length; i += BATCH_SIZE) {
+            const batch = subdirs.slice(i, i + BATCH_SIZE);
+            await Promise.all(
+              batch.map(async (d) => {
+                const fullDir = path.join(inboxBase, d.name);
+                try {
+                  const files = await fs.promises.readdir(fullDir);
+                  mailboxCounts.set(
+                    d.name,
+                    files.filter((f) => f.endsWith('.json') && !f.startsWith('.tmp')).length
+                  );
+                } catch {}
+              })
+            );
+          }
+        }
+      } catch {}
+
+      const dlqBase = path.join(meshDir, 'dlq');
+      const poisonBase = path.join(dlqBase, 'poison');
+      const locksBase = path.join(meshDir, 'locks');
+
+      const [dlqFiles, poisonFiles, lockFiles] = await Promise.all([
+        fs.promises.readdir(dlqBase).catch(() => null),
+        fs.promises.readdir(poisonBase).catch(() => null),
+        fs.promises.readdir(locksBase).catch(() => null)
+      ]);
+
+      if (Array.isArray(dlqFiles)) {
+        dlqCount = dlqFiles.filter((f) => f.endsWith('.json')).length;
+      }
+      if (Array.isArray(poisonFiles)) {
+        dlqPoisonCount = poisonFiles.filter((f) => f.endsWith('.json')).length;
+      }
+      if (Array.isArray(lockFiles)) {
+        activeLocks = lockFiles.filter((f) => f.endsWith('.lock')).length;
+      }
+
+      const result = {
+        activeMailboxes,
+        mailboxCounts,
+        dlqCount,
+        dlqPoisonCount,
+        activeLocks
+      };
+
+      if (ttlMs > 0) {
+        this._gaugeCache.set(cacheKey, {
+          expiresAt: Date.now() + ttlMs,
+          data: result
+        });
+      }
+
+      return result;
+    })();
+
+    if (!forceRefresh && ttlMs > 0) {
+      this._inFlightGaugeScans.set(cacheKey, scanPromise);
+    }
+
+    try {
+      return await scanPromise;
+    } finally {
+      if (this._inFlightGaugeScans.get(cacheKey) === scanPromise) {
+        this._inFlightGaugeScans.delete(cacheKey);
+      }
+    }
+  }
+
+  /**
+   * Synchronous filesystem gauge scan retained for backward-compatible synchronous render().
+   */
+  gatherFilesystemGaugesSync(meshDir = this.baseMeshDir, options = {}) {
     const includeMailboxCounts = options && options.includeMailboxCounts === true;
     let activeMailboxes = 0;
     const mailboxCounts = new Map();
@@ -265,27 +397,36 @@ class MetricsRegistry {
     };
   }
 
-  /**
-   * Syncs live gauges with disk state dynamically on every scrape/render call.
-   */
-  syncLiveGauges(meshDir = this.baseMeshDir, options = {}) {
-    const fsGauges = this.gatherFilesystemGauges(meshDir, options);
-
+  _applyFilesystemGauges(fsGauges) {
     this.setGauge('intercom_mailboxes_total', {}, fsGauges.activeMailboxes);
     this.setGauge('intercom_dlq_messages_total', {}, fsGauges.dlqCount);
+    this.setGauge('intercom_dlq_poison_messages', {}, fsGauges.dlqPoisonCount);
     this.setGauge('intercom_active_locks_total', {}, fsGauges.activeLocks);
-
     return fsGauges;
   }
 
   /**
-   * Renders the complete Prometheus exposition output.
-   * @param {object} [options={}]
+   * Asynchronously syncs live gauges with disk state (with TTL caching).
+   */
+  async syncLiveGaugesAsync(meshDir = this.baseMeshDir, options = {}) {
+    const fsGauges = await this.gatherFilesystemGauges(meshDir, options);
+    return this._applyFilesystemGauges(fsGauges);
+  }
+
+  /**
+   * Syncs live gauges with disk state dynamically on every synchronous render call.
+   */
+  syncLiveGauges(meshDir = this.baseMeshDir, options = {}) {
+    const fsGauges = this.gatherFilesystemGaugesSync(meshDir, options);
+    return this._applyFilesystemGauges(fsGauges);
+  }
+
+  /**
+   * Formats all registered counters, histograms, gauges, and process metrics
+   * into Prometheus Text Format 0.0.4.
    * @returns {string}
    */
-  render(options = {}) {
-    this.syncLiveGauges(this.baseMeshDir, options);
-
+  _formatMetricsText() {
     const lines = [];
 
     // 1. intercom_messages_total
@@ -305,13 +446,26 @@ class MetricsRegistry {
     lines.push('# TYPE intercom_delivery_latency_ms histogram');
     const latencies = Array.from(this.histograms.values()).filter((h) => h.name === 'intercom_delivery_latency_ms');
     if (latencies.length === 0) {
-      lines.push('intercom_delivery_latency_ms_count 0');
+      for (const le of DEFAULT_LATENCY_BUCKETS) {
+        lines.push(`intercom_delivery_latency_ms_bucket{le="${le}"} 0`);
+      }
+      lines.push('intercom_delivery_latency_ms_bucket{le="+Inf"} 0');
       lines.push('intercom_delivery_latency_ms_sum 0');
+      lines.push('intercom_delivery_latency_ms_count 0');
     } else {
       for (const h of latencies) {
         const lbl = this.formatLabels(h.labels);
-        lines.push(`intercom_delivery_latency_ms_count${lbl} ${h.count}`);
+        const buckets = Array.isArray(h.buckets)
+          ? h.buckets
+          : DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }));
+        for (const b of buckets) {
+          const bucketLbl = this.formatLabels({ ...h.labels, le: String(b.le) });
+          lines.push(`intercom_delivery_latency_ms_bucket${bucketLbl} ${b.count}`);
+        }
+        const infLbl = this.formatLabels({ ...h.labels, le: '+Inf' });
+        lines.push(`intercom_delivery_latency_ms_bucket${infLbl} ${h.count}`);
         lines.push(`intercom_delivery_latency_ms_sum${lbl} ${h.sum.toFixed(2)}`);
+        lines.push(`intercom_delivery_latency_ms_count${lbl} ${h.count}`);
       }
     }
 
@@ -336,6 +490,18 @@ class MetricsRegistry {
     } else {
       for (const g of dlqGauges) {
         lines.push(`intercom_dlq_messages_total${this.formatLabels(g.labels)} ${g.value}`);
+      }
+    }
+
+    // 4b. intercom_dlq_poison_messages
+    lines.push('# HELP intercom_dlq_poison_messages Total count of poison-pill messages quarantined in DLQ');
+    lines.push('# TYPE intercom_dlq_poison_messages gauge');
+    const poisonGauges = Array.from(this.gauges.values()).filter((g) => g.name === 'intercom_dlq_poison_messages');
+    if (poisonGauges.length === 0) {
+      lines.push('intercom_dlq_poison_messages 0');
+    } else {
+      for (const g of poisonGauges) {
+        lines.push(`intercom_dlq_poison_messages${this.formatLabels(g.labels)} ${g.value}`);
       }
     }
 
@@ -400,6 +566,35 @@ class MetricsRegistry {
   }
 
   /**
+   * Asynchronously renders the complete Prometheus exposition output without blocking the event loop.
+   * @param {object} [options={}]
+   * @returns {Promise<string>}
+   */
+  async renderAsync(options = {}) {
+    await this.syncLiveGaugesAsync(this.baseMeshDir, options);
+    return this._formatMetricsText();
+  }
+
+  /**
+   * Renders the complete Prometheus exposition output synchronously.
+   * @param {object} [options={}]
+   * @returns {string}
+   */
+  render(options = {}) {
+    this.syncLiveGauges(this.baseMeshDir, options);
+    return this._formatMetricsText();
+  }
+
+  /**
+   * Async alias for renderAsync() conforming to Prometheus exposition format.
+   * @param {object} [options={}]
+   * @returns {Promise<string>}
+   */
+  async formatPrometheusAsync(options = {}) {
+    return this.renderAsync(options);
+  }
+
+  /**
    * Alias for render() conforming to Prometheus exposition format.
    * @returns {string}
    */
@@ -420,10 +615,16 @@ const metrics = new MetricsRegistry();
  * @returns {http.Server}
  */
 function startMetricsServer(port = 9102, host = '127.0.0.1') {
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     if (req.url === '/metrics' || req.url === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
-      res.end(metrics.formatPrometheus());
+      try {
+        const payload = await metrics.formatPrometheusAsync();
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+        res.end(payload);
+      } catch (err) {
+        res.writeHead(500);
+        res.end(err && err.message ? err.message : 'Metrics error');
+      }
     } else {
       res.writeHead(404);
       res.end('Not Found');
@@ -440,5 +641,6 @@ module.exports = {
   MetricsRegistry,
   MetricsCollector,
   metrics,
-  startMetricsServer
+  startMetricsServer,
+  DEFAULT_LATENCY_BUCKETS
 };

@@ -1,4 +1,4 @@
-﻿// src/bridges/a2a.js - Agent2Agent (A2A) Protocol Bridge & Agent Card Provider
+// src/bridges/a2a.js - Agent2Agent (A2A) Protocol Bridge & Agent Card Provider
 const { listActiveMailboxes } = require('../core/mesh');
 const { getPort } = require('../config');
 
@@ -174,27 +174,34 @@ function processA2AMessage(payload, dispatchFn) {
   const taskId = "task-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7);
   const dispatched = dispatchFn(from, to, text);
 
-  const taskRecord = {
-    taskId: taskId,
-    status: "SUBMITTED",
-    createdTime: new Date().toISOString(),
-    updatedTime: new Date().toISOString(),
-    recipient: to,
-    sender: from,
-    message: {
-      role: "agent",
-      content: {
-        text: `Delivered to companion '${to}' inbox via Intercom Global mesh. (Message ID: ${dispatched.id})`
+  const finalizeTask = (resolvedDispatch) => {
+    const taskRecord = {
+      taskId: taskId,
+      status: "SUBMITTED",
+      createdTime: new Date().toISOString(),
+      updatedTime: new Date().toISOString(),
+      recipient: to,
+      sender: from,
+      message: {
+        role: "agent",
+        content: {
+          text: `Delivered to companion '${to}' inbox via Intercom Global mesh. (Message ID: ${resolvedDispatch.id})`
+        }
+      },
+      metadata: {
+        meshId: resolvedDispatch.id,
+        timestamp: resolvedDispatch.timestamp
       }
-    },
-    metadata: {
-      meshId: dispatched.id,
-      timestamp: dispatched.timestamp
-    }
+    };
+
+    pruneAndStoreTask(taskId, taskRecord);
+    return taskRecord;
   };
 
-  pruneAndStoreTask(taskId, taskRecord);
-  return taskRecord;
+  if (dispatched && typeof dispatched.then === 'function') {
+    return dispatched.then(finalizeTask);
+  }
+  return finalizeTask(dispatched);
 }
 
 function getA2ATask(taskId) {

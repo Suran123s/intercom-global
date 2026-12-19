@@ -3,15 +3,21 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
+const { metrics } = require('./metrics');
 const {
   readInbox,
+  readInboxAsync,
   safeWriteJson,
   acquireLockSync,
   releaseLockSync,
+  retryNtfsOperation,
   retryNtfsOperationSync,
+  atomicWriteFile,
   atomicWriteFileSync,
+  updateDiscreteEnvelopeAsync,
   updateDiscreteEnvelopeSync,
   getInboxFile,
+  withLockAsync,
   withLockSync,
   sanitizeAgentName,
   sanitizeName
@@ -45,6 +51,14 @@ function withDlqLockSync(fn) {
   } finally {
     releaseLockSync(lock);
   }
+}
+
+/**
+ * Executes an async function holding the CAS lock for the dead-letter queue
+ * without blocking the event loop (uses setTimeout jittered backoff).
+ */
+async function withDlqLockAsync(fn) {
+  return withLockAsync('dlq_storage', fn, { ttlMs: 5000, timeoutMs: 10000 });
 }
 
 /**
@@ -126,6 +140,54 @@ function getDlq() {
 }
 
 /**
+ * Asynchronously reads all dead-letter messages sorted chronologically by enqueue time.
+ * @returns {Promise<Array<object>>}
+ */
+async function getDlqAsync() {
+  const dlqDir = getDlqDir();
+  const dlqFile = getDlqFile();
+  const items = [];
+  const seenIds = new Set();
+
+  try {
+    await fs.promises.mkdir(dlqDir, { recursive: true });
+    const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.startsWith('.tmp')) continue;
+      try {
+        const content = await fs.promises.readFile(path.join(dlqDir, f), 'utf8');
+        const parsed = JSON.parse(content);
+        if (parsed && parsed.id) {
+          items.push(parsed);
+          seenIds.add(String(parsed.id));
+        }
+      } catch {}
+    }
+  } catch {}
+
+  try {
+    const content = await fs.promises.readFile(dlqFile, 'utf8');
+    const legacy = JSON.parse(content);
+    if (Array.isArray(legacy)) {
+      for (const item of legacy) {
+        if (item && item.id && !seenIds.has(String(item.id))) {
+          items.push(item);
+          seenIds.add(String(item.id));
+        }
+      }
+    }
+  } catch {}
+
+  items.sort((a, b) => {
+    const tA = new Date(a.enqueuedAt || 0).getTime();
+    const tB = new Date(b.enqueuedAt || 0).getTime();
+    return tA - tB;
+  });
+
+  return items;
+}
+
+/**
  * Enqueues a failed message into discrete DLQ storage under directory CAS lock (#41, #43)
  * @param {object} msgObj 
  * @param {string} failureReason 
@@ -145,6 +207,7 @@ function enqueueDlq(msgObj, failureReason) {
 
     const targetFile = path.join(dlqDir, `${entryId}.json`);
     atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2));
+    metrics.recordDlqEnqueue(entry.failureReason);
 
     console.error(`[DLQ ENQUEUED] Message #${entry.id} to "${entry.to}" added to Dead Letter Queue (${entry.failureReason})`);
     return entry;
@@ -173,6 +236,33 @@ function clearDlq() {
     if (fs.existsSync(dlqFile)) {
       safeWriteJson(dlqFile, []);
     }
+  });
+}
+
+/**
+ * Asynchronously clears all dead-letter messages under async directory CAS lock.
+ */
+async function clearDlqAsync() {
+  const dlqDir = getDlqDir();
+  const dlqFile = getDlqFile();
+  await fs.promises.mkdir(dlqDir, { recursive: true }).catch(() => {});
+
+  await withDlqLockAsync(async () => {
+    try {
+      const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
+      for (const f of files) {
+        if (f.endsWith('.json') || f.startsWith('.tmp')) {
+          try {
+            await retryNtfsOperation(() => fs.promises.unlink(path.join(dlqDir, f)));
+          } catch {}
+        }
+      }
+    } catch {}
+
+    try {
+      await fs.promises.access(dlqFile);
+      await atomicWriteFile(dlqFile, JSON.stringify([], null, 2));
+    } catch {}
   });
 }
 
@@ -314,6 +404,92 @@ function getMessageStatus(agentName, msgId) {
   return null;
 }
 
+/**
+ * Asynchronously updates status/result/read fields on a discrete inbox envelope (or legacy fallback)
+ * without blocking the event loop.
+ */
+async function updateMessageStatusAsync(agentName, msgId, status, result = null) {
+  const applyUpdate = (m) => {
+    const next = {
+      ...m,
+      status,
+      statusUpdatedAt: new Date().toISOString()
+    };
+    if (result !== null) next.result = result;
+    if (status === 'COMPLETED' || status === 'ACKNOWLEDGED') {
+      next.read = true;
+      if (next.metadata && typeof next.metadata === 'object') {
+        next.metadata = { ...next.metadata, read: true };
+      }
+    }
+    return next;
+  };
+
+  try {
+    const discreteUpdated = await updateDiscreteEnvelopeAsync(agentName, msgId, applyUpdate);
+    if (discreteUpdated) {
+      return discreteUpdated;
+    }
+  } catch {
+    // Fall through to legacy check if agentName is non-discrete (e.g. contains '#')
+  }
+
+  const cleanLegacy = sanitizeName(agentName);
+  const legacyFile = getInboxFile(cleanLegacy);
+  try {
+    await fs.promises.access(legacyFile);
+  } catch {
+    return null;
+  }
+
+  return withLockAsync(`legacy_${cleanLegacy}`, async () => {
+    try {
+      const raw = await retryNtfsOperation(() => fs.promises.readFile(legacyFile, 'utf8'));
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) return null;
+      let updatedMsg = null;
+      const nextList = list.map((m) => {
+        if (m && String(m.id) === String(msgId)) {
+          updatedMsg = applyUpdate(m);
+          return updatedMsg;
+        }
+        return m;
+      });
+      if (updatedMsg) {
+        await atomicWriteFile(legacyFile, JSON.stringify(nextList, null, 2));
+      }
+      return updatedMsg;
+    } catch {
+      return null;
+    }
+  }, { ttlMs: 5000, timeoutMs: 10000 });
+}
+
+/**
+ * Asynchronously looks up message status across the recipient's inbox and DLQ.
+ */
+async function getMessageStatusAsync(agentName, msgId) {
+  const inbox = await readInboxAsync(agentName);
+  const found = inbox.find(m => String(m.id) === String(msgId));
+  if (found) {
+    if (typeof found.toJSON === 'function') {
+      const serialized = found.toJSON();
+      if (found.status !== undefined) serialized.status = found.status;
+      if (found.statusUpdatedAt !== undefined) serialized.statusUpdatedAt = found.statusUpdatedAt;
+      if (found.result !== undefined) serialized.result = found.result;
+      if (found.deadLetterReason !== undefined) serialized.deadLetterReason = found.deadLetterReason;
+      return serialized;
+    }
+    return found;
+  }
+
+  const dlq = await getDlqAsync();
+  const inDlq = dlq.find(m => String(m.id) === String(msgId));
+  if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
+
+  return null;
+}
+
 async function retryWithBackoff(taskFn, maxAttempts = 3, initialDelayMs = 1000) {
   let attempt = 0;
   let delay = initialDelayMs;
@@ -338,14 +514,19 @@ async function retryWithBackoff(taskFn, maxAttempts = 3, initialDelayMs = 1000) 
 
 module.exports = {
   getDlq,
+  getDlqAsync,
   enqueueDlq,
   clearDlq,
+  clearDlqAsync,
   getDlqMessage,
   deleteDlqMessage,
   migrateLegacyDlqSync,
   withDlqLockSync,
+  withDlqLockAsync,
   updateMessageStatus,
+  updateMessageStatusAsync,
   getMessageStatus,
+  getMessageStatusAsync,
   retryWithBackoff,
   getDlqFile,
   getDlqDir,

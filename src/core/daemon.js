@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const { getPort, getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
-const { writeMessage, writeMessageSync, readInbox, validateAgentName } = require('./mesh');
+const { writeMessage, readInboxAsync, validateAgentName } = require('./mesh');
+const { metrics } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
 
@@ -187,21 +188,34 @@ class IntercomDaemon {
       handleInterrupt: (body) => this.handleInterrupt(body),
       onShutdown: () => this.stop(),
       broadcastEvent: (type, payload) => this.broadcastEvent(type, payload),
-      dispatchMessage: (from, to, message) => {
+      dispatchMessage: async (from, to, message) => {
+        const startMs = performance.now();
         const envelope = MessageEnvelope.create({
           sender: from,
           recipient: to,
           type: 'task_dispatch',
           payload: { message }
         });
-        writeMessageSync(to, envelope);
+        await writeMessage(to, envelope);
         const packet = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
         const clientSet = this.sseClients.get(envelope.recipient);
+        let deliveredCount = 0;
         if (clientSet && clientSet.size > 0) {
           for (const clientRes of Array.from(clientSet)) {
-            this._writeSsePacket(envelope.recipient, clientRes, packet);
+            if (this._writeSsePacket(envelope.recipient, clientRes, packet)) {
+              deliveredCount++;
+            }
           }
         }
+        if (deliveredCount > 0) {
+          metrics.recordFastQueueDelivery('fast-path-sse');
+        }
+        metrics.recordMessageDelivered(
+          envelope.type,
+          envelope.recipient,
+          deliveredCount > 0 ? 'delivered_fast_path' : 'delivered_safe_path',
+          Math.max(0.01, performance.now() - startMs)
+        );
         return {
           id: envelope.id,
           from,
@@ -219,6 +233,7 @@ class IntercomDaemon {
    * Handles message send with Fast-Path in-memory delivery and durable Safe-Path discrete persistence
    */
   async handleSend(body = {}) {
+    const startMs = performance.now();
     let envelope;
     if (body.id && body.timestamp && body.sender && body.recipient) {
       envelope = MessageEnvelope.fromJSON(body);
@@ -250,8 +265,11 @@ class IntercomDaemon {
 
     // Always persist durably to the discrete file-mesh even on Fast-Path SSE delivery
     const writeResult = await writeMessage(recipient, envelope);
+    const latencyMs = Math.max(0.01, performance.now() - startMs);
 
     if (deliveredCount > 0) {
+      metrics.recordFastQueueDelivery('fast-path-sse');
+      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs);
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
@@ -261,6 +279,7 @@ class IntercomDaemon {
       };
     }
 
+    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs);
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
@@ -317,7 +336,7 @@ class IntercomDaemon {
 
     // Drain existing pending discrete inbox messages
     try {
-      const pending = await readInbox(agentName);
+      const pending = await readInboxAsync(agentName);
       for (const env of pending) {
         if (cleaned) break;
         const ok = this._writeSsePacket(
