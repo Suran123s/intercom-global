@@ -23,7 +23,7 @@ const {
   listActiveAgents
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
-const { getPort, getMeshDir } = require('../config');
+const { getPort, getMeshDir, getAuthHeaders } = require('../config');
 
 const MCP_TOOLS = [
     {
@@ -224,7 +224,7 @@ function startMcpServer() {
         try {
           const res = await fetch(`http://127.0.0.1:${getPort()}/api/intercom/send`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)
           });

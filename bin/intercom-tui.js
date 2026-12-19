@@ -41,7 +41,7 @@ const { MessageEnvelope } = require("../src/core/message");
 const { listActiveAgents } = require("../src/core/registry");
 const { diagnoseMesh } = require("../src/controllers/autowake");
 const { getDlq }       = require("../src/core/dlq");
-const { getMeshDir, getPort, MESH_DIR, PORT } = require("../src/config");
+const { getMeshDir, getPort, getAuthHeaders, MESH_DIR, PORT } = require("../src/config");
 
 // ─────────────────────────────────────────────────────────────────
 //  ANSI colour constants & Theme Palettes (deep-dark charcoal #0d1117 + light slate)
@@ -2936,7 +2936,7 @@ async function dispatchMessage(isChannel, target, body) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
         signal: AbortSignal.timeout(500)
       });
@@ -2971,7 +2971,7 @@ async function dispatchMessage(isChannel, target, body) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/intercom/send`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(envelope.toJSON()),
         signal: AbortSignal.timeout(700)
       });

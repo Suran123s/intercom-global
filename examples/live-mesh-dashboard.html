@@ -90,6 +90,8 @@ textarea{resize:vertical;min-height:56px}
   <span id="conn-badge" class="badge badge-offline">● Connecting...</span>
   <span style="color:var(--muted);font-size:12px">SSE: <code>http://127.0.0.1:4150</code></span>
   <span style="flex:1"></span>
+  <input id="auth-token-input" type="password" placeholder="Bearer token (INTERCOM_AUTH_TOKEN)" style="width:220px;padding:4px 8px;font-size:12px" />
+  <button class="btn btn-secondary btn-sm" onclick="saveAuthToken()">Set Token</button>
   <button class="btn btn-secondary btn-sm" onclick="refreshAll()">↺ Refresh</button>
   <button class="btn btn-primary btn-sm" onclick="openSendModal()">+ Send Message</button>
 </header>
@@ -201,10 +203,57 @@ textarea{resize:vertical;min-height:56px}
 const BASE = 'http://127.0.0.1:4150';
 let selectedAgent = null;
 const activityLog = [];
+let activeEventSource = null;
 
-// SSE connection
+function getAuthToken() {
+  const params = new URLSearchParams(window.location.search);
+  const queryToken = params.get('token');
+  if (queryToken) {
+    try { localStorage.setItem('intercom_auth_token', queryToken.trim()); } catch {}
+    return queryToken.trim();
+  }
+  try {
+    return (localStorage.getItem('intercom_auth_token') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveAuthToken() {
+  const input = document.getElementById('auth-token-input');
+  const token = input ? input.value.trim() : '';
+  try {
+    if (token) localStorage.setItem('intercom_auth_token', token);
+    else localStorage.removeItem('intercom_auth_token');
+  } catch {}
+  showToast(token ? 'Bearer token saved' : 'Bearer token cleared');
+  connectSSE();
+  refreshAll();
+}
+
+function authHeaders(extra = {}) {
+  const token = getAuthToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+}
+
+function authFetch(url, options = {}) {
+  return fetch(url, {
+    ...options,
+    headers: authHeaders(options.headers || {})
+  });
+}
+
+// SSE connection (requires INTERCOM_ALLOW_QUERY_TOKEN=1 for browser EventSource query auth)
 function connectSSE() {
-  const es = new EventSource(`${BASE}/api/intercom/events`);
+  if (activeEventSource) {
+    try { activeEventSource.close(); } catch {}
+  }
+  const token = getAuthToken();
+  const sseUrl = token
+    ? `${BASE}/api/intercom/events?token=${encodeURIComponent(token)}`
+    : `${BASE}/api/intercom/events`;
+  const es = new EventSource(sseUrl);
+  activeEventSource = es;
   es.onopen = () => {
     document.getElementById('conn-badge').className = 'badge badge-online';
     document.getElementById('conn-badge').textContent = '● Mesh Online';
@@ -240,9 +289,9 @@ function renderActivity() {
 // Agents
 async function loadAgents() {
   try {
-    const res = await fetch(`${BASE}/api/intercom/inbox?agent=_list_all`);
+    const res = await authFetch(`${BASE}/api/intercom/inbox?agent=_list_all`);
     // Agent list from peers endpoint
-    const peersRes = await fetch(`${BASE}/api/intercom/send`, { method: 'OPTIONS' });
+    const peersRes = await authFetch(`${BASE}/api/intercom/send`, { method: 'OPTIONS' });
   } catch {}
   // Always use doctor + manual
   loadAgentsFromDoctor();
@@ -251,7 +300,7 @@ async function loadAgents() {
 async function loadAgentsFromDoctor() {
   try {
     // Use mailbox endpoint
-    const res = await fetch(`${BASE}/api/intercom/inbox?agent=suran`);
+    const res = await authFetch(`${BASE}/api/intercom/inbox?agent=suran`);
     // We'll get the list from a GET to inbox listing
   } catch {}
   // Fallback: load from known peer names via fetch
@@ -261,7 +310,7 @@ async function loadAgentsFromDoctor() {
 async function loadPeersDirect() {
   // intercom server exposes GET /api/intercom/peers
   try {
-    const res = await fetch(`${BASE}/api/intercom/peers`);
+    const res = await authFetch(`${BASE}/api/intercom/peers`);
     if (res.ok) {
       const peers = await res.json();
       renderAgents(peers);
@@ -310,7 +359,7 @@ async function loadMessages(agent) {
   if (!agent) { el.innerHTML = '<div class="empty-state"><div class="icon">👈</div>Select an agent</div>'; return; }
   el.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:8px"><span class="spinner"></span>Loading...</div>';
   try {
-    const res = await fetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(agent)}`);
+    const res = await authFetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(agent)}`);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const msgs = await res.json();
     if (msgs.length === 0) {
@@ -339,7 +388,7 @@ async function loadHealth() {
   const el = document.getElementById('health-list');
   el.innerHTML = '<div style="color:var(--muted);font-size:12px"><span class="spinner"></span>Probing...</div>';
   try {
-    const res = await fetch(`${BASE}/api/intercom/doctor`);
+    const res = await authFetch(`${BASE}/api/intercom/doctor`);
     if (res.ok) {
       const h = await res.json();
       renderHealth(h);
@@ -378,7 +427,7 @@ function copyHint(hint) {
 // Channels
 async function loadChannels() {
   try {
-    const res = await fetch(`${BASE}/api/intercom/channels`);
+    const res = await authFetch(`${BASE}/api/intercom/channels`);
     if (!res.ok) throw new Error();
     const channels = await res.json();
     const el = document.getElementById('channels-list');
@@ -389,7 +438,7 @@ async function loadChannels() {
     // Load each channel's messages
     const chansWithMsgs = await Promise.all(channels.map(async c => {
       try {
-        const r = await fetch(`${BASE}/api/intercom/channels/${encodeURIComponent(c.name)}`);
+        const r = await authFetch(`${BASE}/api/intercom/channels/${encodeURIComponent(c.name)}`);
         const msgs = r.ok ? await r.json() : [];
         return { ...c, msgs };
       } catch { return { ...c, msgs: [] }; }
@@ -415,7 +464,7 @@ async function loadChannels() {
 // DLQ
 async function loadDLQ() {
   try {
-    const res = await fetch(`${BASE}/api/intercom/dlq`);
+    const res = await authFetch(`${BASE}/api/intercom/dlq`);
     if (!res.ok) throw new Error();
     const dlq = await res.json();
     const el = document.getElementById('dlq-list');
@@ -438,7 +487,7 @@ async function loadDLQ() {
 
 async function clearDLQ() {
   try {
-    await fetch(`${BASE}/api/intercom/dlq/clear`, { method:'POST' });
+    await authFetch(`${BASE}/api/intercom/dlq/clear`, { method:'POST' });
     showToast('DLQ cleared');
     loadDLQ();
   } catch { showToast('Failed — daemon offline?', true); }
@@ -453,7 +502,7 @@ async function sendMsg() {
   try {
     const isBroadcast = to.includes(',') || to === 'all';
     const url = isBroadcast ? `${BASE}/api/intercom/broadcast` : `${BASE}/api/intercom/send`;
-    const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ from, to, message: msg }) });
+    const res = await authFetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ from, to, message: msg }) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     showToast(`✔ Sent to ${to.toUpperCase()}`);
     document.getElementById('s-msg').value = '';
@@ -468,7 +517,7 @@ async function sendChannel() {
   const msg = document.getElementById('c-msg').value.trim();
   if (!channel || !msg) { showToast('Fill in Channel and Message', true); return; }
   try {
-    const res = await fetch(`${BASE}/api/intercom/channels/send`, {
+    const res = await authFetch(`${BASE}/api/intercom/channels/send`, {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ channel, from, message: msg })
     });
@@ -485,12 +534,12 @@ async function wakeAgent() {
   const autoSpawn = document.getElementById('w-autospawn').checked;
   if (!to || !msg) { showToast('Fill in Target and Task', true); return; }
   try {
-    const res = await fetch(`${BASE}/api/intercom/send`, {
+    const res = await authFetch(`${BASE}/api/intercom/send`, {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ from: 'dashboard', to, message: `[AutoWake] ${msg}` })
     });
     if (autoSpawn) {
-      fetch(`${BASE}/api/intercom/spawn`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ agent: to }) }).catch(() => {});
+      authFetch(`${BASE}/api/intercom/spawn`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ agent: to }) }).catch(() => {});
     }
     showToast(`✔ Wake signal dispatched to ${to.toUpperCase()}`);
     document.getElementById('w-msg').value = '';
@@ -501,7 +550,7 @@ async function wakeAgent() {
 async function clearSelectedInbox() {
   if (!selectedAgent) return;
   try {
-    await fetch(`${BASE}/api/intercom/send`, { method:'DELETE', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ agent: selectedAgent }) });
+    await authFetch(`${BASE}/api/intercom/send`, { method:'DELETE', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ agent: selectedAgent }) });
   } catch {}
   // Fall back to CLI approach — just reload
   showToast(`Run: intercom clear --agent ${selectedAgent}`);
@@ -546,6 +595,9 @@ function escHtml(s) {
 }
 
 // Boot
+const initialToken = getAuthToken();
+const tokenInputEl = document.getElementById('auth-token-input');
+if (tokenInputEl && initialToken) tokenInputEl.value = initialToken;
 connectSSE();
 refreshAll();
 renderActivity();

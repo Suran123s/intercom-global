@@ -4,7 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const { spawn, execSync } = require('child_process');
-const { PORT, MESH_DIR, getPort, getMeshDir, getBrokerConnectTarget } = require('./config');
+const { PORT, MESH_DIR, getPort, getMeshDir, getAuthHeaders, getBrokerConnectTarget } = require('./config');
 const { MessageEnvelope } = require('./core/message');
 const {
   writeMessage,
@@ -258,7 +258,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         try {
           const res = await fetch(`http://127.0.0.1:${getPort()}/api/intercom/send`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)
           });
@@ -379,7 +379,7 @@ async function run(rawArgv = process.argv.slice(2)) {
             port,
             path: `/api/intercom/events?agent=${encodeURIComponent(cleanAgent)}`,
             method: 'GET',
-            headers: { 'Accept': 'text/event-stream' }
+            headers: getAuthHeaders({ 'Accept': 'text/event-stream' })
           }, (res) => {
             if (res.statusCode !== 200) {
               res.resume();
@@ -613,6 +613,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         if (daemonStatus.running) {
           try {
             const res = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+              headers: getAuthHeaders(),
               signal: AbortSignal.timeout(1500)
             });
             if (res.ok) {
