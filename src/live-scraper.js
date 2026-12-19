@@ -1,6 +1,8 @@
 // src/live-scraper.js - Live Open Registry Scraper, Ultra-Purified Parser & Dynamic MD Hydrator
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
+const net = require('net');
 const { spawn } = require('child_process');
 const { PORT, MESH_DIR, ROOT_DIR, getMeshDir } = require('./config');
 const { isEphemeralMailboxName, retryNtfsOperationSync } = require('./core/mesh');
@@ -10,6 +12,7 @@ const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 const OFFLINE_COOLDOWN_MS = 2 * 60 * 1000;
 const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_CACHE_PATH = path.join(MESH_DIR, 'purified-live-cache.json');
 
 const SCRAPE_SOURCES = [
@@ -747,8 +750,211 @@ function purifyScrapedData(rawDatasets = [], options = {}) {
   };
 }
 
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'metadata.google.internal',
+  'metadata.goog'
+]);
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function isBlockedIpv4Octets(a, b, c) {
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified / current network)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+  return false;
+}
+
+function isBlockedIpv4(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return true;
+  const octets = parts.map(p => Number(p));
+  if (octets.some(o => !Number.isInteger(o) || o < 0 || o > 255)) return true;
+  return isBlockedIpv4Octets(octets[0], octets[1], octets[2]);
+}
+
+function parseIpv6ToGroups(rawIp) {
+  let ip = rawIp.toLowerCase();
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+
+  if (ip.includes('.')) {
+    const lastColon = ip.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const ipv4Part = ip.slice(lastColon + 1);
+    if (net.isIP(ipv4Part) !== 4) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+
+  let groups;
+  if (halves.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+
+  const parsed = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  if (parsed.some(n => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  return parsed;
+}
+
+function isBlockedIpv6(ip) {
+  const g = parseIpv6ToGroups(ip);
+  if (!g) return true; // fail closed on unparseable IPv6
+
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+  // Unspecified (::) and Loopback (::1)
+  if (allZeroPrefix && g[4] === 0 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) {
+    return true;
+  }
+  // IPv4-mapped IPv6 (::ffff:0:0/96)
+  if (allZeroPrefix && g[4] === 0 && g[5] === 0xffff) {
+    return isBlockedIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (allZeroPrefix && g[4] === 0xffff && g[5] === 0) {
+    return isBlockedIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // Deprecated IPv4-compatible IPv6 (::/96)
+  if (allZeroPrefix && g[4] === 0 && g[5] === 0) {
+    return isBlockedIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isBlockedIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // 6to4 (2002::/16) with embedded IPv4
+  if (g[0] === 0x2002) {
+    return isBlockedIpv4Octets(g[1] >> 8, g[1] & 0xff, g[2] >> 8);
+  }
+  // Unique Local Address (fc00::/7)
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local (fe80::/10)
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // Site-local deprecated (fec0::/10)
+  if ((g[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast (ff00::/8)
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  // Documentation (2001:db8::/32)
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+
+  return false;
+}
+
 /**
- * Fetches a URL with strict HTTP(S) scheme validation and fast timeout (no timer leaks).
+ * Checks whether an IP address (IPv4 or IPv6, including IPv4-mapped IPv6) falls in a
+ * loopback, RFC1918 private, link-local/metadata, ULA, or otherwise non-public range.
+ * @param {string} rawIp
+ * @returns {boolean}
+ */
+function isBlockedIpAddress(rawIp) {
+  if (typeof rawIp !== 'string' || !rawIp.trim()) return true;
+  let cleaned = rawIp.trim();
+  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  const zoneIdx = cleaned.indexOf('%');
+  const bare = zoneIdx !== -1 ? cleaned.slice(0, zoneIdx) : cleaned;
+  const family = net.isIP(bare);
+  if (family === 4) return isBlockedIpv4(bare);
+  if (family === 6) return isBlockedIpv6(bare);
+  return true;
+}
+
+/**
+ * Validates that a URL uses http:/https:, is not a restricted hostname or non-public IP literal,
+ * and resolves via DNS exclusively to safe public IP addresses.
+ * @param {string} rawUrl
+ * @param {object} [options] { dnsLookup?: Function, allowUnresolved?: boolean }
+ * @returns {Promise<URL>}
+ */
+async function assertSafePublicUrl(rawUrl, options = {}) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch (err) {
+    throw new Error(`Invalid URL: ${err.message}`);
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported protocol: ${parsedUrl.protocol}`);
+  }
+
+  let host = (parsedUrl.hostname || '').trim().toLowerCase();
+  if (!host) {
+    throw new Error('Invalid URL: missing hostname');
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  const normalizedHost = host.replace(/\.+$/, '');
+  if (!normalizedHost) {
+    throw new Error('Invalid URL: empty hostname');
+  }
+
+  const ipFamily = net.isIP(normalizedHost);
+  if (ipFamily === 4 || ipFamily === 6) {
+    if (isBlockedIpAddress(normalizedHost)) {
+      throw new Error(`SSRF blocked: restricted IP address ${normalizedHost}`);
+    }
+    return parsedUrl;
+  }
+
+  if (BLOCKED_HOSTNAMES.has(normalizedHost) || normalizedHost.endsWith('.localhost')) {
+    throw new Error(`SSRF blocked: restricted hostname ${normalizedHost}`);
+  }
+
+  const lookupFn = typeof options.dnsLookup === 'function' ? options.dnsLookup : dns.promises.lookup;
+  let records;
+  try {
+    records = await lookupFn(normalizedHost, { all: true });
+  } catch (err) {
+    const code = err && err.code;
+    if (options.allowUnresolved && (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ENODATA')) {
+      return parsedUrl;
+    }
+    throw new Error(`SSRF blocked: DNS lookup failed for ${normalizedHost}: ${err?.message || 'unknown error'}`);
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`SSRF blocked: DNS lookup returned no addresses for ${normalizedHost}`);
+  }
+
+  for (const rec of records) {
+    const addr = typeof rec === 'string' ? rec : rec?.address;
+    if (!addr || isBlockedIpAddress(addr)) {
+      throw new Error(`SSRF blocked: ${normalizedHost} resolved to restricted IP ${addr || 'unknown'}`);
+    }
+  }
+
+  return parsedUrl;
+}
+
+/**
+ * Fetches a URL with strict HTTP(S) scheme validation, DNS-resolved SSRF IP blocking,
+ * validated manual redirect handling, and fast timeout (no timer leaks).
  * @param {string} url
  * @param {object} [options]
  * @returns {Promise<{ ok: boolean, status: number, contentType: string, bodyText: string, json?: any, error?: string }>}
@@ -763,16 +969,22 @@ async function fetchWithTimeout(url, options = {}) {
   const maxResponseBytes = Number.isFinite(capCandidate) && capCandidate >= 0
     ? capCandidate
     : DEFAULT_MAX_RESPONSE_BYTES;
-  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const maxRedirectsCandidate = options.maxRedirects !== undefined && options.maxRedirects !== null
+    ? Number(options.maxRedirects)
+    : NaN;
+  const maxRedirects = Number.isInteger(maxRedirectsCandidate) && maxRedirectsCandidate >= 0
+    ? maxRedirectsCandidate
+    : DEFAULT_MAX_REDIRECTS;
+  const hasCustomFetch = typeof options.fetchImpl === 'function';
+  const fetchImpl = hasCustomFetch ? options.fetchImpl : globalThis.fetch;
+  const allowUnresolved = hasCustomFetch && typeof options.dnsLookup !== 'function';
+  const ssrfOpts = { dnsLookup: options.dnsLookup, allowUnresolved };
 
-  let parsedUrl;
+  let currentUrl;
   try {
-    parsedUrl = new URL(url);
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      return { ok: false, status: 0, contentType: '', bodyText: '', error: `Unsupported protocol: ${parsedUrl.protocol}` };
-    }
+    currentUrl = await assertSafePublicUrl(url, ssrfOpts);
   } catch (err) {
-    return { ok: false, status: 0, contentType: '', bodyText: '', error: `Invalid URL: ${err.message}` };
+    return { ok: false, status: 0, contentType: '', bodyText: '', error: err?.message || 'Blocked URL' };
   }
 
   if (typeof fetchImpl !== 'function') {
@@ -784,15 +996,47 @@ async function fetchWithTimeout(url, options = {}) {
   if (timer && typeof timer.unref === 'function') timer.unref();
 
   try {
-    const res = await fetchImpl(parsedUrl.toString(), {
-      method: 'GET',
-      redirect: options.redirect === 'follow' ? 'follow' : 'error',
-      headers: {
-        'Accept': 'application/json, text/html, text/plain;q=0.9',
-        'User-Agent': 'intercom-global-live-scraper/2.0.0'
-      },
-      signal: controller.signal
-    });
+    let res;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      res = await fetchImpl(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'Accept': 'application/json, text/html, text/plain;q=0.9',
+          'User-Agent': 'intercom-global-live-scraper/2.0.0'
+        },
+        signal: controller.signal
+      });
+
+      const location = (res && res.headers && typeof res.headers.get === 'function')
+        ? res.headers.get('location')
+        : null;
+
+      if (REDIRECT_STATUS_CODES.has(res.status) && location) {
+        if (res.body && typeof res.body.cancel === 'function') {
+          try { await res.body.cancel(); } catch {}
+        }
+        if (hop >= maxRedirects) {
+          return {
+            ok: false,
+            status: res.status || 0,
+            contentType: '',
+            bodyText: '',
+            error: `Too many redirects (exceeded max ${maxRedirects})`
+          };
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch (err) {
+          return { ok: false, status: 0, contentType: '', bodyText: '', error: `Invalid redirect URL: ${err.message}` };
+        }
+        currentUrl = await assertSafePublicUrl(nextUrl.toString(), ssrfOpts);
+        continue;
+      }
+
+      break;
+    }
 
     const contentType = (res.headers && typeof res.headers.get === 'function')
       ? (res.headers.get('content-type') || '')
@@ -1637,6 +1881,7 @@ module.exports = {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_TTL_MS,
   DEFAULT_MAX_RESPONSE_BYTES,
+  DEFAULT_MAX_REDIRECTS,
   DEFAULT_CACHE_PATH,
   SCRAPE_SOURCES,
   QODER_ALLOWED_MODELS,
@@ -1653,6 +1898,8 @@ module.exports = {
   scoreModel,
   normalizeModelRecord,
   purifyScrapedData,
+  isBlockedIpAddress,
+  assertSafePublicUrl,
   fetchWithTimeout,
   scrapeUrl,
   probeLocalRuntime,
