@@ -69,7 +69,8 @@ describe('Milestone 4 — #92: Multi-Client Fast-Path SSE Real-Time Integration'
           method: 'GET',
           headers: {
             Accept: 'text/event-stream',
-            Connection: 'keep-alive'
+            Connection: 'keep-alive',
+            Authorization: `Bearer ${server.authToken}`
           }
         },
         (res) => {

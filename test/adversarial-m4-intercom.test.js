@@ -137,7 +137,8 @@ describe('Milestone 4 — Empirical Adversarial Stress Testing (Challenger M4-2)
             agent,
             headers: {
               Connection: 'keep-alive',
-              Accept: 'text/plain; version=0.0.4'
+              Accept: 'text/plain; version=0.0.4',
+              Authorization: `Bearer ${server.authToken}`
             }
           },
           (res) => {
@@ -297,7 +298,8 @@ describe('Milestone 4 — Empirical Adversarial Stress Testing (Challenger M4-2)
             method: 'GET',
             headers: {
               Accept: 'text/event-stream',
-              Connection: 'keep-alive'
+              Connection: 'keep-alive',
+              Authorization: `Bearer ${server.authToken}`
             }
           },
           (res) => {
@@ -484,7 +486,8 @@ describe('Milestone 4 — Empirical Adversarial Stress Testing (Challenger M4-2)
             method: 'POST',
             headers: {
               'Content-Type': contentType,
-              'Content-Length': Buffer.byteLength(payload)
+              'Content-Length': Buffer.byteLength(payload),
+              Authorization: `Bearer ${server.authToken}`
             }
           },
           (res) => {

@@ -47,9 +47,12 @@ test('A2A HTTP endpoints: /.well-known/agent.json and /a2a/sendMessage', async (
   t.after(() => closeServer(server));
 
   const testAgent = 'a2a-http-' + Date.now();
+  const authHeaders = { Authorization: `Bearer ${server.authToken}` };
 
   // 1. GET /.well-known/agent.json
-  const cardResponse = await fetch(`http://127.0.0.1:${testPort}/.well-known/agent.json`);
+  const cardResponse = await fetch(`http://127.0.0.1:${testPort}/.well-known/agent.json`, {
+    headers: authHeaders
+  });
   assert.strictEqual(cardResponse.status, 200);
   const cardJson = await cardResponse.json();
   assert.strictEqual(cardJson.name, 'Intercom Global Mesh Coordinator');
@@ -57,7 +60,7 @@ test('A2A HTTP endpoints: /.well-known/agent.json and /a2a/sendMessage', async (
   // 2. POST /a2a/sendMessage
   const msgResponse = await fetch(`http://127.0.0.1:${testPort}/a2a/sendMessage`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({
       sender: 'remote-agent',
       recipient: testAgent,
@@ -70,7 +73,9 @@ test('A2A HTTP endpoints: /.well-known/agent.json and /a2a/sendMessage', async (
   assert.ok(msgJson.taskId);
 
   // 3. GET /a2a/tasks/:taskId
-  const taskResponse = await fetch(`http://127.0.0.1:${testPort}/a2a/tasks/${msgJson.taskId}`);
+  const taskResponse = await fetch(`http://127.0.0.1:${testPort}/a2a/tasks/${msgJson.taskId}`, {
+    headers: authHeaders
+  });
   assert.strictEqual(taskResponse.status, 200);
   const taskJson = await taskResponse.json();
   assert.strictEqual(taskJson.taskId, msgJson.taskId);
