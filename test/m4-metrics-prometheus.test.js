@@ -111,9 +111,13 @@ describe('Milestone 4 — #94: Prometheus Metrics Exporter Suite', () => {
     try {
       for (const endpoint of ['/metrics', '/api/intercom/metrics']) {
         const body = await new Promise((resolve, reject) => {
-          http.get(`http://127.0.0.1:${port}${endpoint}`, (res) => {
+          http.get(`http://127.0.0.1:${port}${endpoint}`, {
+            headers: { Authorization: `Bearer ${server.authToken}` }
+          }, (res) => {
             assert.equal(res.statusCode, 200);
             assert.equal(res.headers['content-type'], 'text/plain; version=0.0.4; charset=utf-8');
+            assert.equal(res.headers['x-content-type-options'], 'nosniff');
+            assert.equal(res.headers['x-frame-options'], 'DENY');
             let data = '';
             res.on('data', chunk => { data += chunk; });
             res.on('end', () => resolve(data));

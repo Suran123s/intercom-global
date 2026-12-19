@@ -356,10 +356,11 @@ test('Daemon: starts, responds to health check, send Fast/Safe path, and stops c
     assert.strictEqual(health.port, testPort);
 
     // 2. Send message (Safe-Path fallback because no SSE client connected)
+    const authHeaders = { Authorization: `Bearer ${daemon.authToken}` };
     const target = 'daemon_recipient_' + Date.now();
     const sendRes = await fetch(`http://127.0.0.1:${testPort}/api/intercom/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         sender: 'tester',
         recipient: target,
@@ -377,7 +378,9 @@ test('Daemon: starts, responds to health check, send Fast/Safe path, and stops c
     await clearInbox(target);
 
     // 3. Peers endpoint
-    const peersRes = await fetch(`http://127.0.0.1:${testPort}/api/intercom/peers`);
+    const peersRes = await fetch(`http://127.0.0.1:${testPort}/api/intercom/peers`, {
+      headers: authHeaders
+    });
     assert.strictEqual(peersRes.status, 200);
     const peersData = await peersRes.json();
     assert.ok(Array.isArray(peersData.connectedPeers));
