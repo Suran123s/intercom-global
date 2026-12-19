@@ -135,10 +135,18 @@ function enqueueDlq(msgObj, failureReason) {
   const dlqDir = ensureDlqDir();
   return withDlqLockSync(() => {
     const entryId = sanitizeAgentName(String(msgObj.id || `${Date.now()}_${crypto.randomUUID()}`));
+    const resolvedReason =
+      failureReason ||
+      msgObj.lastError ||
+      msgObj.failureReason ||
+      'Max delivery attempts exceeded / Target unreachable';
     const entry = {
       ...msgObj,
       id: entryId,
-      failureReason: failureReason || 'Max delivery attempts exceeded / Target unreachable',
+      lastError: resolvedReason,
+      failureReason: resolvedReason,
+      retryCount: Number.isFinite(msgObj.retryCount) ? msgObj.retryCount : 0,
+      nextRetryAt: msgObj.nextRetryAt || Date.now(),
       enqueuedAt: msgObj.enqueuedAt || new Date().toISOString(),
       retries: (msgObj.retries || 0) + 1
     };

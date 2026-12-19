@@ -4,6 +4,16 @@ const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
+const {
+  ensurePrivateDir,
+  ensurePrivateDirSync,
+  mkdirPrivateExclusive,
+  mkdirPrivateExclusiveSync,
+  writePrivateFileExclusive,
+  writePrivateFileExclusiveSync,
+  writePrivateFileAtomic,
+  writePrivateFileAtomicSync
+} = require('./safe-fs');
 
 // Strict path traversal and DOS device regexes (ARCHITECTURE.md Section 8)
 const PATH_TRAVERSAL_REGEX = /(\.\.|\/|\\|%2e%2e|%2f|%5c)/i;
@@ -251,21 +261,7 @@ function retryNtfsOperationSync(fn, maxAttempts = 5) {
  * @param {string} [encoding='utf8']
  */
 async function atomicWriteFile(targetPath, data, encoding = 'utf8') {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
-
-  await fs.promises.mkdir(dir, { recursive: true });
-  try {
-    await retryNtfsOperation(() => fs.promises.writeFile(tmpPath, data, encoding));
-    await retryNtfsOperation(() => fs.promises.rename(tmpPath, targetPath));
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        await retryNtfsOperation(() => fs.promises.unlink(tmpPath));
-      }
-    } catch {}
-  }
+  await writePrivateFileAtomic(targetPath, data, encoding);
 }
 
 /**
@@ -275,23 +271,7 @@ async function atomicWriteFile(targetPath, data, encoding = 'utf8') {
  * @param {string} [encoding='utf8']
  */
 function atomicWriteFileSync(targetPath, data, encoding = 'utf8') {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
-
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  try {
-    retryNtfsOperationSync(() => fs.writeFileSync(tmpPath, data, encoding));
-    retryNtfsOperationSync(() => fs.renameSync(tmpPath, targetPath));
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        retryNtfsOperationSync(() => fs.unlinkSync(tmpPath));
-      }
-    } catch {}
-  }
+  writePrivateFileAtomicSync(targetPath, data, encoding);
 }
 
 /**
@@ -313,10 +293,10 @@ function ensureMeshDirs(meshDir = getMeshDir()) {
     path.join(meshDir, 'dlq', 'poison')
   ];
   for (const d of dirs) {
-    if (!fs.existsSync(d)) {
-      try {
-        fs.mkdirSync(d, { recursive: true });
-      } catch {}
+    try {
+      ensurePrivateDirSync(d, { rootDir: meshDir });
+    } catch (err) {
+      if (err && err.code === 'ELOOP') throw err;
     }
   }
 }
@@ -331,9 +311,7 @@ function getInboxDir(agentName, meshDir = getMeshDir()) {
   const clean = validateAgentName(agentName);
   const inboxBase = path.join(meshDir, 'inbox');
   const target = resolveSafePath(inboxBase, clean);
-  if (!fs.existsSync(target)) {
-    fs.mkdirSync(target, { recursive: true });
-  }
+  ensurePrivateDirSync(target, { rootDir: meshDir });
   return target;
 }
 
@@ -797,7 +775,7 @@ function pruneExpiredInbox(inboxDir, dlqDir = null) {
       const msg = JSON.parse(retryNtfsOperationSync(() => fs.readFileSync(filePath, 'utf8')));
       if (isEnvelopeExpired(msg, now)) {
         if (dlqDir) {
-          if (!fs.existsSync(dlqDir)) fs.mkdirSync(dlqDir, { recursive: true });
+          ensurePrivateDirSync(dlqDir);
           msg.deadLetterReason = 'EXPIRED_TTL';
           atomicWriteFileSync(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2));
         }
@@ -945,7 +923,7 @@ async function compactMailboxes(options = {}) {
               const msg = JSON.parse(raw);
               if (isEnvelopeExpired(msg, now)) {
                 if (!dryRun) {
-                  await fs.promises.mkdir(dlqDir, { recursive: true });
+                  await ensurePrivateDir(dlqDir, { rootDir: meshDir });
                   msg.deadLetterReason = 'EXPIRED_TTL';
                   await atomicWriteFile(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2));
                   await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
@@ -1201,7 +1179,7 @@ async function ackMessage(agentName, messageId, options = {}) {
   // Move to archive/<date>/<agentName>/<targetFile>
   const today = new Date().toISOString().slice(0, 10);
   const archiveDir = path.join(meshDir, 'archive', today, cleanRecipient);
-  await fs.promises.mkdir(archiveDir, { recursive: true });
+  await ensurePrivateDir(archiveDir, { rootDir: meshDir });
   const destPath = path.join(archiveDir, targetFile);
 
   await retryNtfsOperation(() => fs.promises.rename(srcPath, destPath));
@@ -1230,38 +1208,234 @@ function normalizeLockArgs(ttlMsOrOpts, options) {
 
 function evaluateLockStale(metaRaw, dirStat, ttlMs) {
   if (metaRaw !== null) {
-    const meta = JSON.parse(metaRaw);
-    const age = Date.now() - meta.createdAt;
-    const effectiveTtl = meta.ttlMs || ttlMs;
-    if (age > effectiveTtl) {
-      return true;
-    }
-    if (meta.ownerPid && meta.ownerPid !== process.pid) {
-      try {
-        process.kill(meta.ownerPid, 0);
-      } catch (killErr) {
-        if (killErr.code === 'ESRCH') {
-          return true;
+    try {
+      const meta = JSON.parse(metaRaw);
+      const acquiredAt = meta.acquiredAt ?? meta.createdAt;
+      const age = Date.now() - acquiredAt;
+      const effectiveTtl = meta.ttlMs || ttlMs;
+      if (age > effectiveTtl) {
+        return true;
+      }
+      const ownerPid = meta.pid ?? meta.ownerPid;
+      if (ownerPid && ownerPid !== process.pid) {
+        try {
+          process.kill(ownerPid, 0);
+        } catch (killErr) {
+          if (killErr.code === 'ESRCH') {
+            return true;
+          }
         }
       }
+      return false;
+    } catch {
+      // Partial or malformed metadata.json: fall through to directory grace window
     }
-    return false;
   }
 
-  // Empty or broken lock dir lacking metadata.json: fixed short grace window
+  // Empty or broken lock dir lacking valid metadata.json: fixed short grace window
+  if (!dirStat) return false;
   const graceMs = Math.min(1000, Math.max(250, ttlMs));
   const dirAge = Date.now() - (dirStat.mtimeMs || dirStat.birthtimeMs || 0);
   return dirAge > graceMs;
 }
 
+function parseTokenFromMetaRaw(metaRaw) {
+  if (metaRaw === null || metaRaw === undefined) return null;
+  try {
+    const meta = JSON.parse(metaRaw);
+    return meta && typeof meta.token === 'string' ? meta.token : null;
+  } catch {
+    return null;
+  }
+}
+
 function createLockMetadata(cleanName, ttlMs, token) {
+  const now = Date.now();
   return JSON.stringify({
+    token,
+    pid: process.pid,
     ownerPid: process.pid,
-    createdAt: Date.now(),
+    acquiredAt: now,
+    createdAt: now,
     ttlMs,
-    resourceName: cleanName,
-    token
+    resourceName: cleanName
   }, null, 2);
+}
+
+const RECLAIM_GUARD_STALE_MS = 2000;
+
+async function reclaimStaleLockAsync(lockDir, metaFile, expectedToken, ttlMs) {
+  const reclaimDir = `${lockDir}.reclaim`;
+  try {
+    await mkdirPrivateExclusive(reclaimDir);
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const st = await fs.promises.stat(reclaimDir);
+        if (Date.now() - (st.mtimeMs || st.birthtimeMs || 0) > RECLAIM_GUARD_STALE_MS) {
+          const staleGuard = `${reclaimDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+          await fs.promises.rename(reclaimDir, staleGuard);
+          try { await fs.promises.rmdir(staleGuard); } catch {}
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  try {
+    // Re-read metadata fresh inside the exclusive reclaim guard
+    let metaRaw = null;
+    let dirStat = null;
+    try {
+      metaRaw = await fs.promises.readFile(metaFile, 'utf8');
+    } catch (readErr) {
+      if (!readErr || readErr.code !== 'ENOENT') return false;
+      try {
+        dirStat = await fs.promises.stat(lockDir);
+      } catch {
+        return false;
+      }
+    }
+
+    if (metaRaw !== null && parseTokenFromMetaRaw(metaRaw) === null) {
+      try { dirStat = await fs.promises.stat(lockDir); } catch { return false; }
+    }
+
+    if (!evaluateLockStale(metaRaw, dirStat, ttlMs)) {
+      return false;
+    }
+
+    const currentToken = parseTokenFromMetaRaw(metaRaw);
+    if (expectedToken !== null && currentToken !== expectedToken) {
+      return false;
+    }
+
+    const tokenLabel = (currentToken || 'notoken').replace(/[^a-zA-Z0-9_\-]/g, '_');
+    const stalePurgeDir = `${lockDir}.stale.${tokenLabel}.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+
+    try {
+      await fs.promises.rename(lockDir, stalePurgeDir);
+    } catch {
+      return false;
+    }
+
+    // Re-verify renamed directory's metadata.json still matches the expected stale token before rm
+    const purgeMetaFile = path.join(stalePurgeDir, 'metadata.json');
+    let renamedToken = null;
+    let renamedHasMeta = false;
+    try {
+      const renamedRaw = await fs.promises.readFile(purgeMetaFile, 'utf8');
+      renamedHasMeta = true;
+      renamedToken = parseTokenFromMetaRaw(renamedRaw);
+    } catch (readErr) {
+      if (!readErr || readErr.code !== 'ENOENT') {
+        // Unexpected read error: refuse to delete and attempt restore
+        try { await fs.promises.rename(stalePurgeDir, lockDir); } catch {}
+        return false;
+      }
+    }
+
+    const tokenMatches = currentToken !== null
+      ? renamedToken === currentToken
+      : (!renamedHasMeta || renamedToken === null);
+
+    if (!tokenMatches) {
+      // A concurrent winner acquired lockDir in the race window; restore and never delete
+      try { await fs.promises.rename(stalePurgeDir, lockDir); } catch {}
+      return false;
+    }
+
+    try { await fs.promises.unlink(purgeMetaFile); } catch {}
+    try { await fs.promises.rmdir(stalePurgeDir); } catch {}
+    return true;
+  } finally {
+    try { await fs.promises.rmdir(reclaimDir); } catch {}
+  }
+}
+
+function reclaimStaleLockSync(lockDir, metaFile, expectedToken, ttlMs) {
+  const reclaimDir = `${lockDir}.reclaim`;
+  try {
+    mkdirPrivateExclusiveSync(reclaimDir);
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const st = fs.statSync(reclaimDir);
+        if (Date.now() - (st.mtimeMs || st.birthtimeMs || 0) > RECLAIM_GUARD_STALE_MS) {
+          const staleGuard = `${reclaimDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+          fs.renameSync(reclaimDir, staleGuard);
+          try { fs.rmdirSync(staleGuard); } catch {}
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  try {
+    let metaRaw = null;
+    let dirStat = null;
+    try {
+      metaRaw = fs.readFileSync(metaFile, 'utf8');
+    } catch (readErr) {
+      if (!readErr || readErr.code !== 'ENOENT') return false;
+      try {
+        dirStat = fs.statSync(lockDir);
+      } catch {
+        return false;
+      }
+    }
+
+    if (metaRaw !== null && parseTokenFromMetaRaw(metaRaw) === null) {
+      try { dirStat = fs.statSync(lockDir); } catch { return false; }
+    }
+
+    if (!evaluateLockStale(metaRaw, dirStat, ttlMs)) {
+      return false;
+    }
+
+    const currentToken = parseTokenFromMetaRaw(metaRaw);
+    if (expectedToken !== null && currentToken !== expectedToken) {
+      return false;
+    }
+
+    const tokenLabel = (currentToken || 'notoken').replace(/[^a-zA-Z0-9_\-]/g, '_');
+    const stalePurgeDir = `${lockDir}.stale.${tokenLabel}.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+
+    try {
+      fs.renameSync(lockDir, stalePurgeDir);
+    } catch {
+      return false;
+    }
+
+    const purgeMetaFile = path.join(stalePurgeDir, 'metadata.json');
+    let renamedToken = null;
+    let renamedHasMeta = false;
+    try {
+      const renamedRaw = fs.readFileSync(purgeMetaFile, 'utf8');
+      renamedHasMeta = true;
+      renamedToken = parseTokenFromMetaRaw(renamedRaw);
+    } catch (readErr) {
+      if (!readErr || readErr.code !== 'ENOENT') {
+        try { fs.renameSync(stalePurgeDir, lockDir); } catch {}
+        return false;
+      }
+    }
+
+    const tokenMatches = currentToken !== null
+      ? renamedToken === currentToken
+      : (!renamedHasMeta || renamedToken === null);
+
+    if (!tokenMatches) {
+      try { fs.renameSync(stalePurgeDir, lockDir); } catch {}
+      return false;
+    }
+
+    try { fs.unlinkSync(purgeMetaFile); } catch {}
+    try { fs.rmdirSync(stalePurgeDir); } catch {}
+    return true;
+  } finally {
+    try { fs.rmdirSync(reclaimDir); } catch {}
+  }
 }
 
 /**
@@ -1275,20 +1449,18 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
   const cleanName = sanitizeAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
-  await fs.promises.mkdir(locksDir, { recursive: true });
+  await ensurePrivateDir(locksDir, { rootDir: meshDir });
 
   const lockDir = path.join(locksDir, `${cleanName}.lock`);
   const metaFile = path.join(lockDir, 'metadata.json');
   const startTime = Date.now();
   const token = crypto.randomUUID();
-  let cachedMeta = null;
-  let lastMetaCheckMs = 0;
 
   while (Date.now() - startTime < timeoutMs) {
     try {
-      await fs.promises.mkdir(lockDir);
+      await mkdirPrivateExclusive(lockDir);
       try {
-        await fs.promises.writeFile(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
+        await writePrivateFileExclusive(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
       } catch (writeErr) {
         try { await fs.promises.rmdir(lockDir); } catch {}
         throw writeErr;
@@ -1306,47 +1478,26 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
       }
 
       let isStale = false;
-      const now = Date.now();
+      let observedToken = null;
       try {
-        if (cachedMeta && (now - lastMetaCheckMs < 100)) {
-          const age = now - cachedMeta.createdAt;
-          const effectiveTtl = cachedMeta.ttlMs || ttlMs;
-          if (age > effectiveTtl) {
-            isStale = true;
-          } else if (cachedMeta.ownerPid && cachedMeta.ownerPid !== process.pid) {
-            try {
-              process.kill(cachedMeta.ownerPid, 0);
-            } catch (killErr) {
-              if (killErr.code === 'ESRCH') isStale = true;
-            }
-          }
-        } else {
-          let metaRaw = null;
-          try {
-            metaRaw = await fs.promises.readFile(metaFile, 'utf8');
-            lastMetaCheckMs = now;
-            try { cachedMeta = JSON.parse(metaRaw); } catch { cachedMeta = null; }
-          } catch (readErr) {
-            if (readErr.code !== 'ENOENT') throw readErr;
-            cachedMeta = null;
-          }
-          const dirStat = metaRaw === null ? await fs.promises.stat(lockDir) : null;
-          isStale = evaluateLockStale(metaRaw, dirStat, ttlMs);
+        let metaRaw = null;
+        try {
+          metaRaw = await fs.promises.readFile(metaFile, 'utf8');
+          observedToken = parseTokenFromMetaRaw(metaRaw);
+        } catch (readErr) {
+          if (readErr.code !== 'ENOENT') throw readErr;
         }
-      } catch {
-        cachedMeta = null;
-      }
+        const dirStat = (metaRaw === null || observedToken === null)
+          ? await fs.promises.stat(lockDir)
+          : null;
+        isStale = evaluateLockStale(metaRaw, dirStat, ttlMs);
+      } catch {}
 
       if (isStale) {
-        cachedMeta = null;
-        lastMetaCheckMs = 0;
-        const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
-        try {
-          await fs.promises.rename(lockDir, stalePurgeDir);
-          try { await fs.promises.unlink(path.join(stalePurgeDir, 'metadata.json')); } catch {}
-          try { await fs.promises.rmdir(stalePurgeDir); } catch {}
-        } catch {}
-        continue;
+        const reclaimed = await reclaimStaleLockAsync(lockDir, metaFile, observedToken, ttlMs);
+        if (reclaimed) {
+          continue;
+        }
       }
 
       const jitter = Math.floor(Math.random() * 25) + 15;
@@ -1358,20 +1509,12 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
 }
 
 async function verifyLockOwnershipAsync(metaFile, lockDir, token) {
-  if (!token) return true;
+  if (!token || typeof token !== 'string') return false;
   try {
     const raw = await fs.promises.readFile(metaFile, 'utf8');
     const meta = JSON.parse(raw);
-    return !meta.token || meta.token === token;
-  } catch (readErr) {
-    if (readErr.code === 'ENOENT') {
-      try {
-        await fs.promises.access(lockDir);
-        return true;
-      } catch {
-        return false;
-      }
-    }
+    return Boolean(meta && typeof meta.token === 'string' && meta.token === token);
+  } catch {
     return false;
   }
 }
@@ -1393,8 +1536,14 @@ async function releaseLock(lockHandle) {
     const releasingDir = `${lockDir}.releasing.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
     try {
       await retryNtfsOperation(() => fs.promises.rename(lockDir, releasingDir), 3);
+      const relMeta = path.join(releasingDir, 'metadata.json');
+      const stillOwned = await verifyLockOwnershipAsync(relMeta, releasingDir, token);
+      if (!stillOwned) {
+        try { await fs.promises.rename(releasingDir, lockDir); } catch {}
+        return;
+      }
       try {
-        await retryNtfsOperation(() => fs.promises.unlink(path.join(releasingDir, 'metadata.json')));
+        await retryNtfsOperation(() => fs.promises.unlink(relMeta));
       } catch {}
       try {
         await retryNtfsOperation(() => fs.promises.rmdir(releasingDir));
@@ -1425,8 +1574,10 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
   const cleanName = sanitizeAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
-  if (!fs.existsSync(locksDir)) {
-    try { fs.mkdirSync(locksDir, { recursive: true }); } catch {}
+  try {
+    ensurePrivateDirSync(locksDir, { rootDir: meshDir });
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
 
   const lockDir = path.join(locksDir, `${cleanName}.lock`);
@@ -1436,9 +1587,9 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
 
   while (Date.now() - startTime < timeoutMs) {
     try {
-      fs.mkdirSync(lockDir);
+      mkdirPrivateExclusiveSync(lockDir);
       try {
-        fs.writeFileSync(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
+        writePrivateFileExclusiveSync(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
       } catch (writeErr) {
         try { fs.rmdirSync(lockDir); } catch {}
         throw writeErr;
@@ -1453,24 +1604,26 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
       if (err.code !== 'EEXIST') throw err;
 
       let isStale = false;
+      let observedToken = null;
       try {
         let metaRaw = null;
-        if (fs.existsSync(metaFile)) {
+        try {
           metaRaw = fs.readFileSync(metaFile, 'utf8');
+          observedToken = parseTokenFromMetaRaw(metaRaw);
+        } catch (readErr) {
+          if (readErr.code !== 'ENOENT') throw readErr;
         }
-        const dirStat = metaRaw === null ? fs.statSync(lockDir) : null;
+        const dirStat = (metaRaw === null || observedToken === null)
+          ? fs.statSync(lockDir)
+          : null;
         isStale = evaluateLockStale(metaRaw, dirStat, ttlMs);
       } catch {}
 
       if (isStale) {
-        const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
-        try {
-          fs.renameSync(lockDir, stalePurgeDir);
-          const purgeMeta = path.join(stalePurgeDir, 'metadata.json');
-          if (fs.existsSync(purgeMeta)) fs.unlinkSync(purgeMeta);
-          fs.rmdirSync(stalePurgeDir);
-        } catch {}
-        continue;
+        const reclaimed = reclaimStaleLockSync(lockDir, metaFile, observedToken, ttlMs);
+        if (reclaimed) {
+          continue;
+        }
       }
 
       const jitter = Math.floor(Math.random() * 25) + 15;
@@ -1482,14 +1635,11 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
 }
 
 function verifyLockOwnershipSync(metaFile, lockDir, token) {
-  if (!token) return true;
-  if (!fs.existsSync(metaFile)) {
-    return fs.existsSync(lockDir);
-  }
+  if (!token || typeof token !== 'string') return false;
   try {
     const raw = fs.readFileSync(metaFile, 'utf8');
     const meta = JSON.parse(raw);
-    return !meta.token || meta.token === token;
+    return Boolean(meta && typeof meta.token === 'string' && meta.token === token);
   } catch {
     return false;
   }
@@ -1510,11 +1660,13 @@ function releaseLockSync(lockHandle) {
     const releasingDir = `${lockDir}.releasing.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
     try {
       retryNtfsOperationSync(() => fs.renameSync(lockDir, releasingDir), 3);
+      const relMeta = path.join(releasingDir, 'metadata.json');
+      if (!verifyLockOwnershipSync(relMeta, releasingDir, token)) {
+        try { fs.renameSync(releasingDir, lockDir); } catch {}
+        return;
+      }
       try {
-        const relMeta = path.join(releasingDir, 'metadata.json');
-        if (fs.existsSync(relMeta)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(relMeta));
-        }
+        retryNtfsOperationSync(() => fs.unlinkSync(relMeta));
       } catch {}
       try {
         retryNtfsOperationSync(() => fs.rmdirSync(releasingDir));
@@ -1524,9 +1676,7 @@ function releaseLockSync(lockHandle) {
       if (renameErr && renameErr.code === 'ENOENT') return;
       if (!verifyLockOwnershipSync(metaFile, lockDir, token)) return;
       try {
-        if (fs.existsSync(metaFile)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(metaFile));
-        }
+        retryNtfsOperationSync(() => fs.unlinkSync(metaFile));
       } catch {}
       try {
         retryNtfsOperationSync(() => fs.rmdirSync(lockDir));
@@ -1832,8 +1982,10 @@ function getInboxFile(agentName, meshDir = getMeshDir()) {
 function getChannelFile(channelName, meshDir = getMeshDir()) {
   const clean = sanitizeName((channelName || '').replace(/^#/, ''));
   const channelsDir = path.join(meshDir, 'channels');
-  if (!fs.existsSync(channelsDir)) {
-    try { fs.mkdirSync(channelsDir, { recursive: true }); } catch {}
+  try {
+    ensurePrivateDirSync(channelsDir, { rootDir: meshDir });
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
   const resolvedDir = path.resolve(channelsDir);
   return path.join(resolvedDir, `${clean}.json`);
@@ -1980,8 +2132,10 @@ class HeartbeatRegistry {
   constructor(meshDir = getMeshDir()) {
     this.meshDir = meshDir || getMeshDir();
     this.heartbeatDir = path.join(this.meshDir, 'heartbeats');
-    if (!fs.existsSync(this.heartbeatDir)) {
-      try { fs.mkdirSync(this.heartbeatDir, { recursive: true }); } catch {}
+    try {
+      ensurePrivateDirSync(this.heartbeatDir, { rootDir: this.meshDir });
+    } catch (err) {
+      if (err && err.code === 'ELOOP') throw err;
     }
   }
 
@@ -2106,8 +2260,10 @@ class HandoffCoordinator {
   constructor(meshDir = getMeshDir()) {
     this.meshDir = meshDir || getMeshDir();
     this.handoffsDir = path.join(this.meshDir, 'handoffs');
-    if (!fs.existsSync(this.handoffsDir)) {
-      try { fs.mkdirSync(this.handoffsDir, { recursive: true }); } catch {}
+    try {
+      ensurePrivateDirSync(this.handoffsDir, { rootDir: this.meshDir });
+    } catch (err) {
+      if (err && err.code === 'ELOOP') throw err;
     }
     this.activeHandoffs = new Map();
   }
@@ -2344,6 +2500,8 @@ module.exports = {
   acquireLockSync,
   releaseLock,
   releaseLockSync,
+  verifyLockOwnershipAsync,
+  verifyLockOwnershipSync,
   withLock,
   withLockSync,
   sanitizeAgentName,

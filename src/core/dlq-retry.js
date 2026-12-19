@@ -114,12 +114,14 @@ class DlqRetryDaemon {
       fs.mkdirSync(this.dlqDir, { recursive: true });
     }
 
+    const resolvedError = record.lastError || record.failureReason || 'UNKNOWN_ERROR';
     const dlqItem = {
       ...record,
       id,
       retryCount: record.retryCount || 0,
-      lastError: record.lastError || record.failureReason || 'UNKNOWN_ERROR',
-      isTransient: this.isTransientError(record.lastError || record.failureReason),
+      lastError: resolvedError,
+      failureReason: record.failureReason || resolvedError,
+      isTransient: this.isTransientError(resolvedError),
       nextRetryAt: record.nextRetryAt || Date.now(),
       enqueuedAt: record.enqueuedAt || new Date().toISOString()
     };
@@ -151,10 +153,11 @@ class DlqRetryDaemon {
             continue;
           }
 
-          // Re-evaluate transient status cleanly
+          // Re-evaluate transient status cleanly (with fallback to legacy failureReason)
+          const errorText = item.lastError ?? item.failureReason ?? '';
           const transient = item.isTransient !== undefined
-            ? (Boolean(item.isTransient) && this.isTransientError(item.lastError))
-            : this.isTransientError(item.lastError);
+            ? (Boolean(item.isTransient) && this.isTransientError(errorText))
+            : this.isTransientError(errorText);
 
           // 1. Permanent / Fatal Error -> move to poison immediately
           if (!transient) {
@@ -204,6 +207,7 @@ class DlqRetryDaemon {
             const errMsg = (err && err.message) ? err.message : String(err);
             item.retryCount = (item.retryCount || 0) + 1;
             item.lastError = errMsg;
+            item.failureReason = errMsg;
             item.isTransient = this.isTransientError(errMsg);
 
             if (!item.isTransient) {

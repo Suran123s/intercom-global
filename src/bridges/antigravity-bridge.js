@@ -12,6 +12,10 @@ const {
   atomicWriteFileSync,
   withLock
 } = require('../core/mesh');
+const {
+  ensurePrivateDir,
+  ensurePrivateDirSync
+} = require('../core/safe-fs');
 
 const ANTIGRAVITY_DEFAULT_URL = process.env.ANTIGRAVITY_URL || 'https://127.0.0.1:58055/';
 
@@ -404,11 +408,15 @@ async function syncDualMailboxes(options = {}) {
 
   const [globalDir, workspaceDir] = dirs;
 
-  if (!fs.existsSync(globalDir)) {
-    try { await fs.promises.mkdir(globalDir, { recursive: true }); } catch {}
+  try {
+    await ensurePrivateDir(globalDir);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
-  if (!fs.existsSync(workspaceDir)) {
-    try { await fs.promises.mkdir(workspaceDir, { recursive: true }); } catch {}
+  try {
+    await ensurePrivateDir(workspaceDir);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
 
   let globalFiles = [];
@@ -479,11 +487,15 @@ function syncDualMailboxesSync(options = {}) {
   if (dirs.length < 2) return report;
   const [globalDir, workspaceDir] = dirs;
 
-  if (!fs.existsSync(globalDir)) {
-    try { fs.mkdirSync(globalDir, { recursive: true }); } catch {}
+  try {
+    ensurePrivateDirSync(globalDir);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
-  if (!fs.existsSync(workspaceDir)) {
-    try { fs.mkdirSync(workspaceDir, { recursive: true }); } catch {}
+  try {
+    ensurePrivateDirSync(workspaceDir);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
   }
 
   let globalFiles = [];
