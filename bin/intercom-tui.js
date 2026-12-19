@@ -205,10 +205,22 @@ let activeSubTabIndex         = 0;
 let subTabScrollOffset        = 0;
 let ensureActiveSubTabVisible = false;
 
+const FOCUS_MODES = Object.freeze([
+  "composer_input",
+  "composer_controls",
+  "message_selection",
+  "peer_filter",
+  "unfocused"
+]);
+const COMPOSER_CONTROL_ZONES = Object.freeze(["target", "send", "clear"]);
+
+let focusMode          = "composer_input";
+let composerControlZone = null;      // "target" | "send" | "clear" | null
+
 let composerBuffer     = "";
 let composerCursor     = 0;
-let composerFocused    = true;
-let composerFocusZone  = "input";    // "input" | "target" | "send" | "clear"
+let composerFocused    = true;       // Derived from focusMode === "composer_input"
+let composerFocusZone  = "input";    // Derived from focusMode === "composer_controls" ? composerControlZone : "input"
 
 let targetDropdownOpen  = false;
 let targetDropdownIndex = 0;
@@ -218,7 +230,7 @@ let slashMenuDismissed = false;
 
 let scrollOffset       = 0;
 let selectedMessageIndex = -1;
-let peerFilterActive   = false;
+let peerFilterActive   = false;      // Derived from focusMode === "peer_filter"
 let peerFilterQuery    = "";
 let peerFilterCursor   = 0;
 let lastStatusNotice   = "Pure Mesh Messaging · Press / for commands";
@@ -233,6 +245,8 @@ let watchDebounceTimer = null;
 let loadListsInFlight  = null;
 let refreshInFlight    = null;
 let refreshQueued      = false;
+let screenDestroyed    = false;
+let processHandlersRegistered = false;
 
 function getSelfIdentity() {
   const envAgent = String(process.env.INTERCOM_AGENT || process.env.USER || "").trim();
@@ -753,10 +767,20 @@ function hitTest(row, col) {
 // ─────────────────────────────────────────────────────────────────
 //  Screen setup (blessed canvas with full SGR extended mouse)
 // ─────────────────────────────────────────────────────────────────
-const isHeadlessTest = Boolean(
+const isTestRunner = Boolean(
   process.env.NODE_TEST_CONTEXT ||
-  process.argv.some((a) => a.includes(".test.")) ||
-  (!process.stdout.isTTY && require.main !== module && !process.argv.includes("tui"))
+  process.argv.some((a) => a.includes(".test."))
+);
+
+if (require.main === module && !isTestRunner && (!process.stdout.isTTY || !process.stdin.isTTY)) {
+  process.stderr.write("Error: intercom-tui requires an interactive TTY (stdin and stdout must be a terminal).\n");
+  process.exit(1);
+}
+
+const isHeadlessTest = Boolean(
+  isTestRunner ||
+  !process.stdout.isTTY ||
+  !process.stdin.isTTY
 );
 
 const screen = blessed.screen({
@@ -773,21 +797,54 @@ function enableMouseTracking() {
   process.stdout.write("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
   if (screen.program && typeof screen.program.setMouse === "function") {
     try {
-      screen.program.setMouse({ sgrMouse: true, vt200Mouse: true, cellMotion: true, allMotion: true }, true);
+      screen.program.setMouse({ sgrMouse: true, vt200Mouse: true, cellMotion: true }, true);
     } catch {}
   }
 }
 
-function disableMouseTracking() {
-  if (isHeadlessTest) return;
-  process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+function disableMouseTracking(output = process.stdout, options = {}) {
+  if (isHeadlessTest && !options.force) return;
+  try {
+    if (output && typeof output.write === "function") {
+      output.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    }
+  } catch {}
+}
+
+function handleSignalExit() {
+  cleanExit();
+}
+
+function handleFatalError(err) {
+  destroyScreen();
+  try {
+    const msg = err && err.stack ? err.stack : String(err);
+    process.stderr.write(`Intercom TUI fatal error: ${msg}\n`);
+  } catch {}
+  if (!isHeadlessTest) {
+    process.exit(1);
+  }
+}
+
+function registerProcessHandlers(targetProcess = process) {
+  if (processHandlersRegistered && targetProcess === process) return false;
+  if (targetProcess === process) processHandlersRegistered = true;
+  targetProcess.on("SIGINT", handleSignalExit);
+  targetProcess.on("SIGTERM", handleSignalExit);
+  targetProcess.on("SIGHUP", handleSignalExit);
+  targetProcess.on("uncaughtException", handleFatalError);
+  targetProcess.on("unhandledRejection", handleFatalError);
+  return true;
 }
 
 if (!isHeadlessTest) {
   enableMouseTracking();
+  registerProcessHandlers();
 }
 
 function destroyScreen() {
+  if (screenDestroyed) return false;
+  screenDestroyed = true;
   if (pollInterval) {
     clearInterval(pollInterval);
     pollInterval = null;
@@ -804,6 +861,7 @@ function destroyScreen() {
   try { screen.destroy(); } catch {}
   try { if (process.stdin.pause) process.stdin.pause(); } catch {}
   try { if (process.stdin.unref) process.stdin.unref(); } catch {}
+  return true;
 }
 
 function cleanExit() {
@@ -858,7 +916,7 @@ const composeInput = {
     slashMenuDismissed = false;
   },
   focus: () => {
-    composerFocused = true;
+    setFocusMode("composer_input");
   },
   setLabel: (lbl) => {
     composeInput._label = String(lbl || "");
@@ -876,9 +934,66 @@ function getActiveSubTab() {
   return subTabs[activeSubTabIndex] || subTabs[0];
 }
 
+function syncDerivedFocusFlags() {
+  if (focusMode !== "composer_controls") {
+    composerControlZone = null;
+  } else if (!COMPOSER_CONTROL_ZONES.includes(composerControlZone)) {
+    composerControlZone = "target";
+  }
+  composerFocused = focusMode === "composer_input";
+  composerFocusZone = focusMode === "composer_controls" ? composerControlZone : "input";
+  peerFilterActive = focusMode === "peer_filter";
+}
+
+function setFocusMode(mode, options = {}) {
+  const nextMode = FOCUS_MODES.includes(mode) ? mode : "unfocused";
+  focusMode = nextMode;
+  if (nextMode === "composer_controls") {
+    const requestedZone = options.zone || composerControlZone || "target";
+    composerControlZone = COMPOSER_CONTROL_ZONES.includes(requestedZone) ? requestedZone : "target";
+  } else {
+    composerControlZone = null;
+  }
+  syncDerivedFocusFlags();
+  return focusMode;
+}
+
 function syncComposerFocusForNav(navIndex) {
-  composerFocused = navIndex <= 2;
-  if (composerFocused) composerFocusZone = "input";
+  setFocusMode(navIndex <= 2 ? "composer_input" : "unfocused");
+}
+
+function navigateToView(targetNav, options = {}) {
+  const prevNav = activeNav;
+  const nextNav = typeof targetNav === "number" ? targetNav : 0;
+
+  if (nextNav === 6 && prevNav !== 6) {
+    lastNonHelpNav = prevNav;
+  }
+  activeNav = nextNav;
+  if (nextNav !== 6) {
+    lastNonHelpNav = nextNav;
+  }
+
+  if (options.closeDropdown !== false) {
+    targetDropdownOpen = false;
+  }
+  if (options.resetScroll !== false) {
+    scrollOffset = 0;
+  }
+  if (options.clearSelection !== false) {
+    selectedMessageIndex = -1;
+  }
+
+  if (options.focusMode) {
+    setFocusMode(options.focusMode, options.focusOptions);
+  } else if (nextNav <= 2) {
+    setFocusMode("composer_input");
+  } else if (nextNav === 3 && prevNav === 3 && focusMode === "peer_filter" && options.preservePeerFilter) {
+    setFocusMode("peer_filter");
+  } else {
+    setFocusMode("unfocused");
+  }
+  return activeNav;
 }
 
 function getPeerUnreadCount(name) {
@@ -927,27 +1042,19 @@ function ensureTargetSubTab(kind, target, activate = true) {
   if (activate) {
     activeSubTabIndex = idx;
     ensureActiveSubTabVisible = true;
-    selectedMessageIndex = -1;
-    scrollOffset = 0;
     if (kind === "peer") {
       selectedType = "peer";
       selectedAgent = target;
       const pIdx = agentList.indexOf(target);
       if (pIdx >= 0) agentIdx = pIdx;
-      activeNav = 1; // Inbox
-      lastNonHelpNav = 1;
-      composerFocused = true;
-      composerFocusZone = "input";
+      navigateToView(1);
       syncWatchedInboxDir();
     } else if (kind === "channel") {
       selectedType = "channel";
       selectedChannel = target;
       const cIdx = channelList.indexOf(target);
       if (cIdx >= 0) channelIdx = cIdx;
-      activeNav = 2; // Channels
-      lastNonHelpNav = 2;
-      composerFocused = true;
-      composerFocusZone = "input";
+      navigateToView(2);
     }
   }
   return idx;
@@ -961,29 +1068,22 @@ function switchSubTab(indexOrId) {
   activeSubTabIndex = idx;
   ensureActiveSubTabVisible = true;
   const tab = subTabs[idx];
-  scrollOffset = 0;
-  selectedMessageIndex = -1;
   if (!tab || tab.kind === "home") {
-    activeNav = 0;
-    lastNonHelpNav = 0;
+    navigateToView(0);
   } else if (tab.kind === "peer") {
     selectedType = "peer";
     selectedAgent = tab.target || selectedAgent;
     const pIdx = agentList.indexOf(selectedAgent);
     if (pIdx >= 0) agentIdx = pIdx;
-    activeNav = 1;
-    lastNonHelpNav = 1;
+    navigateToView(1);
     syncWatchedInboxDir();
   } else if (tab.kind === "channel") {
     selectedType = "channel";
     selectedChannel = tab.target || selectedChannel;
     const cIdx = channelList.indexOf(selectedChannel);
     if (cIdx >= 0) channelIdx = cIdx;
-    activeNav = 2;
-    lastNonHelpNav = 2;
+    navigateToView(2);
   }
-  composerFocused = true;
-  composerFocusZone = "input";
   return tab;
 }
 
@@ -1012,7 +1112,7 @@ function openNewSubTab() {
   for (const peer of agentList) {
     if (!subTabs.some((t) => t.id === `peer:${peer}`)) {
       ensureTargetSubTab("peer", peer, true);
-      composerFocused = true;
+      setFocusMode("composer_input");
       lastStatusNotice = `Opened @${peer} sub-tab`;
       return getActiveSubTab();
     }
@@ -1020,7 +1120,7 @@ function openNewSubTab() {
   for (const ch of channelList) {
     if (!subTabs.some((t) => t.id === `channel:${ch}`)) {
       ensureTargetSubTab("channel", ch, true);
-      composerFocused = true;
+      setFocusMode("composer_input");
       lastStatusNotice = `Opened #${ch} sub-tab`;
       return getActiveSubTab();
     }
@@ -1028,7 +1128,7 @@ function openNewSubTab() {
   // Fallback: cycle/open a fresh peer tab or switch to next peer
   const fallbackPeer = agentList[0] || "antigravity";
   ensureTargetSubTab("peer", fallbackPeer, true);
-  composerFocused = true;
+  setFocusMode("composer_input");
   lastStatusNotice = `Active tab: @${fallbackPeer}`;
   return getActiveSubTab();
 }
@@ -2932,29 +3032,34 @@ async function dispatchMessage(isChannel, target, body) {
   const port = getPort() || 4150;
 
   if (isChannel) {
-    let fastSent = false;
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
-        signal: AbortSignal.timeout(500)
-      });
-      if (res.ok) fastSent = true;
-    } catch {}
+      let fastSent = false;
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
+          signal: AbortSignal.timeout(500)
+        });
+        if (res.ok) fastSent = true;
+      } catch {}
 
-    if (!fastSent) {
-      sendChannelMessage(cleanTarget, sender, cleanBody);
+      if (!fastSent) {
+        sendChannelMessage(cleanTarget, sender, cleanBody);
+      }
+
+      selectedType = "channel";
+      selectedChannel = cleanTarget;
+      ensureTargetSubTab("channel", cleanTarget, true);
+      threadCache.delete(getThreadCacheKey(true, cleanTarget));
+      await loadThreadMessages(true, cleanTarget, { force: true });
+      logActivity(`Broadcast → #${cleanTarget}: ${cleanBody.slice(0, 50)}`);
+      lastStatusNotice = `✔ Broadcasted to #${cleanTarget}${fastSent ? " (Fast-Path)" : ""}`;
+      return { ok: true, target: `#${cleanTarget}`, message: cleanBody, fastPath: fastSent };
+    } catch (err) {
+      lastStatusNotice = `Send error: ${err && err.message ? err.message : String(err)}`;
+      return { ok: false, error: err && err.message ? err.message : String(err) };
     }
-
-    selectedType = "channel";
-    selectedChannel = cleanTarget;
-    ensureTargetSubTab("channel", cleanTarget, true);
-    threadCache.delete(getThreadCacheKey(true, cleanTarget));
-    await loadThreadMessages(true, cleanTarget, { force: true });
-    logActivity(`Broadcast → #${cleanTarget}: ${cleanBody.slice(0, 50)}`);
-    lastStatusNotice = `✔ Broadcasted to #${cleanTarget}${fastSent ? " (Fast-Path)" : ""}`;
-    return { ok: true, target: `#${cleanTarget}`, message: cleanBody, fastPath: fastSent };
   }
 
   try {
@@ -3094,17 +3199,19 @@ async function executeSlashCommand(rawInput) {
     if (!peer || !text) {
       composerBuffer = "/msg ";
       composerCursor = composerBuffer.length;
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       slashMenuDismissed = false;
       lastStatusNotice = "Usage: /msg <peer> <text>";
       await refresh();
       return { handled: true, action: "slash_prefill", cmd: "/msg" };
     }
     const res = await dispatchMessage(false, peer, text);
-    composerBuffer = "";
-    composerCursor = 0;
-    composerFocusZone = "input";
+    if (res && res.ok) {
+      composerBuffer = "";
+      composerCursor = 0;
+      slashMenuDismissed = false;
+    }
+    setFocusMode("composer_input");
     await loadLists();
     await refresh();
     return { handled: true, action: "slash_msg", ...res };
@@ -3117,8 +3224,7 @@ async function executeSlashCommand(rawInput) {
     if (!chName) {
       composerBuffer = "/channel ";
       composerCursor = composerBuffer.length;
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       slashMenuDismissed = false;
       lastStatusNotice = "Usage: /channel <name> [text]";
       await refresh();
@@ -3144,9 +3250,12 @@ async function executeSlashCommand(rawInput) {
       return { handled: true, action: "slash_channel_open", channel: cleanCh };
     }
     const res = await dispatchMessage(true, chName, text);
-    composerBuffer = "";
-    composerCursor = 0;
-    composerFocusZone = "input";
+    if (res && res.ok) {
+      composerBuffer = "";
+      composerCursor = 0;
+      slashMenuDismissed = false;
+    }
+    setFocusMode("composer_input");
     await loadLists();
     await refresh();
     return { handled: true, action: "slash_channel", ...res };
@@ -3155,29 +3264,21 @@ async function executeSlashCommand(rawInput) {
   // Clear prompt for non-arg slash commands
   composerBuffer = "";
   composerCursor = 0;
-  composerFocusZone = "input";
+  setFocusMode(activeNav <= 2 ? "composer_input" : "unfocused");
   slashMenuDismissed = false;
   scrollOffset = 0;
 
   if (cmd === "/peers") {
-    activeNav = 3;
-    lastNonHelpNav = 3;
-    composerFocused = false;
+    navigateToView(3);
     lastStatusNotice = "Opened Peer Mailboxes";
   } else if (cmd === "/info" || cmd === "/health") {
-    activeNav = 4;
-    lastNonHelpNav = 4;
-    composerFocused = false;
+    navigateToView(4);
     lastStatusNotice = "Opened Mesh Health & Info";
   } else if (cmd === "/settings") {
-    activeNav = 5;
-    lastNonHelpNav = 5;
-    composerFocused = false;
+    navigateToView(5);
     lastStatusNotice = "Opened Intercom Settings";
   } else if (cmd === "/activity") {
-    activeNav = 7;
-    lastNonHelpNav = 7;
-    composerFocused = false;
+    navigateToView(7);
     lastStatusNotice = "Opened Activity Log";
   } else if (cmd === "/zen") {
     zenMode = !zenMode;
@@ -3189,11 +3290,15 @@ async function executeSlashCommand(rawInput) {
     await refreshMeshInfo();
   } else if (cmd === "/clear") {
     if (activeNav === 1 && selectedAgent) {
-      await clearInbox(selectedAgent);
-      threadCache.delete(getThreadCacheKey(false, selectedAgent));
-      await loadLists();
-      await loadThreadMessages(false, selectedAgent, { force: true });
-      lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+      try {
+        await clearInbox(selectedAgent);
+        threadCache.delete(getThreadCacheKey(false, selectedAgent));
+        await loadLists();
+        await loadThreadMessages(false, selectedAgent, { force: true });
+        lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+      } catch (err) {
+        lastStatusNotice = `Clear error: ${err && err.message ? err.message : String(err)}`;
+      }
     } else {
       lastStatusNotice = "Cleared prompt";
     }
@@ -3204,9 +3309,7 @@ async function executeSlashCommand(rawInput) {
     openNewSubTab();
     await loadActiveThread();
   } else if (cmd === "/help") {
-    if (activeNav !== 6) lastNonHelpNav = activeNav;
-    activeNav = 6;
-    composerFocused = false;
+    navigateToView(6);
     lastStatusNotice = "Opened Intercom Help";
   } else {
     lastStatusNotice = `Unknown command: ${cmd}`;
@@ -3219,7 +3322,7 @@ async function executeSlashCommand(rawInput) {
 async function doSend() {
   const val = String(composerBuffer || "").trim();
   if (!val) {
-    composerFocused = true;
+    setFocusMode("composer_input");
     await refresh();
     return { handled: true, action: "empty" };
   }
@@ -3247,9 +3350,11 @@ async function doSend() {
   if (!body) return { handled: true, action: "empty_body" };
 
   const res = await dispatchMessage(isChannel, target, body);
-  composerBuffer = "";
-  composerCursor = 0;
-  slashMenuDismissed = false;
+  if (res && res.ok) {
+    composerBuffer = "";
+    composerCursor = 0;
+    slashMenuDismissed = false;
+  }
   await loadLists();
   await refresh();
   return res;
@@ -3267,12 +3372,7 @@ async function executeHitAction(hit) {
 
   switch (hit.action) {
     case "nav":
-      if ((p.index ?? 0) === 6 && activeNav !== 6) lastNonHelpNav = activeNav;
-      activeNav = p.index ?? 0;
-      if (activeNav !== 6) lastNonHelpNav = activeNav;
-      targetDropdownOpen = false;
-      scrollOffset = 0;
-      selectedMessageIndex = -1;
+      navigateToView(p.index ?? 0);
       if (activeNav === 0) {
         activeSubTabIndex = 0;
         ensureActiveSubTabVisible = true;
@@ -3283,18 +3383,12 @@ async function executeHitAction(hit) {
         selectedType = "channel";
         if (selectedChannel) ensureTargetSubTab("channel", selectedChannel, true);
       }
-      syncComposerFocusForNav(activeNav);
       await loadActiveThread();
       await refresh();
       break;
 
     case "open_activity":
-      if (activeNav !== 6) lastNonHelpNav = activeNav;
-      activeNav = 7;
-      lastNonHelpNav = 7;
-      scrollOffset = 0;
-      targetDropdownOpen = false;
-      composerFocused = false;
+      navigateToView(7);
       await refresh();
       break;
 
@@ -3306,8 +3400,7 @@ async function executeHitAction(hit) {
       break;
 
     case "close_help":
-      activeNav = lastNonHelpNav !== 6 ? lastNonHelpNav : 0;
-      syncComposerFocusForNav(activeNav);
+      navigateToView(lastNonHelpNav !== 6 ? lastNonHelpNav : 0);
       lastStatusNotice = "Closed Help";
       await loadActiveThread();
       await refresh();
@@ -3328,14 +3421,14 @@ async function executeHitAction(hit) {
       break;
 
     case "toggle_peer_filter":
-      peerFilterActive = !peerFilterActive;
+      setFocusMode(focusMode === "peer_filter" ? "unfocused" : "peer_filter");
       peerFilterCursor = peerFilterQuery.length;
       scrollOffset = 0;
       await refresh();
       break;
 
     case "focus_peer_filter":
-      peerFilterActive = true;
+      setFocusMode("peer_filter");
       peerFilterCursor = peerFilterQuery.length;
       await refresh();
       break;
@@ -3343,7 +3436,7 @@ async function executeHitAction(hit) {
     case "clear_peer_filter":
       peerFilterQuery = "";
       peerFilterCursor = 0;
-      peerFilterActive = false;
+      setFocusMode("unfocused");
       scrollOffset = 0;
       await refresh();
       break;
@@ -3351,8 +3444,7 @@ async function executeHitAction(hit) {
     case "new_channel_prompt":
       composerBuffer = "/channel ";
       composerCursor = composerBuffer.length;
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       slashMenuDismissed = true;
       lastStatusNotice = "Enter channel name after /channel and press Enter";
       await refresh();
@@ -3365,6 +3457,11 @@ async function executeHitAction(hit) {
 
     case "select_message":
       selectedMessageIndex = typeof p.index === "number" ? p.index : -1;
+      if (selectedMessageIndex >= 0) {
+        setFocusMode("message_selection");
+      } else {
+        syncComposerFocusForNav(activeNav);
+      }
       await refresh();
       break;
 
@@ -3377,8 +3474,7 @@ async function executeHitAction(hit) {
       const replyTarget = sanitizeTerminalText(targetName).replace(/^@/, "");
       composerBuffer = `@${replyTarget} `;
       composerCursor = composerBuffer.length;
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       slashMenuDismissed = true;
       lastStatusNotice = `Replying to @${replyTarget}`;
       await refresh();
@@ -3390,8 +3486,7 @@ async function executeHitAction(hit) {
       const fwdBody = sanitizeTerminalText(String(p.body || "").trim());
       composerBuffer = `/msg  [Fwd from @${fwdFrom}]: ${fwdBody}`;
       composerCursor = 5;
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       slashMenuDismissed = true;
       lastStatusNotice = "Type recipient after /msg and press Enter to forward";
       await refresh();
@@ -3402,9 +3497,7 @@ async function executeHitAction(hit) {
       selectedAgent = p.name;
       agentIdx = p.index ?? Math.max(0, agentList.indexOf(p.name));
       selectedType = "peer";
-      activeNav = 1;
-      lastNonHelpNav = 1;
-      targetDropdownOpen = false;
+      navigateToView(1);
       ensureTargetSubTab("peer", p.name, true);
       await loadThreadMessages(false, p.name);
       await refresh();
@@ -3414,9 +3507,7 @@ async function executeHitAction(hit) {
       selectedChannel = p.name;
       channelIdx = p.index ?? Math.max(0, channelList.indexOf(p.name));
       selectedType = "channel";
-      activeNav = 2;
-      lastNonHelpNav = 2;
-      targetDropdownOpen = false;
+      navigateToView(2);
       ensureTargetSubTab("channel", p.name, true);
       await loadThreadMessages(true, p.name);
       await refresh();
@@ -3477,8 +3568,7 @@ async function executeHitAction(hit) {
         }
       }
       targetDropdownOpen = false;
-      composerFocused = activeNav <= 2;
-      if (composerFocused) composerFocusZone = "input";
+      syncComposerFocusForNav(activeNav);
       await refresh();
       break;
 
@@ -3486,13 +3576,12 @@ async function executeHitAction(hit) {
       const cmd = p.cmd || "";
       if (p.hasArgs) {
         if (activeNav > 2) {
-          activeNav = lastNonHelpNav <= 2 ? lastNonHelpNav : 0;
+          navigateToView(lastNonHelpNav <= 2 ? lastNonHelpNav : 0);
           if (activeNav === 0) activeSubTabIndex = 0;
         }
         composerBuffer = `${cmd} `;
         composerCursor = composerBuffer.length;
-        composerFocused = true;
-        composerFocusZone = "input";
+        setFocusMode("composer_input");
         slashMenuDismissed = false;
         await refresh();
       } else {
@@ -3519,16 +3608,19 @@ async function executeHitAction(hit) {
         composerBuffer = "";
         composerCursor = 0;
         slashMenuDismissed = false;
-        composerFocusZone = "input";
-        composerFocused = true;
+        setFocusMode("composer_input");
         lastStatusNotice = "Prompt cleared";
       } else if (activeNav === 1 && selectedAgent) {
-        await clearInbox(selectedAgent);
-        threadCache.delete(getThreadCacheKey(false, selectedAgent));
-        await loadLists();
-        await loadThreadMessages(false, selectedAgent, { force: true });
-        logActivity(`Cleared inbox for @${selectedAgent}`);
-        lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+        try {
+          await clearInbox(selectedAgent);
+          threadCache.delete(getThreadCacheKey(false, selectedAgent));
+          await loadLists();
+          await loadThreadMessages(false, selectedAgent, { force: true });
+          logActivity(`Cleared inbox for @${selectedAgent}`);
+          lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+        } catch (err) {
+          lastStatusNotice = `Clear error: ${err && err.message ? err.message : String(err)}`;
+        }
       }
       await refresh();
       break;
@@ -3544,8 +3636,7 @@ async function executeHitAction(hit) {
       break;
 
     case "focus_compose":
-      composerFocused = true;
-      composerFocusZone = "input";
+      setFocusMode("composer_input");
       await refresh();
       break;
   }
@@ -3555,18 +3646,23 @@ function handleHit(row, col) {
   const now = Date.now();
   const key = `${row}:${col}`;
   if (now - lastHitTime < 60 && lastHitKey === key) {
-    return;
+    return Promise.resolve();
   }
   lastHitTime = now;
   lastHitKey = key;
 
   const hit = hitTest(row, col);
   if (hit) {
-    executeHitAction(hit);
+    return Promise.resolve(executeHitAction(hit)).catch((err) => {
+      lastStatusNotice = `Action error: ${err && err.message ? err.message : String(err)}`;
+    });
   } else if (targetDropdownOpen) {
     targetDropdownOpen = false;
-    refresh();
+    return Promise.resolve(refresh()).catch((err) => {
+      lastStatusNotice = `Refresh error: ${err && err.message ? err.message : String(err)}`;
+    });
   }
+  return Promise.resolve();
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -3575,17 +3671,19 @@ function handleHit(row, col) {
 async function handleKey(str, key = {}) {
   if (!key) return { handled: false };
 
-  // Global quit (Ctrl+C always; q/Q when not editing/focused in composer or peer filter)
-  if ((key.ctrl && key.name === "c") || (!composerBuffer && !targetDropdownOpen && !composerFocused && !peerFilterActive && (str === "q" || str === "Q"))) {
+  const canUseSingleKeyGlobal = focusMode === "unfocused" && !composerBuffer && !targetDropdownOpen;
+
+  // Global quit (Ctrl+C always; q/Q only when focusMode is unfocused, buffer empty, dropdown closed)
+  if ((key.ctrl && key.name === "c") || (canUseSingleKeyGlobal && (str === "q" || str === "Q"))) {
     cleanExit();
     return { handled: true, action: "quit" };
   }
 
-  // Zen / Focus Mode toggle (Ctrl+Z always; z/Z when composer & peer filter are unfocused)
+  // Zen / Focus Mode toggle (Ctrl+Z always; z/Z only when focusMode is unfocused)
   if (
     (key.ctrl && key.name === "z") ||
     str === "\x1a" ||
-    (!composerFocused && !peerFilterActive && !targetDropdownOpen && !composerBuffer && (str === "z" || str === "Z"))
+    (canUseSingleKeyGlobal && (str === "z" || str === "Z"))
   ) {
     zenMode = !zenMode;
     lastStatusNotice = zenMode ? "Zen mode enabled (press z or Esc to exit)" : "Zen mode disabled";
@@ -3593,12 +3691,10 @@ async function handleKey(str, key = {}) {
     return { handled: true, action: "toggle_zen", zenMode };
   }
 
-  // Activity Log quick toggle when composer & peer filter are unfocused
-  if (!composerFocused && !peerFilterActive && !targetDropdownOpen && !composerBuffer && (str === "a" || str === "A")) {
-    activeNav = activeNav === 7 ? 0 : 7;
-    if (activeNav !== 6) lastNonHelpNav = activeNav;
-    scrollOffset = 0;
-    syncComposerFocusForNav(activeNav);
+  // Activity Log quick toggle only when focusMode is unfocused
+  if (canUseSingleKeyGlobal && (str === "a" || str === "A")) {
+    const nextNav = activeNav === 7 ? 0 : 7;
+    navigateToView(nextNav);
     lastStatusNotice = activeNav === 7 ? "Opened Activity Log" : "Returned Home";
     await refresh();
     return { handled: true, action: "toggle_activity", activeNav };
@@ -3692,6 +3788,58 @@ async function handleKey(str, key = {}) {
     }
   }
 
+  // Deterministic Escape resolution: overlays -> composerBuffer -> composer_controls -> peer_filter -> message_selection -> composer_input -> unfocused
+  if (key.name === "escape") {
+    if (rightSidebarOpen) {
+      rightSidebarOpen = false;
+      await refresh();
+      return { handled: true, action: "close_sidebar" };
+    }
+    if (zenMode) {
+      zenMode = false;
+      await refresh();
+      return { handled: true, action: "exit_zen" };
+    }
+    if (composerBuffer.length > 0) {
+      composerBuffer = "";
+      composerCursor = 0;
+      slashMenuDismissed = false;
+      await refresh();
+      return { handled: true, action: "clear_prompt" };
+    }
+    if (focusMode === "composer_controls") {
+      setFocusMode("composer_input");
+      await refresh();
+      return { handled: true, action: "focus_ring_exit" };
+    }
+    if (focusMode === "peer_filter") {
+      if (peerFilterQuery.length > 0) {
+        peerFilterQuery = "";
+        peerFilterCursor = 0;
+        scrollOffset = 0;
+      } else {
+        setFocusMode("unfocused");
+      }
+      await refresh();
+      return { handled: true, action: "peer_filter_escape" };
+    }
+    if (focusMode === "message_selection" || selectedMessageIndex >= 0) {
+      selectedMessageIndex = -1;
+      if (focusMode === "message_selection") {
+        setFocusMode("unfocused");
+      }
+      await refresh();
+      return { handled: true, action: "clear_message_selection" };
+    }
+    if (focusMode === "composer_input") {
+      setFocusMode("unfocused");
+      lastStatusNotice = "Composer unfocused · Press q to quit, z for Zen, or click input";
+      await refresh();
+      return { handled: true, action: "blur_compose" };
+    }
+    return { handled: false };
+  }
+
   // Settings View Up/Down/Enter/Space navigation
   if (activeNav === 5 && !composerBuffer) {
     if (key.name === "up") {
@@ -3716,24 +3864,13 @@ async function handleKey(str, key = {}) {
   // Peers View Filter & Navigation
   if (activeNav === 3) {
     const filtered = getFilteredAgents();
-    if (!peerFilterActive && str === "/") {
-      peerFilterActive = true;
+    if (focusMode !== "peer_filter" && str === "/") {
+      setFocusMode("peer_filter");
       peerFilterCursor = peerFilterQuery.length;
       await refresh();
       return { handled: true, action: "peer_filter_open" };
     }
-    if (peerFilterActive) {
-      if (key.name === "escape") {
-        if (peerFilterQuery.length > 0) {
-          peerFilterQuery = "";
-          peerFilterCursor = 0;
-          scrollOffset = 0;
-        } else {
-          peerFilterActive = false;
-        }
-        await refresh();
-        return { handled: true, action: "peer_filter_escape" };
-      }
+    if (focusMode === "peer_filter") {
       if (key.name === "up" || key.name === "down") {
         if (filtered.length > 0) {
           const delta = key.name === "up" ? -1 : 1;
@@ -3768,50 +3905,46 @@ async function handleKey(str, key = {}) {
   }
 
   // Composer Action Row Focus Ring (To:, Send, Clear)
-  if (activeNav <= 2 && composerFocusZone !== "input") {
+  if (activeNav <= 2 && focusMode === "composer_controls") {
     const ring = ["target", "send", "clear", "input"];
     const rowRing = ["target", "send", "clear"];
     if (key.name === "tab") {
-      const cur = ring.indexOf(composerFocusZone);
+      const cur = ring.indexOf(composerControlZone);
       const next = key.shift
         ? (cur <= 0 ? "input" : ring[cur - 1])
         : ring[(cur + 1) % ring.length];
-      composerFocusZone = next;
-      composerFocused = next === "input";
+      if (next === "input") {
+        setFocusMode("composer_input");
+      } else {
+        setFocusMode("composer_controls", { zone: next });
+      }
       await refresh();
       return { handled: true, action: "focus_ring_move", zone: composerFocusZone };
     }
     if (key.name === "left" || key.name === "right") {
-      const cur = Math.max(0, rowRing.indexOf(composerFocusZone));
+      const cur = Math.max(0, rowRing.indexOf(composerControlZone));
       const delta = key.name === "left" ? -1 : 1;
-      composerFocusZone = rowRing[(cur + delta + rowRing.length) % rowRing.length];
+      setFocusMode("composer_controls", { zone: rowRing[(cur + delta + rowRing.length) % rowRing.length] });
       await refresh();
       return { handled: true, action: "focus_ring_move", zone: composerFocusZone };
     }
     if (key.name === "up") {
-      composerFocusZone = "input";
-      composerFocused = true;
+      setFocusMode("composer_input");
       await refresh();
       return { handled: true, action: "focus_ring_move", zone: "input" };
     }
     if (key.name === "return" || key.name === "space") {
-      const zone = composerFocusZone;
+      const zone = composerControlZone;
       if (zone === "target") await executeHitAction({ action: "toggle_target_dropdown", payload: {} });
       else if (zone === "send") await executeHitAction({ action: "btn_send", payload: {} });
       else if (zone === "clear") await executeHitAction({ action: "btn_clear", payload: {} });
       return { handled: true, action: "focus_ring_activate", zone };
     }
-    if (key.name === "escape") {
-      composerFocusZone = "input";
-      composerFocused = true;
-      await refresh();
-      return { handled: true, action: "focus_ring_exit" };
-    }
   }
 
   // Tab key: autocomplete @/#, step composer focus ring, or cycle Row-1 sub-tabs
   if (key.name === "tab") {
-    if (composerFocused && composerBuffer.startsWith("@")) {
+    if (focusMode === "composer_input" && composerBuffer.startsWith("@")) {
       const idx = (agentList.indexOf(selectedAgent) + 1) % Math.max(1, agentList.length);
       selectedAgent = agentList[idx] || "antigravity";
       composerBuffer = `@${selectedAgent} `;
@@ -3819,7 +3952,7 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "autocomplete_peer" };
     }
-    if (composerFocused && composerBuffer.startsWith("#")) {
+    if (focusMode === "composer_input" && composerBuffer.startsWith("#")) {
       const idx = (channelList.indexOf(selectedChannel) + 1) % Math.max(1, channelList.length);
       selectedChannel = channelList[idx] || "general";
       composerBuffer = `#${selectedChannel} `;
@@ -3827,18 +3960,16 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "autocomplete_channel" };
     }
-    if (activeNav <= 2 && composerFocusZone === "input") {
-      if (key.shift) {
-        composerFocusZone = "clear";
-        composerFocused = false;
-        await refresh();
-        return { handled: true, action: "focus_ring_move", zone: "clear" };
-      }
+    if (activeNav <= 2 && focusMode !== "composer_controls") {
       if (composerBuffer.length > 0 || subTabs.length <= 1) {
-        composerFocusZone = "target";
-        composerFocused = false;
+        if (key.shift) {
+          setFocusMode("composer_controls", { zone: "clear" });
+          await refresh();
+          return { handled: true, action: "focus_ring_move", zone: composerFocusZone };
+        }
+        setFocusMode("composer_controls", { zone: "target" });
         await refresh();
-        return { handled: true, action: "focus_ring_move", zone: "target" };
+        return { handled: true, action: "focus_ring_move", zone: composerFocusZone };
       }
     }
     if (key.shift) prevSubTab();
@@ -3859,41 +3990,8 @@ async function handleKey(str, key = {}) {
       }
       return { handled: false };
     }
-    if (composerFocused && activeNav <= 2) {
+    if (focusMode === "composer_input" && activeNav <= 2) {
       return doSend();
-    }
-    return { handled: false };
-  }
-
-  // Escape: clear buffer, close sidebar, exit Zen, clear message selection, or blur composer
-  if (key.name === "escape") {
-    if (composerBuffer.length > 0) {
-      composerBuffer = "";
-      composerCursor = 0;
-      slashMenuDismissed = false;
-      await refresh();
-      return { handled: true, action: "clear_prompt" };
-    }
-    if (rightSidebarOpen) {
-      rightSidebarOpen = false;
-      await refresh();
-      return { handled: true, action: "close_sidebar" };
-    }
-    if (zenMode) {
-      zenMode = false;
-      await refresh();
-      return { handled: true, action: "exit_zen" };
-    }
-    if (selectedMessageIndex >= 0) {
-      selectedMessageIndex = -1;
-      await refresh();
-      return { handled: true, action: "clear_message_selection" };
-    }
-    if (composerFocused) {
-      composerFocused = false;
-      lastStatusNotice = "Composer unfocused · Press q to quit, z for Zen, or click input";
-      await refresh();
-      return { handled: true, action: "blur_compose" };
     }
     return { handled: false };
   }
@@ -3910,13 +4008,14 @@ async function handleKey(str, key = {}) {
         const delta = key.name === "up" ? -1 : 1;
         selectedMessageIndex = Math.max(0, Math.min(recent.length - 1, selectedMessageIndex + delta));
       }
+      setFocusMode("message_selection");
       await refresh();
       return { handled: true, action: "select_message", selectedMessageIndex };
     }
   }
 
-  // Quick Reply (r) / Forward (f) on selected message when composer unfocused
-  if (!composerFocused && !composerBuffer && selectedMessageIndex >= 0 && (activeNav === 1 || activeNav === 2) && (str === "r" || str === "R" || str === "f" || str === "F")) {
+  // Quick Reply (r) / Forward (f) on selected message
+  if ((focusMode === "message_selection" || focusMode === "unfocused") && !composerBuffer && selectedMessageIndex >= 0 && (activeNav === 1 || activeNav === 2) && (str === "r" || str === "R" || str === "f" || str === "F")) {
     const isCh = activeNav === 2;
     const cacheEntry = threadCache.get(getThreadCacheKey(isCh, isCh ? selectedChannel : selectedAgent));
     const recent = (cacheEntry && Array.isArray(cacheEntry.messages)) ? cacheEntry.messages.slice(-25) : [];
@@ -3967,8 +4066,8 @@ async function handleKey(str, key = {}) {
     }
   }
 
-  // Readline composer editing (ONLY when on composer views and composer is focused)
-  if (!composerFocused || activeNav > 2) {
+  // Readline composer editing (ONLY when on composer views and composer input is focused)
+  if (focusMode !== "composer_input" || activeNav > 2) {
     return { handled: false };
   }
 
@@ -3977,8 +4076,7 @@ async function handleKey(str, key = {}) {
     const changed = bufState.value !== composerBuffer;
     composerBuffer = bufState.value;
     composerCursor = bufState.cursor;
-    composerFocused = true;
-    composerFocusZone = "input";
+    setFocusMode("composer_input");
     if (changed) {
       slashMenuDismissed = false;
       slashSelectedIndex = 0;
@@ -4013,14 +4111,27 @@ function handleMouseWheel(rawBtn) {
   const isListView = activeNav === 3 || activeNav === 7;
   if (rawBtn === 64) {
     scrollOffset = isListView ? Math.max(0, scrollOffset - 3) : scrollOffset + 3;
-    return refresh();
+    return Promise.resolve(refresh()).catch((err) => {
+      lastStatusNotice = `Scroll error: ${err && err.message ? err.message : String(err)}`;
+    });
   }
   if (rawBtn === 65) {
     scrollOffset = isListView ? scrollOffset + 3 : Math.max(0, scrollOffset - 3);
-    return refresh();
+    return Promise.resolve(refresh()).catch((err) => {
+      lastStatusNotice = `Scroll error: ${err && err.message ? err.message : String(err)}`;
+    });
   }
   return Promise.resolve();
 }
+
+function handleScreenResize() {
+  if (screenDestroyed) return Promise.resolve();
+  return Promise.resolve(refresh()).catch((err) => {
+    lastStatusNotice = `Resize error: ${err && err.message ? err.message : String(err)}`;
+  });
+}
+
+screen.on("resize", handleScreenResize);
 
 if (screen.program && !isHeadlessTest) {
   screen.program.on("data", (data) => {
@@ -4030,7 +4141,9 @@ if (screen.program && !isHeadlessTest) {
       if (!ev.isRelease && ev.rawBtn === 0) {
         handleHit(ev.row, ev.col);
       } else if (!ev.isRelease && (ev.rawBtn === 64 || ev.rawBtn === 65)) {
-        handleMouseWheel(ev.rawBtn);
+        handleMouseWheel(ev.rawBtn).catch((err) => {
+          lastStatusNotice = `Scroll error: ${err && err.message ? err.message : String(err)}`;
+        });
       }
     }
   });
@@ -4038,7 +4151,9 @@ if (screen.program && !isHeadlessTest) {
 
 screen.on("keypress", (str, key) => {
   if (!isHeadlessTest) {
-    handleKey(str, key).catch(() => {});
+    handleKey(str, key).catch((err) => {
+      lastStatusNotice = `Key error: ${err && err.message ? err.message : String(err)}`;
+    });
   }
 });
 
@@ -4080,11 +4195,18 @@ if (!isHeadlessTest) {
       ignored:       /(^|[\/\\])(\.tmp|locks|ledger|read-state)|\.tmp$/i
     });
     watcher.on("all", scheduleWatcherRefresh);
+    watcher.on("error", (err) => {
+      lastStatusNotice = `Watcher error: ${err && err.message ? err.message : String(err)}`;
+    });
   } catch {}
 
   (async () => {
-    await refreshMeshInfo();
-    await refresh();
+    try {
+      await refreshMeshInfo();
+      await refresh();
+    } catch (err) {
+      lastStatusNotice = `Startup refresh error: ${err && err.message ? err.message : String(err)}`;
+    }
   })();
 }
 
@@ -4152,6 +4274,8 @@ module.exports = {
     subTabScrollOffset,
     composerBuffer,
     composerCursor,
+    focusMode,
+    composerControlZone,
     composerFocused,
     composerFocusZone,
     targetDropdownOpen,
@@ -4169,10 +4293,17 @@ module.exports = {
     meshStats: { ...meshStats }
   }),
   setState: (patch = {}) => {
+    const hasExplicitFocusPatch =
+      patch.focusMode !== undefined ||
+      patch.composerFocused !== undefined ||
+      patch.composerFocusZone !== undefined ||
+      patch.composerControlZone !== undefined ||
+      patch.peerFilterActive !== undefined;
+
     if (patch.activeNav !== undefined) {
       activeNav = patch.activeNav;
       if (activeNav !== 6) lastNonHelpNav = activeNav;
-      if (patch.composerFocused === undefined) {
+      if (!hasExplicitFocusPatch) {
         syncComposerFocusForNav(activeNav);
       }
     }
@@ -4198,8 +4329,6 @@ module.exports = {
       slashMenuDismissed = false;
     }
     if (patch.composerCursor !== undefined) composerCursor = patch.composerCursor;
-    if (patch.composerFocused !== undefined) composerFocused = Boolean(patch.composerFocused);
-    if (patch.composerFocusZone !== undefined) composerFocusZone = String(patch.composerFocusZone);
     if (patch.targetDropdownOpen !== undefined) targetDropdownOpen = Boolean(patch.targetDropdownOpen);
     if (patch.targetDropdownIndex !== undefined) targetDropdownIndex = patch.targetDropdownIndex;
     if (patch.slashMenuDismissed !== undefined) slashMenuDismissed = Boolean(patch.slashMenuDismissed);
@@ -4208,11 +4337,34 @@ module.exports = {
     if (patch.selectedSettingIndex !== undefined) selectedSettingIndex = patch.selectedSettingIndex;
     if (patch.scrollOffset !== undefined) scrollOffset = patch.scrollOffset;
     if (patch.selectedMessageIndex !== undefined) selectedMessageIndex = patch.selectedMessageIndex;
-    if (patch.peerFilterActive !== undefined) peerFilterActive = Boolean(patch.peerFilterActive);
     if (patch.peerFilterQuery !== undefined) {
       peerFilterQuery = String(patch.peerFilterQuery);
       peerFilterCursor = peerFilterQuery.length;
     }
+
+    // Map unified or legacy focus patches into focusMode
+    if (patch.focusMode !== undefined) {
+      setFocusMode(patch.focusMode, { zone: patch.composerControlZone || patch.composerFocusZone });
+    } else if (hasExplicitFocusPatch) {
+      const requestedZone = patch.composerControlZone !== undefined
+        ? String(patch.composerControlZone)
+        : (patch.composerFocusZone !== undefined ? String(patch.composerFocusZone) : undefined);
+
+      if (patch.peerFilterActive === true) {
+        setFocusMode("peer_filter");
+      } else if (requestedZone && COMPOSER_CONTROL_ZONES.includes(requestedZone)) {
+        setFocusMode("composer_controls", { zone: requestedZone });
+      } else if (patch.composerFocused === true) {
+        setFocusMode("composer_input");
+      } else if (patch.composerFocused === false) {
+        setFocusMode("unfocused");
+      } else if (requestedZone === "input") {
+        setFocusMode(activeNav <= 2 ? "composer_input" : "unfocused");
+      } else if (patch.peerFilterActive === false && focusMode === "peer_filter") {
+        setFocusMode(activeNav <= 2 ? "composer_input" : "unfocused");
+      }
+    }
+
     if (patch.agentMeta !== undefined) {
       agentMetaMap = new Map(Object.entries(patch.agentMeta));
     }
@@ -4231,6 +4383,15 @@ module.exports = {
     }
     if (patch.meshStats !== undefined) meshStats = { ...meshStats, ...patch.meshStats };
   },
+  FOCUS_MODES,
+  COMPOSER_CONTROL_ZONES,
+  setFocusMode,
+  navigateToView,
+  enableMouseTracking,
+  disableMouseTracking,
+  registerProcessHandlers,
+  handleScreenResize,
+  dispatchMessage,
   sgrRegex,
   parseSgrSequence,
   destroyScreen
