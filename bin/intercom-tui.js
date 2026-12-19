@@ -208,7 +208,7 @@ let ensureActiveSubTabVisible = false;
 let composerBuffer     = "";
 let composerCursor     = 0;
 let composerFocused    = true;
-let composerFocusZone  = "input";    // "input" | "target" | "send" | "clear"
+let composerFocusZone  = "input";    // "none" | "input" | "target" | "send" | "clear"
 
 let targetDropdownOpen  = false;
 let targetDropdownIndex = 0;
@@ -778,39 +778,128 @@ function enableMouseTracking() {
   }
 }
 
+const ANSI_TEARDOWN_RESET = "\x1b[?1000l\x1b[?1006l\x1b[?25h";
+let teardownDone = false;
+let signalHandlersRegistered = false;
+
 function disableMouseTracking() {
   if (isHeadlessTest) return;
-  process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1006l");
-}
-
-if (!isHeadlessTest) {
-  enableMouseTracking();
+  try {
+    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+  } catch {}
 }
 
 function destroyScreen() {
   if (pollInterval) {
-    clearInterval(pollInterval);
+    try { clearInterval(pollInterval); } catch {}
     pollInterval = null;
   }
   if (watchDebounceTimer) {
-    clearTimeout(watchDebounceTimer);
+    try { clearTimeout(watchDebounceTimer); } catch {}
     watchDebounceTimer = null;
   }
   if (watcher) {
     try { watcher.close(); } catch {}
     watcher = null;
   }
-  disableMouseTracking();
+  try { disableMouseTracking(); } catch {}
   try { screen.destroy(); } catch {}
-  try { if (process.stdin.pause) process.stdin.pause(); } catch {}
-  try { if (process.stdin.unref) process.stdin.unref(); } catch {}
+  try { if (process.stdin && process.stdin.pause) process.stdin.pause(); } catch {}
+  try { if (process.stdin && process.stdin.unref) process.stdin.unref(); } catch {}
 }
 
-function cleanExit() {
-  destroyScreen();
-  if (!isHeadlessTest) {
-    process.exit(0);
+function safeTeardown(reason = "exit", exitCode = 0, options = {}) {
+  if (teardownDone) {
+    return { skipped: true, reason };
   }
+  teardownDone = true;
+
+  try {
+    disableMouseTracking();
+  } catch {}
+
+  try {
+    destroyScreen();
+  } catch {}
+
+  try {
+    if (process.stdin && typeof process.stdin.setRawMode === "function") {
+      process.stdin.setRawMode(false);
+    }
+  } catch {}
+
+  const targetOut = options.output || (!isHeadlessTest ? process.stdout : null);
+  const code = typeof exitCode === "number" ? exitCode : 0;
+  const shouldExit = !isHeadlessTest && !options.skipExit;
+  const isFatal = reason === "uncaughtException" || reason === "unhandledRejection";
+
+  if (shouldExit) {
+    let exited = false;
+    const finishExit = () => {
+      if (exited) return;
+      exited = true;
+      process.exit(code);
+    };
+
+    if (targetOut) {
+      if (isFatal && targetOut === process.stdout && typeof process.stdout.fd === "number") {
+        try {
+          fs.writeSync(process.stdout.fd, ANSI_TEARDOWN_RESET);
+        } catch {
+          try { targetOut.write(ANSI_TEARDOWN_RESET); } catch {}
+        }
+        finishExit();
+      } else {
+        try {
+          targetOut.write(ANSI_TEARDOWN_RESET, finishExit);
+          const fallback = setTimeout(finishExit, 50);
+          if (typeof fallback.unref === "function") fallback.unref();
+        } catch {
+          finishExit();
+        }
+      }
+    } else {
+      finishExit();
+    }
+  } else if (targetOut) {
+    try {
+      targetOut.write(ANSI_TEARDOWN_RESET);
+    } catch {}
+  }
+
+  return { skipped: false, reason, exitCode: code };
+}
+
+function registerProcessSignalHandlers() {
+  if (signalHandlersRegistered) return;
+  signalHandlersRegistered = true;
+
+  process.on("SIGINT", () => safeTeardown("SIGINT", 0));
+  process.on("SIGTERM", () => safeTeardown("SIGTERM", 0));
+  process.on("SIGHUP", () => safeTeardown("SIGHUP", 0));
+  process.on("uncaughtException", (err) => {
+    try {
+      const msg = err && err.stack ? err.stack : String(err);
+      process.stderr.write(`[intercom-tui] uncaughtException: ${msg}\n`);
+    } catch {}
+    safeTeardown("uncaughtException", 1);
+  });
+  process.on("unhandledRejection", (err) => {
+    try {
+      const msg = err && err.stack ? err.stack : String(err);
+      process.stderr.write(`[intercom-tui] unhandledRejection: ${msg}\n`);
+    } catch {}
+    safeTeardown("unhandledRejection", 1);
+  });
+}
+
+if (!isHeadlessTest) {
+  registerProcessSignalHandlers();
+  enableMouseTracking();
+}
+
+function cleanExit(exitCode = 0) {
+  return safeTeardown("exit", exitCode);
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -876,9 +965,29 @@ function getActiveSubTab() {
   return subTabs[activeSubTabIndex] || subTabs[0];
 }
 
+function resetPeerFilter() {
+  peerFilterActive = false;
+  peerFilterQuery = "";
+  peerFilterCursor = 0;
+}
+
 function syncComposerFocusForNav(navIndex) {
   composerFocused = navIndex <= 2;
-  if (composerFocused) composerFocusZone = "input";
+  composerFocusZone = composerFocused ? "input" : "none";
+  if (navIndex !== 3) {
+    resetPeerFilter();
+  }
+}
+
+function isTextOrComposerActive() {
+  return Boolean(
+    composerFocused ||
+    (composerFocusZone && composerFocusZone !== "none") ||
+    peerFilterActive ||
+    targetDropdownOpen ||
+    isSlashMenuVisible() ||
+    composerBuffer.length > 0
+  );
 }
 
 function getPeerUnreadCount(name) {
@@ -936,6 +1045,7 @@ function ensureTargetSubTab(kind, target, activate = true) {
       if (pIdx >= 0) agentIdx = pIdx;
       activeNav = 1; // Inbox
       lastNonHelpNav = 1;
+      resetPeerFilter();
       composerFocused = true;
       composerFocusZone = "input";
       syncWatchedInboxDir();
@@ -946,6 +1056,7 @@ function ensureTargetSubTab(kind, target, activate = true) {
       if (cIdx >= 0) channelIdx = cIdx;
       activeNav = 2; // Channels
       lastNonHelpNav = 2;
+      resetPeerFilter();
       composerFocused = true;
       composerFocusZone = "input";
     }
@@ -982,6 +1093,7 @@ function switchSubTab(indexOrId) {
     activeNav = 2;
     lastNonHelpNav = 2;
   }
+  resetPeerFilter();
   composerFocused = true;
   composerFocusZone = "input";
   return tab;
@@ -3163,21 +3275,28 @@ async function executeSlashCommand(rawInput) {
     activeNav = 3;
     lastNonHelpNav = 3;
     composerFocused = false;
+    composerFocusZone = "none";
     lastStatusNotice = "Opened Peer Mailboxes";
   } else if (cmd === "/info" || cmd === "/health") {
     activeNav = 4;
     lastNonHelpNav = 4;
+    resetPeerFilter();
     composerFocused = false;
+    composerFocusZone = "none";
     lastStatusNotice = "Opened Mesh Health & Info";
   } else if (cmd === "/settings") {
     activeNav = 5;
     lastNonHelpNav = 5;
+    resetPeerFilter();
     composerFocused = false;
+    composerFocusZone = "none";
     lastStatusNotice = "Opened Intercom Settings";
   } else if (cmd === "/activity") {
     activeNav = 7;
     lastNonHelpNav = 7;
+    resetPeerFilter();
     composerFocused = false;
+    composerFocusZone = "none";
     lastStatusNotice = "Opened Activity Log";
   } else if (cmd === "/zen") {
     zenMode = !zenMode;
@@ -3206,7 +3325,9 @@ async function executeSlashCommand(rawInput) {
   } else if (cmd === "/help") {
     if (activeNav !== 6) lastNonHelpNav = activeNav;
     activeNav = 6;
+    resetPeerFilter();
     composerFocused = false;
+    composerFocusZone = "none";
     lastStatusNotice = "Opened Intercom Help";
   } else {
     lastStatusNotice = `Unknown command: ${cmd}`;
@@ -3294,7 +3415,9 @@ async function executeHitAction(hit) {
       lastNonHelpNav = 7;
       scrollOffset = 0;
       targetDropdownOpen = false;
+      resetPeerFilter();
       composerFocused = false;
+      composerFocusZone = "none";
       await refresh();
       break;
 
@@ -3478,7 +3601,7 @@ async function executeHitAction(hit) {
       }
       targetDropdownOpen = false;
       composerFocused = activeNav <= 2;
-      if (composerFocused) composerFocusZone = "input";
+      composerFocusZone = composerFocused ? "input" : "none";
       await refresh();
       break;
 
@@ -3488,6 +3611,7 @@ async function executeHitAction(hit) {
         if (activeNav > 2) {
           activeNav = lastNonHelpNav <= 2 ? lastNonHelpNav : 0;
           if (activeNav === 0) activeSubTabIndex = 0;
+          resetPeerFilter();
         }
         composerBuffer = `${cmd} `;
         composerCursor = composerBuffer.length;
@@ -3575,17 +3699,17 @@ function handleHit(row, col) {
 async function handleKey(str, key = {}) {
   if (!key) return { handled: false };
 
-  // Global quit (Ctrl+C always; q/Q when not editing/focused in composer or peer filter)
-  if ((key.ctrl && key.name === "c") || (!composerBuffer && !targetDropdownOpen && !composerFocused && !peerFilterActive && (str === "q" || str === "Q"))) {
+  // Global quit (Ctrl+C always; q/Q when no text input, composer focus zone, peer filter, or modal overlay is active)
+  if ((key.ctrl && key.name === "c") || (!isTextOrComposerActive() && (str === "q" || str === "Q"))) {
     cleanExit();
     return { handled: true, action: "quit" };
   }
 
-  // Zen / Focus Mode toggle (Ctrl+Z always; z/Z when composer & peer filter are unfocused)
+  // Zen / Focus Mode toggle (Ctrl+Z always; z/Z when no text input, composer focus zone, peer filter, or modal overlay is active)
   if (
     (key.ctrl && key.name === "z") ||
     str === "\x1a" ||
-    (!composerFocused && !peerFilterActive && !targetDropdownOpen && !composerBuffer && (str === "z" || str === "Z"))
+    (!isTextOrComposerActive() && (str === "z" || str === "Z"))
   ) {
     zenMode = !zenMode;
     lastStatusNotice = zenMode ? "Zen mode enabled (press z or Esc to exit)" : "Zen mode disabled";
@@ -3593,8 +3717,8 @@ async function handleKey(str, key = {}) {
     return { handled: true, action: "toggle_zen", zenMode };
   }
 
-  // Activity Log quick toggle when composer & peer filter are unfocused
-  if (!composerFocused && !peerFilterActive && !targetDropdownOpen && !composerBuffer && (str === "a" || str === "A")) {
+  // Activity Log quick toggle when no text input, composer focus zone, peer filter, or modal overlay is active
+  if (!isTextOrComposerActive() && (str === "a" || str === "A")) {
     activeNav = activeNav === 7 ? 0 : 7;
     if (activeNav !== 6) lastNonHelpNav = activeNav;
     scrollOffset = 0;
@@ -3724,13 +3848,8 @@ async function handleKey(str, key = {}) {
     }
     if (peerFilterActive) {
       if (key.name === "escape") {
-        if (peerFilterQuery.length > 0) {
-          peerFilterQuery = "";
-          peerFilterCursor = 0;
-          scrollOffset = 0;
-        } else {
-          peerFilterActive = false;
-        }
+        resetPeerFilter();
+        scrollOffset = 0;
         await refresh();
         return { handled: true, action: "peer_filter_escape" };
       }
@@ -3768,7 +3887,7 @@ async function handleKey(str, key = {}) {
   }
 
   // Composer Action Row Focus Ring (To:, Send, Clear)
-  if (activeNav <= 2 && composerFocusZone !== "input") {
+  if (activeNav <= 2 && composerFocusZone !== "input" && composerFocusZone !== "none") {
     const ring = ["target", "send", "clear", "input"];
     const rowRing = ["target", "send", "clear"];
     if (key.name === "tab") {
@@ -3865,8 +3984,14 @@ async function handleKey(str, key = {}) {
     return { handled: false };
   }
 
-  // Escape: clear buffer, close sidebar, exit Zen, clear message selection, or blur composer
+  // Escape: clear buffer, reset peer filter, close sidebar, exit Zen, clear message selection, or blur composer
   if (key.name === "escape") {
+    if (peerFilterActive || peerFilterQuery.length > 0) {
+      resetPeerFilter();
+      scrollOffset = 0;
+      await refresh();
+      return { handled: true, action: "peer_filter_escape" };
+    }
     if (composerBuffer.length > 0) {
       composerBuffer = "";
       composerCursor = 0;
@@ -3891,6 +4016,7 @@ async function handleKey(str, key = {}) {
     }
     if (composerFocused) {
       composerFocused = false;
+      composerFocusZone = "none";
       lastStatusNotice = "Composer unfocused · Press q to quit, z for Zen, or click input";
       await refresh();
       return { handled: true, action: "blur_compose" };
@@ -3916,7 +4042,7 @@ async function handleKey(str, key = {}) {
   }
 
   // Quick Reply (r) / Forward (f) on selected message when composer unfocused
-  if (!composerFocused && !composerBuffer && selectedMessageIndex >= 0 && (activeNav === 1 || activeNav === 2) && (str === "r" || str === "R" || str === "f" || str === "F")) {
+  if (!isTextOrComposerActive() && selectedMessageIndex >= 0 && (activeNav === 1 || activeNav === 2) && (str === "r" || str === "R" || str === "f" || str === "F")) {
     const isCh = activeNav === 2;
     const cacheEntry = threadCache.get(getThreadCacheKey(isCh, isCh ? selectedChannel : selectedAgent));
     const recent = (cacheEntry && Array.isArray(cacheEntry.messages)) ? cacheEntry.messages.slice(-25) : [];
@@ -4172,6 +4298,9 @@ module.exports = {
     if (patch.activeNav !== undefined) {
       activeNav = patch.activeNav;
       if (activeNav !== 6) lastNonHelpNav = activeNav;
+      if (activeNav !== 3 && patch.peerFilterActive === undefined) {
+        resetPeerFilter();
+      }
       if (patch.composerFocused === undefined) {
         syncComposerFocusForNav(activeNav);
       }
@@ -4198,7 +4327,16 @@ module.exports = {
       slashMenuDismissed = false;
     }
     if (patch.composerCursor !== undefined) composerCursor = patch.composerCursor;
-    if (patch.composerFocused !== undefined) composerFocused = Boolean(patch.composerFocused);
+    if (patch.composerFocused !== undefined) {
+      composerFocused = Boolean(patch.composerFocused);
+      if (patch.composerFocusZone === undefined) {
+        if (!composerFocused && composerFocusZone === "input") {
+          composerFocusZone = "none";
+        } else if (composerFocused && composerFocusZone === "none") {
+          composerFocusZone = "input";
+        }
+      }
+    }
     if (patch.composerFocusZone !== undefined) composerFocusZone = String(patch.composerFocusZone);
     if (patch.targetDropdownOpen !== undefined) targetDropdownOpen = Boolean(patch.targetDropdownOpen);
     if (patch.targetDropdownIndex !== undefined) targetDropdownIndex = patch.targetDropdownIndex;
@@ -4233,5 +4371,9 @@ module.exports = {
   },
   sgrRegex,
   parseSgrSequence,
+  ANSI_TEARDOWN_RESET,
+  isTextOrComposerActive,
+  safeTeardown,
+  resetTeardownState: () => { teardownDone = false; },
   destroyScreen
 };
