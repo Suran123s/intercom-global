@@ -112,45 +112,19 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     isPolling = true;
 
     try {
-      // 0. Discrete Inbox Polling (Safe-Path Mesh)
-      for (const target of [fullAgentTag, safeAgent]) {
-        try {
-          const discreteMsgs = await readInbox(target, { meshDir });
-          for (const msg of discreteMsgs) {
-            if (!msg) continue;
-            if (msg.id && processedMessageIds.has(msg.id)) continue;
-            if (msg.id) trackProcessedId(processedMessageIds, msg.id);
+      const pendingToInject = [];
 
-            const text = (msg.payload && msg.payload.message)
-              || msg.message
-              || (typeof msg.payload === 'string' ? msg.payload : (msg.payload && msg.payload.text ? msg.payload.text : JSON.stringify(msg.payload || '')));
-
-            const sender = msg.sender || msg.from || 'UNKNOWN';
-            console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-            safeWriteStdin(text);
-
-            // Acknowledge discrete message so it moves to archive
-            if (msg.id) {
-              try {
-                await ackMessage(target, String(msg.id), { unlink: false, meshDir });
-              } catch {}
-            }
-          }
-        } catch {}
-      }
-
-      // 1. Session specific legacy fallback
+      // 1. Session specific legacy fallback (mark read before injecting)
       const sessionMessages = await checkInbox(sessionInboxFile, `legacy_inbox_${safeAgent}_${safeSession}`);
       sessionMessages.forEach(msg => {
         if (!msg) return;
         if (msg.id && processedMessageIds.has(msg.id)) return;
         if (msg.id) trackProcessedId(processedMessageIds, msg.id);
         const sender = msg.sender || msg.from || 'UNKNOWN';
-        console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-        safeWriteStdin(msg.message || '');
+        pendingToInject.push({ sender, text: msg.message || '' });
       });
 
-      // 2. Targeted general legacy fallback
+      // 2. Targeted general legacy fallback (mark read before injecting)
       if (fs.existsSync(inboxFile)) {
         await withLock(`legacy_inbox_${safeAgent}`, async () => {
           try {
@@ -159,6 +133,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             if (!Array.isArray(allMsgs)) return;
             let modified = false;
             const agentLower = String(agentName || safeAgent).toLowerCase();
+            const matchedToInject = [];
 
             allMsgs.forEach(m => {
               if (!m || m.read) return;
@@ -170,8 +145,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
                   if (!m.id || !processedMessageIds.has(m.id)) {
                     if (m.id) trackProcessedId(processedMessageIds, m.id);
                     const sender = m.sender || m.from || 'UNKNOWN';
-                    console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-                    safeWriteStdin(m.message || '');
+                    matchedToInject.push({ sender, text: m.message || '' });
                   }
                   m.read = true;
                   modified = true;
@@ -182,8 +156,42 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             if (modified) {
               await atomicWriteFile(inboxFile, JSON.stringify(allMsgs, null, 2));
             }
+            for (const item of matchedToInject) {
+              pendingToInject.push(item);
+            }
           } catch {}
         }, { meshDir });
+      }
+
+      // 3. Discrete Inbox Polling (Safe-Path Mesh)
+      for (const target of [fullAgentTag, safeAgent]) {
+        try {
+          const discreteMsgs = await readInbox(target, { meshDir });
+          for (const msg of discreteMsgs) {
+            if (!msg || msg.read) continue;
+            if (msg.id && processedMessageIds.has(msg.id)) continue;
+            if (msg.id) trackProcessedId(processedMessageIds, msg.id);
+
+            const text = (msg.payload && msg.payload.message)
+              || msg.message
+              || (typeof msg.payload === 'string' ? msg.payload : (msg.payload && msg.payload.text ? msg.payload.text : JSON.stringify(msg.payload || '')));
+
+            const sender = msg.sender || msg.from || 'UNKNOWN';
+
+            // Acknowledge discrete message before injecting so child exit cannot race ack
+            if (msg.id) {
+              try {
+                await ackMessage(target, String(msg.id), { unlink: false, meshDir });
+              } catch {}
+            }
+            pendingToInject.push({ sender, text });
+          }
+        } catch {}
+      }
+
+      for (const item of pendingToInject) {
+        console.log(`\n⚡ [INJECTING TASK FROM ${String(item.sender).toUpperCase()}] ──► ${fullAgentTag}`);
+        safeWriteStdin(item.text);
       }
     } finally {
       isPolling = false;

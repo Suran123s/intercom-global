@@ -1,10 +1,14 @@
 // test/cli-commands-m2.test.js - Milestone 2 CLI Commands Test Suite
 const test = require('node:test');
 const assert = require('node:assert');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { enqueueDlq, clearDlq, getDlq } = require('../src/core/dlq');
 const { clearChannel, readChannel } = require('../src/core/mesh');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+
+function runIntercomCli(args, env) {
+  return execFileSync(process.execPath, ['bin/intercom.js', ...args], { encoding: 'utf8', env });
+}
 
 test('#45: CLI dlq list, show, and clear commands', (t) => {
   const { env } = withIsolatedMeshEnv(t, 'intercom-cli-dlq-');
@@ -26,35 +30,35 @@ test('#45: CLI dlq list, show, and clear commands', (t) => {
   }, 'Out of memory');
 
   // 1. dlq list
-  const listOut = execSync('node bin/intercom.js dlq list', { encoding: 'utf8', env });
+  const listOut = runIntercomCli(['dlq', 'list'], env);
   assert.match(listOut, /DEAD LETTER QUEUE/i);
   assert.match(listOut, /cli-dlq-test-1/);
   assert.match(listOut, /cli-dlq-test-2/);
 
   // 2. dlq list --json
-  const listJsonOut = execSync('node bin/intercom.js dlq list --json', { encoding: 'utf8', env });
+  const listJsonOut = runIntercomCli(['dlq', 'list', '--json'], env);
   const parsedList = JSON.parse(listJsonOut);
   assert.strictEqual(parsedList.length, 2);
   assert.strictEqual(parsedList[0].id, 'cli-dlq-test-1');
 
   // 3. dlq show <id>
-  const showOut = execSync('node bin/intercom.js dlq show cli-dlq-test-1', { encoding: 'utf8', env });
+  const showOut = runIntercomCli(['dlq', 'show', 'cli-dlq-test-1'], env);
   assert.match(showOut, /cli-dlq-test-1/);
   assert.match(showOut, /Simulated gateway timeout/);
 
   // 4. dlq show <id> --json
-  const showJsonOut = execSync('node bin/intercom.js dlq show cli-dlq-test-1 --json', { encoding: 'utf8', env });
+  const showJsonOut = runIntercomCli(['dlq', 'show', 'cli-dlq-test-1', '--json'], env);
   const parsedItem = JSON.parse(showJsonOut);
   assert.strictEqual(parsedItem.id, 'cli-dlq-test-1');
   assert.strictEqual(parsedItem.to, 'target-agent-a');
 
   // 5. dlq clear
-  const clearOut = execSync('node bin/intercom.js dlq clear', { encoding: 'utf8', env });
+  const clearOut = runIntercomCli(['dlq', 'clear'], env);
   assert.match(clearOut, /Dead Letter Queue cleared/i);
   assert.strictEqual(getDlq().length, 0);
 
   // Verify dlq list shows clean
-  const cleanListOut = execSync('node bin/intercom.js dlq list', { encoding: 'utf8', env });
+  const cleanListOut = runIntercomCli(['dlq', 'list'], env);
   assert.match(cleanListOut, /DLQ is clean/i);
 });
 
@@ -64,35 +68,35 @@ test('#46: CLI channel send, list, and read commands', (t) => {
   clearChannel(testChannel);
 
   // 1. channel send (formatted)
-  const sendOut1 = execSync(`node bin/intercom.js channel send #${testChannel} "Broadcast message 1" --from agent-alpha`, { encoding: 'utf8', env });
+  const sendOut1 = runIntercomCli(['channel', 'send', `#${testChannel}`, 'Broadcast message 1', '--from', 'agent-alpha'], env);
   assert.match(sendOut1, /CHANNEL PUBLISHED/i);
   assert.match(sendOut1, new RegExp(`#${testChannel}`));
 
   // 2. channel send (--json)
-  const sendOut2 = execSync(`node bin/intercom.js channel send #${testChannel} "Broadcast message 2" --from agent-beta --json`, { encoding: 'utf8', env });
+  const sendOut2 = runIntercomCli(['channel', 'send', `#${testChannel}`, 'Broadcast message 2', '--from', 'agent-beta', '--json'], env);
   const parsedRes = JSON.parse(sendOut2);
   assert.strictEqual(parsedRes.channel, `#${testChannel}`);
   assert.strictEqual(parsedRes.message, 'Broadcast message 2');
   assert.strictEqual(parsedRes.from, 'agent-beta');
 
   // 3. channel list
-  const listOut = execSync('node bin/intercom.js channel list', { encoding: 'utf8', env });
+  const listOut = runIntercomCli(['channel', 'list'], env);
   assert.match(listOut, new RegExp(`#${testChannel}`));
 
   // 4. channel list --json
-  const listJsonOut = execSync('node bin/intercom.js channel list --json', { encoding: 'utf8', env });
+  const listJsonOut = runIntercomCli(['channel', 'list', '--json'], env);
   const parsedChans = JSON.parse(listJsonOut);
   const foundChan = parsedChans.find(c => c.name === `#${testChannel}`);
   assert.ok(foundChan);
   assert.strictEqual(foundChan.total, 2);
 
   // 5. channel read
-  const readOut = execSync(`node bin/intercom.js channel read #${testChannel}`, { encoding: 'utf8', env });
+  const readOut = runIntercomCli(['channel', 'read', `#${testChannel}`], env);
   assert.match(readOut, /Broadcast message 1/);
   assert.match(readOut, /Broadcast message 2/);
 
   // 6. channel read --json
-  const readJsonOut = execSync(`node bin/intercom.js channel read #${testChannel} --json`, { encoding: 'utf8', env });
+  const readJsonOut = runIntercomCli(['channel', 'read', `#${testChannel}`, '--json'], env);
   const parsedMsgs = JSON.parse(readJsonOut);
   assert.strictEqual(parsedMsgs.length, 2);
   assert.strictEqual(parsedMsgs[0].message, 'Broadcast message 1');
