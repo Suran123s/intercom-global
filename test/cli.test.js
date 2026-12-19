@@ -1,6 +1,7 @@
-﻿// test/cli.test.js
+// test/cli.test.js
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
 const { execSync, spawn } = require('child_process');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
@@ -68,4 +69,28 @@ test('CLI watch command receives message reactively', async (t) => {
       }
     });
   });
+});
+
+test('CLI startup skips background live sync by default while explicit intercom sync works', (t) => {
+  const { env, cacheFile } = withIsolatedMeshEnv(t, 'intercom-cli-sync-');
+  const cleanEnv = { ...env, INTERCOM_SCRAPE_CACHE: cacheFile };
+  delete cleanEnv.INTERCOM_DISABLE_LIVE_SYNC;
+  delete cleanEnv.INTERCOM_ENABLE_LIVE_SYNC;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  delete cleanEnv.NODE_ENV;
+
+  const agent = 'cli-sync-' + Date.now();
+  const sendOut = execSync(`node bin/intercom.js send --from tester --to ${agent} --msg "no background sync"`, {
+    encoding: 'utf8',
+    env: cleanEnv
+  });
+  assert.match(sendOut, /Message delivered/i);
+  assert.strictEqual(fs.existsSync(cacheFile), false, 'Background sync must not run without INTERCOM_ENABLE_LIVE_SYNC');
+
+  const syncOut = execSync(`node bin/intercom.js sync --offline --json --cache "${cacheFile}"`, {
+    encoding: 'utf8',
+    env: cleanEnv
+  });
+  const parsed = JSON.parse(syncOut);
+  assert.ok(parsed && parsed.defaultModel && parsed.stats && parsed.stats.deduplicatedCount > 0);
 });

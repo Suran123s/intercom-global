@@ -444,27 +444,41 @@ test('buildDynamicContext supplies all canonical variables and hydrateMarkdown p
   }
 });
 
-test('scheduleBackgroundSync respects env opt-out, skips fresh cache, and runs non-blocking when stale', async (t) => {
+test('scheduleBackgroundSync stays disabled by default, respects opt-out/opt-in, skips fresh cache, and runs non-blocking when stale', async (t) => {
   const tmpDir = makeTempDir();
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const cachePath = path.join(tmpDir, 'bg-cache.json');
 
-  const prevEnv = process.env.INTERCOM_DISABLE_LIVE_SYNC;
-  process.env.INTERCOM_DISABLE_LIVE_SYNC = '1';
+  const prevDisableEnv = process.env.INTERCOM_DISABLE_LIVE_SYNC;
+  const prevEnableEnv = process.env.INTERCOM_ENABLE_LIVE_SYNC;
   t.after(() => {
-    if (prevEnv === undefined) delete process.env.INTERCOM_DISABLE_LIVE_SYNC;
-    else process.env.INTERCOM_DISABLE_LIVE_SYNC = prevEnv;
+    if (prevDisableEnv === undefined) delete process.env.INTERCOM_DISABLE_LIVE_SYNC;
+    else process.env.INTERCOM_DISABLE_LIVE_SYNC = prevDisableEnv;
+    if (prevEnableEnv === undefined) delete process.env.INTERCOM_ENABLE_LIVE_SYNC;
+    else process.env.INTERCOM_ENABLE_LIVE_SYNC = prevEnableEnv;
   });
 
+  // Disabled by default when neither env var is set
+  delete process.env.INTERCOM_DISABLE_LIVE_SYNC;
+  delete process.env.INTERCOM_ENABLE_LIVE_SYNC;
+  const defaultRes = scheduleBackgroundSync({ cachePath });
+  assert.deepEqual(defaultRes, { scheduled: false, reason: 'opt-in-required' });
+
+  // Explicit opt-out wins even if opt-in is also set
+  process.env.INTERCOM_ENABLE_LIVE_SYNC = '1';
+  process.env.INTERCOM_DISABLE_LIVE_SYNC = '1';
   const disabledRes = scheduleBackgroundSync({ cachePath });
   assert.deepEqual(disabledRes, { scheduled: false, reason: 'disabled-by-env' });
 
+  // With opt-in enabled, fresh cache is skipped
   delete process.env.INTERCOM_DISABLE_LIVE_SYNC;
+  process.env.INTERCOM_ENABLE_LIVE_SYNC = '1';
   saveCacheAtomic(cachePath, { schemaVersion: 1, syncedAtEpochMs: Date.now() });
   const freshRes = scheduleBackgroundSync({ cachePath, ttlMs: 60000 });
   assert.deepEqual(freshRes, { scheduled: false, reason: 'cache-fresh' });
 
-  // Stale cache with mocked in-process fetch triggers non-blocking sync
+  // Stale cache with opt-in ('true') and mocked in-process fetch triggers non-blocking sync
+  process.env.INTERCOM_ENABLE_LIVE_SYNC = 'true';
   const stalePath = path.join(tmpDir, 'stale-cache.json');
   let synced = false;
   const scheduled = scheduleBackgroundSync({
@@ -536,8 +550,8 @@ test('scripts/live-scrape-sync.js CLI argument parsing and MCP server zero stdou
   assert.equal(quietRes.code, 0);
   assert.equal(quietRes.qOut, '', `Expected 0 stdout bytes from --quiet sync, got: ${quietRes.qOut}`);
 
-  // Verify bin/intercom-mcp.js with launch hook active emits ONLY pure JSON-RPC on stdout
-  const mcpEnv = { ...process.env, INTERCOM_SCRAPE_CACHE: missingCachePath };
+  // Verify bin/intercom-mcp.js with opt-in launch hook active emits ONLY pure JSON-RPC on stdout
+  const mcpEnv = { ...process.env, INTERCOM_SCRAPE_CACHE: missingCachePath, INTERCOM_ENABLE_LIVE_SYNC: '1' };
   delete mcpEnv.INTERCOM_DISABLE_LIVE_SYNC;
   const child = spawn(process.execPath, [path.join(ROOT_DIR, 'bin', 'intercom-mcp.js')], {
     env: mcpEnv,
