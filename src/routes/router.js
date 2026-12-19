@@ -1,6 +1,19 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
+const fs = require('fs');
 const { getPort } = require('../config');
-const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const {
+  readInbox,
+  ackMessage,
+  clearInbox,
+  getInboxFile,
+  checkAndMarkRead,
+  sendChannelMessage,
+  readChannel,
+  listChannels,
+  broadcastToAgents,
+  listActiveMailboxes,
+  validateAgentName
+} = require('../core/mesh');
 const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
@@ -12,7 +25,7 @@ function setCorsHeaders(req, res) {
   const requestOrigin = req.headers ? req.headers.origin : null;
   const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.INTERCOM_ALLOWED_ORIGINS;
 
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
   res.setHeader('Vary', 'Origin');
 
@@ -298,7 +311,16 @@ async function handleListChannels(req, res, ctx) {
 
 // 9. Read Pub/Sub Channel
 async function handleReadChannel(req, res, ctx) {
-  const channel = ctx.parsedUrl.pathname.replace('/api/intercom/channels/', '');
+  const rawChannel = ctx.parsedUrl.pathname.replace('/api/intercom/channels/', '');
+  let channel;
+  try {
+    channel = decodeURIComponent(rawChannel);
+  } catch {
+    return sendError(res, 'Invalid channel encoding', 400);
+  }
+  if (!channel || channel.includes('..') || channel.includes('/') || channel.includes('\\') || channel.includes('\0')) {
+    return sendError(res, 'Invalid channel name', 400);
+  }
   try {
     const messages = readChannel(channel);
     sendJson(res, 200, messages);
@@ -307,18 +329,151 @@ async function handleReadChannel(req, res, ctx) {
   }
 }
 
-// 10. Read Mailbox
+function normalizeInboxEntry(entry) {
+  const raw = entry && typeof entry.toJSON === 'function' ? entry.toJSON() : { ...(entry || {}) };
+  const from = raw.from || raw.sender || 'unknown';
+  const to = raw.to || raw.recipient || '';
+  const message = typeof raw.message === 'string'
+    ? raw.message
+    : (raw.payload && typeof raw.payload.message === 'string'
+      ? raw.payload.message
+      : (raw.payload && typeof raw.payload.text === 'string' ? raw.payload.text : ''));
+  return {
+    ...raw,
+    from,
+    to,
+    sender: raw.sender || from,
+    recipient: raw.recipient || to,
+    message,
+    read: Boolean(raw.read)
+  };
+}
+
+function readLegacyUnread(cleanAgent, markRead) {
+  if (markRead) {
+    const legacy = checkAndMarkRead(cleanAgent);
+    return Array.isArray(legacy) ? legacy : [];
+  }
+  const legacyFile = getInboxFile(cleanAgent);
+  if (!fs.existsSync(legacyFile)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(m => !m.read);
+  } catch {
+    return [];
+  }
+}
+
+async function readInboxV2(agent, { markRead = false } = {}) {
+  const cleanAgent = validateAgentName(agent);
+  const discreteRaw = await readInbox(cleanAgent);
+  const discreteList = Array.isArray(discreteRaw) ? discreteRaw : [];
+  const legacyList = readLegacyUnread(cleanAgent, markRead);
+
+  const combined = [];
+  const seenIds = new Set();
+  const discreteIdsToAck = [];
+
+  for (const item of discreteList) {
+    const norm = normalizeInboxEntry(item);
+    if (norm.read) continue;
+    if (norm.id) {
+      if (seenIds.has(norm.id)) continue;
+      seenIds.add(norm.id);
+      discreteIdsToAck.push(norm.id);
+    }
+    combined.push(norm);
+  }
+
+  for (const item of legacyList) {
+    const norm = normalizeInboxEntry(item);
+    if (norm.id && seenIds.has(norm.id)) continue;
+    if (norm.id) seenIds.add(norm.id);
+    combined.push(norm);
+  }
+
+  if (markRead && discreteIdsToAck.length > 0) {
+    for (const msgId of discreteIdsToAck) {
+      try {
+        await ackMessage(cleanAgent, msgId);
+      } catch {}
+    }
+  }
+
+  combined.sort((a, b) => {
+    const ta = Number.isFinite(a.epochMs) ? a.epochMs : (Date.parse(a.timestamp) || 0);
+    const tb = Number.isFinite(b.epochMs) ? b.epochMs : (Date.parse(b.timestamp) || 0);
+    return ta - tb;
+  });
+
+  return combined;
+}
+
+// 10. Read Mailbox (Discrete v2 + Legacy)
 async function handleReadInbox(req, res, ctx) {
   const agent = ctx.parsedUrl.searchParams.get('agent');
   if (!agent) {
     return sendError(res, 'agent query param required', 400);
   }
+  const markReadParam = ctx.parsedUrl.searchParams.get('markRead');
+  const markRead = markReadParam === 'true' || markReadParam === '1';
   try {
-    const unread = checkAndMarkRead(agent);
+    const messages = await readInboxV2(agent, { markRead });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(unread));
+    res.end(JSON.stringify(messages));
   } catch (err) {
     sendError(res, err, 400);
+  }
+}
+
+// 10b. Delete / Clear Inbox or Single Message
+async function handleDeleteInbox(req, res, ctx) {
+  try {
+    const body = await parseJsonBody(req);
+    const agent = (body && body.agent) || ctx.parsedUrl.searchParams.get('agent');
+    const messageId = (body && (body.messageId || body.id)) || ctx.parsedUrl.searchParams.get('messageId') || ctx.parsedUrl.searchParams.get('id');
+    if (!agent) {
+      return sendError(res, 'agent is required', 400);
+    }
+    const cleanAgent = validateAgentName(agent);
+    if (messageId) {
+      const deleted = await ackMessage(cleanAgent, String(messageId), { unlink: true });
+      return sendJson(res, 200, { status: 'deleted', agent: cleanAgent, messageId: String(messageId), deleted });
+    }
+    const cleared = await clearInbox(cleanAgent);
+    return sendJson(res, 200, { status: 'cleared', agent: cleanAgent, cleared });
+  } catch (err) {
+    sendError(res, err, err.statusCode || 400);
+  }
+}
+
+// 10c. Delete Single Message by ID (/api/intercom/messages/:id)
+async function handleDeleteMessage(req, res, ctx) {
+  try {
+    const rawId = ctx.parsedUrl.pathname.replace('/api/intercom/messages/', '');
+    let messageId;
+    try {
+      messageId = decodeURIComponent(rawId);
+    } catch {
+      return sendError(res, 'Invalid message id encoding', 400);
+    }
+    if (!messageId) {
+      return sendError(res, 'message id is required', 400);
+    }
+    const body = await parseJsonBody(req);
+    const agent = (body && body.agent) || ctx.parsedUrl.searchParams.get('agent');
+    if (!agent) {
+      return sendError(res, 'agent is required', 400);
+    }
+    const cleanAgent = validateAgentName(agent);
+    const deleted = await ackMessage(cleanAgent, messageId, { unlink: true });
+    if (!deleted) {
+      return sendError(res, `Message ${messageId} not found for agent ${cleanAgent}`, 404);
+    }
+    return sendJson(res, 200, { status: 'deleted', agent: cleanAgent, messageId, deleted: true });
+  } catch (err) {
+    sendError(res, err, err.statusCode || 400);
   }
 }
 
@@ -481,6 +636,16 @@ const routes = [
     handler: handleIntercomSend
   },
   {
+    method: 'DELETE',
+    match: pathname => pathname === '/api/intercom/send' || pathname === '/api/intercom/inbox',
+    handler: handleDeleteInbox
+  },
+  {
+    method: 'DELETE',
+    match: pathname => pathname.startsWith('/api/intercom/messages/'),
+    handler: handleDeleteMessage
+  },
+  {
     method: 'POST',
     match: pathname => pathname === '/api/intercom/broadcast',
     handler: handleIntercomBroadcast
@@ -595,6 +760,7 @@ module.exports = {
   sendError,
   sendJson,
   parseJsonBody,
+  readInboxV2,
   handleRequest,
   routes
 };
