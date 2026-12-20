@@ -10,6 +10,7 @@ const {
   authorizeCloudWake,
   SlidingWindowRateLimiter
 } = require('../core/policy');
+const { getAuthHeaders } = require('../core/auth');
 
 const cloudWakeRateLimiter = new SlidingWindowRateLimiter({
   maxRequests: 3,
@@ -432,7 +433,10 @@ async function diagnoseMesh() {
   }
 
   // 4. Global Intercom Daemon
-  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, { signal: AbortSignal.timeout(1000) })
+  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, {
+    headers: getAuthHeaders(port),
+    signal: AbortSignal.timeout(1000)
+  })
     .then(async res => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const card = await res.json();

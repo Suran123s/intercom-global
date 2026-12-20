@@ -1,6 +1,8 @@
-﻿// src/bridges/a2a.js - Agent2Agent (A2A) Protocol Bridge & Agent Card Provider
+// src/bridges/a2a.js - Agent2Agent (A2A) Protocol Bridge & Agent Card Provider
+const crypto = require('crypto');
 const { listActiveMailboxes } = require('../core/mesh');
 const { getPort } = require('../config');
+const { resolveCanonicalBaseUrl } = require('../core/auth');
 
 const MAX_A2A_TASKS = 1000;
 const A2A_TASK_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -29,6 +31,7 @@ function pruneAndStoreTask(taskId, taskRecord) {
 }
 
 async function generateAgentCard(host = `http://localhost:${getPort()}`) {
+  const canonicalHost = resolveCanonicalBaseUrl(host, getPort());
   const mailboxes = await listActiveMailboxes({ excludeEphemeral: true });
   const skills = [
     {
@@ -63,12 +66,12 @@ async function generateAgentCard(host = `http://localhost:${getPort()}`) {
     protocolVersion: "1.0",
     supportedInterfaces: [
       {
-        url: `${host}/a2a/v1`,
+        url: `${canonicalHost}/a2a/v1`,
         protocolBinding: "HTTP+JSON",
         protocolVersion: "1.0"
       },
       {
-        url: `${host}/a2a/sendMessage`,
+        url: `${canonicalHost}/a2a/sendMessage`,
         protocolBinding: "JSONRPC",
         protocolVersion: "1.0"
       }
@@ -171,7 +174,7 @@ function processA2AMessage(payload, dispatchFn) {
     throw new Error("Invalid A2A request payload: missing message text content");
   }
 
-  const taskId = "task-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7);
+  const taskId = `task-${crypto.randomUUID()}`;
   const dispatched = dispatchFn(from, to, text);
 
   const taskRecord = {

@@ -28,6 +28,7 @@ const {
 } = require('./core/registry');
 const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
+const { getAuthHeaders } = require('./core/auth');
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run', 'dryRun',
@@ -256,9 +257,13 @@ async function run(rawArgv = process.argv.slice(2)) {
         // Fast-Path attempt via daemon
         let sent = false;
         try {
-          const res = await fetch(`http://127.0.0.1:${getPort()}/api/intercom/send`, {
+          const daemonPort = getPort();
+          const res = await fetch(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...getAuthHeaders(daemonPort)
+            },
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)
           });
@@ -379,7 +384,10 @@ async function run(rawArgv = process.argv.slice(2)) {
             port,
             path: `/api/intercom/events?agent=${encodeURIComponent(cleanAgent)}`,
             method: 'GET',
-            headers: { 'Accept': 'text/event-stream' }
+            headers: {
+              'Accept': 'text/event-stream',
+              ...getAuthHeaders(port)
+            }
           }, (res) => {
             if (res.statusCode !== 200) {
               res.resume();
@@ -613,6 +621,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         if (daemonStatus.running) {
           try {
             const res = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+              headers: getAuthHeaders(port),
               signal: AbortSignal.timeout(1500)
             });
             if (res.ok) {

@@ -4,6 +4,13 @@ const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChanne
 const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
+const {
+  isAuthorizedRequest,
+  getSecurityHeaders,
+  validateLoopbackHost,
+  resolveCanonicalBaseUrl,
+  sanitizeInterruptOptions
+} = require('../core/auth');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB strict cap
 const BODY_TIMEOUT_MS = 10000;
@@ -28,11 +35,12 @@ function setCorsHeaders(req, res) {
     }
   } else if (requestOrigin) {
     try {
-      if (requestOrigin === 'null') {
-        res.setHeader('Access-Control-Allow-Origin', 'null');
-      } else {
+      if (requestOrigin !== 'null') {
         const originUrl = new URL(requestOrigin);
-        if (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1' || originUrl.hostname === '[::1]') {
+        if (
+          originUrl.protocol === 'http:' &&
+          (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1' || originUrl.hostname === '[::1]')
+        ) {
           res.setHeader('Access-Control-Allow-Origin', requestOrigin);
         }
       }
@@ -43,13 +51,17 @@ function setCorsHeaders(req, res) {
 function sendError(res, err, statusCode = 400) {
   if (res.writableEnded || res.destroyed) return;
   const code = (err && Number.isInteger(err.statusCode)) ? err.statusCode : statusCode;
-  const message = typeof err === 'string' ? err : (err && err.message ? err.message : 'Unknown error');
+  const rawMessage = typeof err === 'string' ? err : (err && err.message ? err.message : 'Unknown error');
+  const message = code >= 500 ? 'Internal server error' : rawMessage;
   if (!res.headersSent) {
-    const headers = { 'Content-Type': 'application/json' };
-    if (code === 413 || code === 408) {
-      headers.Connection = 'close';
+    const extraHeaders = { 'Content-Type': 'application/json' };
+    if (code === 401) {
+      extraHeaders['WWW-Authenticate'] = 'Bearer realm="intercom-global"';
     }
-    res.writeHead(code, headers);
+    if (code === 413 || code === 408) {
+      extraHeaders.Connection = 'close';
+    }
+    res.writeHead(code, getSecurityHeaders(extraHeaders));
   }
   return res.end(JSON.stringify({ error: message }));
 }
@@ -57,9 +69,15 @@ function sendError(res, err, statusCode = 400) {
 function sendJson(res, statusCode, data) {
   if (res.writableEnded || res.destroyed) return;
   if (!res.headersSent) {
-    res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+    res.writeHead(statusCode, getSecurityHeaders({ 'Content-Type': 'application/json' }));
   }
   return res.end(JSON.stringify(data, null, 2));
+}
+
+function isJsonContentType(headerValue) {
+  if (typeof headerValue !== 'string') return false;
+  const mediaType = headerValue.split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json';
 }
 
 function parseJsonBody(req, options = {}) {
@@ -97,6 +115,13 @@ function parseJsonBody(req, options = {}) {
     const onData = (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
       totalBytes += buf.length;
+      if (totalBytes > 0 && !isJsonContentType(req.headers && req.headers['content-type'])) {
+        const err = new Error('Unsupported Media Type: Content-Type must be application/json');
+        err.statusCode = 415;
+        try { req.pause(); } catch {}
+        fail(err);
+        return;
+      }
       if (totalBytes > maxBytes) {
         const err = new Error(`Payload too large (exceeds ${maxBytes} bytes)`);
         err.statusCode = 413;
@@ -148,7 +173,8 @@ async function handleHealth(req, res, ctx) {
 // 1. A2A Agent Card Discovery
 async function handleA2AAgentCard(req, res, ctx) {
   try {
-    const card = await generateAgentCard(ctx.host);
+    const baseUrl = resolveCanonicalBaseUrl(ctx.host, getPort());
+    const card = await generateAgentCard(baseUrl);
     sendJson(res, 200, card);
   } catch (err) {
     sendError(res, err, 500);
@@ -212,12 +238,12 @@ async function handleEventsStream(req, res, ctx) {
     return ctx.handleSseConnect(req, res, ctx.parsedUrl);
   }
 
-  res.writeHead(200, {
+  res.writeHead(200, getSecurityHeaders({
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache, no-transform',
+    'Cache-Control': 'no-cache, no-store, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no'
-  });
+  }));
   res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
   ctx.sseClients.add(res);
 
@@ -250,8 +276,7 @@ async function handleIntercomSend(req, res, ctx) {
     const { from, to, message } = body;
     if (!from || !to || !message) throw new Error('Missing from, to, or message fields');
     const msgObj = ctx.dispatchMessage(from, to, message);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'delivered', to, messageId: msgObj.id, autoReply: ctx.AUTO_REPLY_ENABLED }));
+    return sendJson(res, 200, { status: 'delivered', to, messageId: msgObj.id, autoReply: ctx.AUTO_REPLY_ENABLED });
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
   }
@@ -265,8 +290,7 @@ async function handleIntercomBroadcast(req, res, ctx) {
     if (!from || !to || !message) throw new Error('Missing from, to, or message fields');
     const results = await broadcastToAgents(from, to, message, ctx.dispatchMessage);
     ctx.broadcastEvent('broadcast', { from, targets: to, message, results });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'broadcast_dispatched', count: results.length, results }));
+    return sendJson(res, 200, { status: 'broadcast_dispatched', count: results.length, results });
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
   }
@@ -307,18 +331,35 @@ async function handleReadChannel(req, res, ctx) {
   }
 }
 
-// 10. Read Mailbox
+// 10. Read Mailbox (Non-mutating GET)
 async function handleReadInbox(req, res, ctx) {
   const agent = ctx.parsedUrl.searchParams.get('agent');
   if (!agent) {
     return sendError(res, 'agent query param required', 400);
   }
   try {
-    const unread = checkAndMarkRead(agent);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(unread));
+    const messages = await readInbox(agent);
+    const unread = messages
+      .filter(m => !m || !m.read)
+      .map(m => (m && typeof m.toJSON === 'function' ? m.toJSON() : m));
+    return sendJson(res, 200, unread);
   } catch (err) {
     sendError(res, err, 400);
+  }
+}
+
+// 10b. Explicitly Mark Mailbox Read (POST)
+async function handleMarkInboxRead(req, res, ctx) {
+  try {
+    const body = await parseJsonBody(req);
+    const agent = (body && body.agent) || ctx.parsedUrl.searchParams.get('agent');
+    if (!agent) {
+      return sendError(res, 'agent field or query param required', 400);
+    }
+    const marked = checkAndMarkRead(agent);
+    return sendJson(res, 200, { status: 'marked_read', agent, count: marked.length, messages: marked });
+  } catch (err) {
+    sendError(res, err, err.statusCode || 400);
   }
 }
 
@@ -370,8 +411,7 @@ async function handleGetDlq(req, res, ctx) {
 async function handleClearDlq(req, res, ctx) {
   try {
     clearDlq();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'cleared' }));
+    return sendJson(res, 200, { status: 'cleared' });
   } catch (err) {
     sendError(res, err, 500);
   }
@@ -384,8 +424,7 @@ async function handleSpawnAgent(req, res, ctx) {
     const { agent, visible, timeoutMs } = body;
     if (!agent) throw new Error('Missing agent field');
     const result = await spawnAgent(agent, { visible, timeoutMs });
-    res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(result));
+    return sendJson(res, result.success ? 200 : 500, result);
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
   }
@@ -395,7 +434,7 @@ async function handleSpawnAgent(req, res, ctx) {
 async function handleGetMetrics(req, res, ctx) {
   try {
     const { metrics } = require('../core/metrics');
-    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+    res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
     res.end(metrics.formatPrometheus());
   } catch (err) {
     sendError(res, err, 500);
@@ -414,11 +453,8 @@ async function handleInterrupt(req, res, ctx) {
     const reason = body.reason || 'User requested immediate interruption';
     const cleanAgent = validateAgentName(agent);
     const interrupter = require('../core/interrupter');
-    const details = await interrupter.interruptAgent(cleanAgent, reason, {
-      mode: 'mesh',
-      ...(body.options || {}),
-      skipHttp: true
-    });
+    const safeOptions = sanitizeInterruptOptions(body.options);
+    const details = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
     return sendJson(res, 200, { status: 'INTERRUPTED', fastPathSseNotified: false, details });
   } catch (err) {
     sendError(res, err, err.statusCode || (err.name === 'SecurityError' ? 400 : 500));
@@ -507,6 +543,11 @@ const routes = [
   },
   {
     method: 'POST',
+    match: pathname => pathname === '/api/intercom/inbox/read',
+    handler: handleMarkInboxRead
+  },
+  {
+    method: 'POST',
     match: pathname => pathname === '/api/intercom/ack',
     handler: handleTaskAck
   },
@@ -550,18 +591,31 @@ const routes = [
 function handleRequest(req, res, ctx = {}) {
   setCorsHeaders(req, res);
 
+  const hostValidation = validateLoopbackHost(req.headers && req.headers.host, getPort());
+  if (!hostValidation.valid) {
+    return sendError(res, 'Forbidden: invalid Host header', 403);
+  }
+
   const method = (req.method || 'GET').toUpperCase();
   if (method === 'OPTIONS') {
-    res.writeHead(204);
+    res.writeHead(204, getSecurityHeaders());
     return res.end();
   }
 
-  const host = req.headers && req.headers.host ? `http://${req.headers.host}` : `http://127.0.0.1:${getPort()}`;
+  const host = `http://${hostValidation.host}`;
   let parsedUrl;
   try {
     parsedUrl = new URL(req.url || '/', host);
   } catch {
     return sendError(res, 'Invalid request URL', 400);
+  }
+
+  const isPublicHealthRoute =
+    method === 'GET' &&
+    (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/api/intercom/health');
+
+  if (!isPublicHealthRoute && !isAuthorizedRequest(req, ctx.authToken)) {
+    return sendError(res, 'Unauthorized', 401);
   }
 
   const routeContext = {

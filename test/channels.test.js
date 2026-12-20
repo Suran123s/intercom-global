@@ -67,9 +67,11 @@ test('HTTP server SSE streaming and broadcast endpoints', async (t) => {
     await closeServer(server);
   });
 
+  const authHeaders = { Authorization: `Bearer ${server.authToken}` };
+
   // 1. Test SSE Stream
   let sseReceivedConnect = false;
-  sseReq = http.get(`${baseUrl}/api/intercom/events`, (res) => {
+  sseReq = http.get(`${baseUrl}/api/intercom/events`, { headers: authHeaders }, (res) => {
     assert.strictEqual(res.statusCode, 200);
     assert.strictEqual(res.headers['content-type'], 'text/event-stream');
     res.on('data', (chunk) => {
@@ -86,7 +88,7 @@ test('HTTP server SSE streaming and broadcast endpoints', async (t) => {
   // 2. Test HTTP Broadcast
   const broadcastRes = await fetch(`${baseUrl}/api/intercom/broadcast`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({ from: 'boss', to: 'worker1,worker2', message: 'Build project' })
   }).then(r => r.json());
 
@@ -96,13 +98,15 @@ test('HTTP server SSE streaming and broadcast endpoints', async (t) => {
   // 3. Test HTTP Channel Publish & Read
   const chanPostRes = await fetch(`${baseUrl}/api/intercom/channels/send`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({ channel: '#qa-room', from: 'tester', message: 'All tests green' })
   }).then(r => r.json());
 
   assert.strictEqual(chanPostRes.channel, '#qa-room');
 
-  const chanReadRes = await fetch(`${baseUrl}/api/intercom/channels/qa-room`).then(r => r.json());
+  const chanReadRes = await fetch(`${baseUrl}/api/intercom/channels/qa-room`, {
+    headers: authHeaders
+  }).then(r => r.json());
   assert.ok(Array.isArray(chanReadRes));
   assert.strictEqual(chanReadRes.length, 1);
   assert.strictEqual(chanReadRes[0].message, 'All tests green');

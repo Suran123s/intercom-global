@@ -3,6 +3,7 @@ const http = require('http');
 const { writeMessageSync, migrateLegacyMailboxSync } = require('./mesh');
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
+const { initServerAuthToken, cleanupServerAuthToken } = require('./auth');
 
 const AUTO_REPLY_ENABLED = process.argv.includes('--auto-reply') || process.env.INTERCOM_AUTO_REPLY === 'true';
 
@@ -62,7 +63,8 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
   return msgObj;
 }
 
-function createServer() {
+function createServer(options = {}) {
+  const authInit = initServerAuthToken({ token: options.authToken });
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
     for (const client of sseClients) {
@@ -90,12 +92,16 @@ function createServer() {
       dispatchMessage,
       broadcastEvent,
       sseClients,
-      AUTO_REPLY_ENABLED
+      AUTO_REPLY_ENABLED,
+      authToken: authInit.token
     });
   });
 
+  server.authToken = authInit.token;
+
   server.on('close', () => {
     clearInterval(heartbeatTimer);
+    cleanupServerAuthToken(authInit.token, authInit.ownedFiles);
     for (const client of sseClients) {
       try { if (!client.writableEnded) client.end(); } catch {}
       try { client.destroy(); } catch {}

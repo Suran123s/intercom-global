@@ -417,17 +417,51 @@ const metrics = new MetricsRegistry();
  * Starts a standalone Prometheus HTTP exposition server bound to loopback 127.0.0.1.
  * @param {number} [port=9102]
  * @param {string} [host='127.0.0.1']
+ * @param {object} [options={}]
  * @returns {http.Server}
  */
-function startMetricsServer(port = 9102, host = '127.0.0.1') {
+function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
+  const {
+    initServerAuthToken,
+    cleanupServerAuthToken,
+    isAuthorizedRequest,
+    getSecurityHeaders,
+    validateLoopbackHost
+  } = require('./auth');
+
+  const authInit = initServerAuthToken({
+    token: options && options.authToken,
+    reuseExisting: true
+  });
+
   const server = http.createServer((req, res) => {
+    const hostCheck = validateLoopbackHost(req.headers && req.headers.host, port);
+    if (!hostCheck.valid) {
+      res.writeHead(403, getSecurityHeaders({ 'Content-Type': 'application/json' }));
+      res.end(JSON.stringify({ error: 'Forbidden: invalid Host header' }));
+      return;
+    }
+
+    if (!isAuthorizedRequest(req, authInit.token)) {
+      res.writeHead(401, getSecurityHeaders({
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': 'Bearer realm="intercom-global"'
+      }));
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+
     if (req.url === '/metrics' || req.url === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+      res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
       res.end(metrics.formatPrometheus());
     } else {
-      res.writeHead(404);
+      res.writeHead(404, getSecurityHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
       res.end('Not Found');
     }
+  });
+  server.authToken = authInit.token;
+  server.on('close', () => {
+    cleanupServerAuthToken(authInit.token, authInit.ownedFiles);
   });
   server.on('error', (err) => {
     console.error('[Metrics Server Error]:', err.message);
