@@ -251,7 +251,7 @@ async function testQuotaAndFallback() {
     const saturatedLedger = {
       dailyDate: new Date().toISOString().slice(0, 10),
       dailyCount: 5,
-      activeSessions: Array.from({ length: 15 }, (_, i) => ({ id: `s_${i}` }))
+      activeSessions: Array.from({ length: 15 }, (_, i) => ({ id: `s_${i}`, startedAt: new Date().toISOString() }))
     };
     writeLedger(saturatedLedger);
 

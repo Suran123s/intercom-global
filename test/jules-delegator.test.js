@@ -12,6 +12,10 @@ const {
   generatePillars,
   validateJulesPrompt,
   checkQuota,
+  releaseSession,
+  syncSessionStatus,
+  pruneStaleSessions,
+  pruneLedger,
   handleFallback,
   dispatchTask,
   readLedger,
@@ -20,6 +24,8 @@ const {
   FileBoundaryExceededError,
   JULES_LIMITS
 } = require('../src/core/jules-delegator');
+const pkgExports = require('../src/index');
+const { run: runCli } = require('../src/cli');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 const julesBridge = require('../src/bridges/jules-bridge');
 
@@ -172,10 +178,14 @@ test('jules-delegator: detects and enforces concurrency (15) and daily (100) ses
 
   try {
     // 1. Available quota under normal conditions
+    const nowIso = new Date().toISOString();
     const ledgerHealthy = {
       dailyDate: new Date().toISOString().slice(0, 10),
       dailyCount: 5,
-      activeSessions: [{ id: 's_1' }, { id: 's_2' }]
+      activeSessions: [
+        { id: 's_1', startedAt: nowIso },
+        { id: 's_2', startedAt: nowIso }
+      ]
     };
     writeLedger(ledgerHealthy);
 
@@ -187,7 +197,7 @@ test('jules-delegator: detects and enforces concurrency (15) and daily (100) ses
 
     // 2. Active Concurrency Limit Reached (15)
     const active15 = [];
-    for (let i = 0; i < 15; i++) active15.push({ id: `s_${i}` });
+    for (let i = 0; i < 15; i++) active15.push({ id: `s_${i}`, startedAt: nowIso });
     writeLedger({
       dailyDate: new Date().toISOString().slice(0, 10),
       dailyCount: 15,
@@ -268,4 +278,345 @@ test('jules-delegator: end-to-end task dispatch in dry-run mode', async (t) => {
   assert.deepStrictEqual(dispatchRes.files, ['src/core/mesh.js']);
 
   try { fs.unlinkSync(ledgerPath); } catch {}
+});
+
+// --- Group 7: Explicit & Pull-Time Session Release + Idempotency + Exports ---
+test('jules-delegator: releases sessions on pull and via releaseSession without decrementing dailyCount', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-release-');
+  const prevMaxConcurrent = process.env.JULES_MAX_CONCURRENT_SESSIONS;
+  process.env.JULES_MAX_CONCURRENT_SESSIONS = '3';
+  t.after(() => {
+    if (prevMaxConcurrent === undefined) delete process.env.JULES_MAX_CONCURRENT_SESSIONS;
+    else process.env.JULES_MAX_CONCURRENT_SESSIONS = prevMaxConcurrent;
+  });
+
+  // Verify src/index.js re-exports lifecycle functions
+  assert.strictEqual(typeof pkgExports.releaseSession, 'function');
+  assert.strictEqual(typeof pkgExports.pruneStaleSessions, 'function');
+  assert.strictEqual(typeof pkgExports.pruneLedger, 'function');
+  assert.strictEqual(typeof pkgExports.syncSessionStatus, 'function');
+
+  const baseSpec = {
+    targetFiles: ['src/core/mesh.js'],
+    summary: 'Heavy concurrency refactor',
+    symptomContext: 'Quota exhaustion on completed tasks',
+    acceptanceCriteria: ['Slots released immediately on pull'],
+    testCommand: 'node --test test/jules-delegator.test.js',
+    boundaries: ['Only modify target file'],
+    locModifications: 150
+  };
+
+  // Dispatch 3 sessions under concurrency cap of 3
+  const dispatchedIds = [];
+  for (let i = 0; i < 3; i++) {
+    const res = await dispatchTask(baseSpec, { dryRun: true });
+    assert.strictEqual(res.status, 'DISPATCHED');
+    dispatchedIds.push(res.sessionId);
+  }
+
+  // 4th dispatch should fall back while all 3 are active
+  const blocked = await dispatchTask(baseSpec, { dryRun: true });
+  assert.strictEqual(blocked.fallbackActivated, true);
+  assert.ok(blocked.reason.includes('concurrency cap reached'));
+
+  // Pull all 3 via CLI `intercom jules pull <id> --dry-run`
+  const origLog = console.log;
+  console.log = () => {};
+  try {
+    for (const id of dispatchedIds) {
+      await runCli(['jules', 'pull', id, '--dry-run']);
+    }
+  } finally {
+    console.log = origLog;
+  }
+
+  const afterPullQuota = await checkQuota();
+  assert.strictEqual(afterPullQuota.activeSessions, 0);
+  assert.strictEqual(afterPullQuota.dailySessions, 3); // dailyCount must NOT be decremented
+  assert.strictEqual(afterPullQuota.available, true);
+
+  // 4th dispatch now succeeds without fallback
+  const fourth = await dispatchTask(baseSpec, { dryRun: true });
+  assert.strictEqual(fourth.status, 'DISPATCHED');
+  assert.strictEqual(fourth.ledger.activeSessions, 1);
+  assert.strictEqual(fourth.ledger.dailyCount, 4);
+
+  // Idempotent releaseSession: first call releases, second call is a safe no-op
+  const rel1 = await releaseSession(fourth.sessionId);
+  assert.strictEqual(rel1.released, true);
+  assert.strictEqual(rel1.removedCount, 1);
+  assert.strictEqual(rel1.activeSessions, 0);
+  assert.strictEqual(rel1.dailySessions, 4);
+
+  const rel2 = await releaseSession(fourth.sessionId);
+  assert.strictEqual(rel2.released, false);
+  assert.strictEqual(rel2.removedCount, 0);
+  assert.strictEqual(rel2.activeSessions, 0);
+  assert.strictEqual(rel2.dailySessions, 4);
+});
+
+// --- Group 8: Two-Phase Slot Reservation Under Concurrency ---
+test('jules-delegator: 3 concurrent dispatches with 1 slot left spawn exactly 1 remote session and 0 orphans', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-race-');
+  const prevMaxConcurrent = process.env.JULES_MAX_CONCURRENT_SESSIONS;
+  process.env.JULES_MAX_CONCURRENT_SESSIONS = '3';
+
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+
+  let newSessionCalls = 0;
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async (prompt, opts) => {
+    newSessionCalls += 1;
+    // Simulate slow remote CLI creation to widen the race window
+    await new Promise((r) => setTimeout(r, 80));
+    return {
+      sessionId: `s_race_${newSessionCalls}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'current'
+    };
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+    if (prevMaxConcurrent === undefined) delete process.env.JULES_MAX_CONCURRENT_SESSIONS;
+    else process.env.JULES_MAX_CONCURRENT_SESSIONS = prevMaxConcurrent;
+  });
+
+  // Pre-fill 2 of 3 slots so exactly 1 slot remains
+  const nowIso = new Date().toISOString();
+  writeLedger({
+    dailyDate: nowIso.slice(0, 10),
+    dailyCount: 2,
+    activeSessions: [
+      { id: 's_existing_1', startedAt: nowIso },
+      { id: 's_existing_2', startedAt: nowIso }
+    ]
+  });
+
+  const taskSpec = {
+    targetFiles: ['src/core/mesh.js'],
+    summary: 'Concurrent slot contention test',
+    symptomContext: 'Race for final concurrency slot',
+    acceptanceCriteria: ['Only one remote session spawned'],
+    testCommand: 'npm test',
+    boundaries: ['Do not leak sessions'],
+    locModifications: 120
+  };
+
+  const results = await Promise.all([
+    dispatchTask(taskSpec),
+    dispatchTask(taskSpec),
+    dispatchTask(taskSpec)
+  ]);
+
+  const dispatched = results.filter((r) => r.status === 'DISPATCHED');
+  const fallbacks = results.filter((r) => r.fallbackActivated === true);
+
+  assert.strictEqual(newSessionCalls, 1, 'julesBridge.newSession must be called exactly once');
+  assert.strictEqual(dispatched.length, 1, 'Exactly one caller must receive DISPATCHED');
+  assert.strictEqual(fallbacks.length, 2, 'Two callers must receive fallback');
+
+  const ledger = readLedger();
+  assert.strictEqual(ledger.activeSessions.length, 3);
+  assert.strictEqual(ledger.dailyCount, 3);
+  assert.ok(ledger.activeSessions.some((s) => s.id === 's_race_1'));
+  assert.ok(!ledger.activeSessions.some((s) => s.pending === true));
+});
+
+// --- Group 9: Two-Phase Rollback on Error / Timeout ---
+test('jules-delegator: rolls back pending reservation and dailyCount on newSession error or timeout', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-rollback-');
+  const prevMaxConcurrent = process.env.JULES_MAX_CONCURRENT_SESSIONS;
+  process.env.JULES_MAX_CONCURRENT_SESSIONS = '2';
+
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async () => {
+    throw new Error('jules new timed out after 30000ms');
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+    if (prevMaxConcurrent === undefined) delete process.env.JULES_MAX_CONCURRENT_SESSIONS;
+    else process.env.JULES_MAX_CONCURRENT_SESSIONS = prevMaxConcurrent;
+  });
+
+  const nowIso = new Date().toISOString();
+  writeLedger({
+    dailyDate: nowIso.slice(0, 10),
+    dailyCount: 1,
+    activeSessions: [{ id: 's_existing', startedAt: nowIso }]
+  });
+
+  const taskSpec = {
+    targetFiles: ['src/core/mesh.js'],
+    summary: 'Failing dispatch rollback test',
+    symptomContext: 'Simulated timeout',
+    acceptanceCriteria: ['Pending slot rolled back'],
+    testCommand: 'npm test',
+    boundaries: ['No slot leak'],
+    locModifications: 150
+  };
+
+  await assert.rejects(
+    () => dispatchTask(taskSpec),
+    /timed out after 30000ms/
+  );
+
+  const quota = await checkQuota();
+  assert.strictEqual(quota.activeSessions, 1, 'Pending reservation must be removed on failure');
+  assert.strictEqual(quota.dailySessions, 1, 'Incremented dailyCount must be rolled back on failure');
+  assert.strictEqual(quota.available, true);
+
+  const ledger = readLedger();
+  assert.strictEqual(ledger.activeSessions.length, 1);
+  assert.strictEqual(ledger.activeSessions[0].id, 's_existing');
+});
+
+// --- Group 10: Merge-Safe Remote Sync with TESTING & Terminal Statuses ---
+test('jules-delegator: syncRemote retains TESTING & active states, drops terminal states, and preserves pending/concurrent reservations', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-sync-');
+  const origListSessions = julesBridge.listSessions;
+
+  const pastIso = new Date(Date.now() - 10000).toISOString();
+  const pendingIso = new Date().toISOString();
+  const pendingExpiresIso = new Date(Date.now() + 60000).toISOString();
+
+  // Seed ledger with an older completed session, an active testing session, and an in-flight pending reservation
+  writeLedger({
+    dailyDate: new Date().toISOString().slice(0, 10),
+    dailyCount: 5,
+    activeSessions: [
+      { id: 's_completed', startedAt: pastIso, status: 'EXECUTING' },
+      { id: 's_testing', startedAt: pastIso, status: 'EXECUTING', files: ['src/a.js'] },
+      { id: 'pending_inflight', reservationId: 'pending_inflight', startedAt: pendingIso, expiresAt: pendingExpiresIso, status: 'PENDING', pending: true }
+    ]
+  });
+
+  julesBridge.listSessions = async () => {
+    // Simulate a concurrent dispatch committing a brand-new session while listSessions is in flight
+    await new Promise((r) => setTimeout(r, 20));
+    const current = readLedger();
+    current.activeSessions.push({
+      id: 's_concurrent_new',
+      startedAt: new Date().toISOString(),
+      status: 'QUEUED'
+    });
+    writeLedger(current);
+
+    return [
+      { id: 's_exec', status: 'EXECUTING', repo: 'owner/repo' },
+      { id: 's_testing', status: 'TESTING', repo: 'owner/repo' },
+      { id: 's_completed', status: 'COMPLETED', repo: 'owner/repo' },
+      { id: 's_failed', status: 'FAILED', repo: 'owner/repo' },
+      { id: 's_cancelled', status: 'CANCELLED', repo: 'owner/repo' }
+    ];
+  };
+
+  t.after(() => {
+    julesBridge.listSessions = origListSessions;
+  });
+
+  const quota = await checkQuota({ syncRemote: true });
+  const ledger = readLedger();
+  const ids = ledger.activeSessions.map((s) => s.id).sort();
+
+  assert.deepStrictEqual(ids, ['pending_inflight', 's_concurrent_new', 's_exec', 's_testing']);
+  assert.strictEqual(quota.activeSessions, 4);
+
+  const testingEntry = ledger.activeSessions.find((s) => s.id === 's_testing');
+  assert.strictEqual(testingEntry.status, 'TESTING');
+  assert.deepStrictEqual(testingEntry.files, ['src/a.js']);
+
+  // syncSessionStatus automatically releases terminal statuses (COMPLETED/FAILED/CANCELLED)
+  const termRes = await syncSessionStatus('s_testing', 'COMPLETED');
+  assert.strictEqual(termRes.released, true);
+  assert.strictEqual(termRes.activeSessions, 3);
+
+  const failRes = await syncSessionStatus('s_exec', 'CANCELLED');
+  assert.strictEqual(failRes.released, true);
+  assert.strictEqual(failRes.activeSessions, 2);
+
+  // Verify bridge parses CANCELLED status
+  const parsed = julesBridge.parseSessionListOutput('s_abc123   CANCELLED   owner/repo\ns_def456   TESTING   owner/repo');
+  assert.strictEqual(parsed.length, 2);
+  assert.strictEqual(parsed[0].status, 'CANCELLED');
+  assert.strictEqual(parsed[1].status, 'TESTING');
+});
+
+// --- Group 11: Strict Stale-Entry & Malformed startedAt Pruning + CLI Subcommands ---
+test('jules-delegator: pruneStaleSessions removes missing/unparseable startedAt and expired pending reservations', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-prune-');
+
+  const ledger = {
+    dailyDate: new Date().toISOString().slice(0, 10),
+    dailyCount: 4,
+    activeSessions: [
+      { id: 's_missing_startedAt' },
+      { id: 's_invalid_startedAt', startedAt: 'not-a-valid-timestamp' },
+      { id: 's_null_startedAt', startedAt: null },
+      { id: 's_stale', startedAt: new Date(Date.now() - 50).toISOString() },
+      {
+        id: 'pending_expired',
+        reservationId: 'pending_expired',
+        startedAt: new Date(Date.now() - 120000).toISOString(),
+        expiresAt: new Date(Date.now() - 60000).toISOString(),
+        status: 'PENDING',
+        pending: true
+      }
+    ]
+  };
+
+  const changed = pruneStaleSessions(ledger, 1);
+  assert.strictEqual(changed, true);
+  assert.strictEqual(ledger.activeSessions.length, 0);
+
+  // Verify CLI release, prune, and check --sync subcommands
+  const nowIso = new Date().toISOString();
+  writeLedger({
+    dailyDate: nowIso.slice(0, 10),
+    dailyCount: 2,
+    activeSessions: [
+      { id: 's_cli_keep', startedAt: nowIso },
+      { id: 's_cli_bad' }
+    ]
+  });
+
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  try {
+    await runCli(['jules', 'prune', '--json']);
+    const pruneOut = JSON.parse(logs.pop());
+    assert.strictEqual(pruneOut.prunedCount, 1);
+    assert.strictEqual(pruneOut.activeSessions, 1);
+
+    await runCli(['jules', 'release', 's_cli_keep', '--json']);
+    const relOut = JSON.parse(logs.pop());
+    assert.strictEqual(relOut.released, true);
+    assert.strictEqual(relOut.activeSessions, 0);
+
+    await runCli(['jules', 'check', '--sync', '--dry-run', '--json']);
+    const checkOut = JSON.parse(logs.pop());
+    assert.strictEqual(checkOut.syncRemote, true);
+    assert.strictEqual(checkOut.quota.activeSessions, 0);
+  } finally {
+    console.log = origLog;
+  }
 });
