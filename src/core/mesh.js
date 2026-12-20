@@ -1129,8 +1129,254 @@ function readInbox(recipient, options = {}) {
   return makeThenableArray(syncArr);
 }
 
+const DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_TOMBSTONE_ENTRIES = 2000;
+
+function getTombstoneFilePath(agentName, meshDir = getMeshDir()) {
+  const clean = validateAgentName(agentName);
+  const tombstoneDir = path.join(meshDir, 'tombstones');
+  return resolveSafePath(tombstoneDir, `${clean}.json`);
+}
+
+function pruneTombstoneEntries(rawEntries, now = Date.now(), ttlMs = DEFAULT_TOMBSTONE_TTL_MS, maxEntries = MAX_TOMBSTONE_ENTRIES) {
+  const effectiveTtl = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const effectiveMax = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_TOMBSTONE_ENTRIES;
+  const kept = [];
+  let prunedCount = 0;
+
+  if (rawEntries && typeof rawEntries === 'object' && !Array.isArray(rawEntries)) {
+    for (const [id, ts] of Object.entries(rawEntries)) {
+      if (typeof id !== 'string' || !id.trim()) {
+        prunedCount++;
+        continue;
+      }
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || (now - ts) > effectiveTtl) {
+        prunedCount++;
+        continue;
+      }
+      kept.push([id, ts]);
+    }
+  }
+
+  if (kept.length > effectiveMax) {
+    kept.sort((a, b) => b[1] - a[1]);
+    prunedCount += kept.length - effectiveMax;
+    kept.length = effectiveMax;
+  }
+
+  const cleaned = Object.create(null);
+  for (const [id, ts] of kept) {
+    cleaned[id] = ts;
+  }
+  return { cleaned, prunedCount };
+}
+
 /**
- * Acknowledges a discrete message by moving it to archive or unlinking
+ * Records a bounded acknowledgement tombstone for an agent's message ID.
+ * @param {string} agentName
+ * @param {string} messageId
+ * @param {object} [options]
+ * @returns {Promise<boolean>}
+ */
+async function recordAckTombstone(agentName, messageId, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const targetId = messageId.trim();
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  return await withLock(`tombstones_${cleanRecipient}`, async () => {
+    let existing = {};
+    if (fs.existsSync(tombstonePath)) {
+      try {
+        const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed;
+        }
+      } catch {}
+    }
+
+    const { cleaned } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    cleaned[targetId] = now;
+    const bounded = pruneTombstoneEntries(cleaned, now, ttlMs, maxEntries).cleaned;
+    await atomicWriteFile(tombstonePath, JSON.stringify(bounded, null, 2));
+    return true;
+  }, { meshDir });
+}
+
+/**
+ * Reads active (non-expired) acknowledgement tombstones for an agent.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Promise<Set<string>>}
+ */
+async function readAckTombstones(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) return new Set();
+  try {
+    const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+    const parsed = JSON.parse(raw);
+    const { cleaned } = pruneTombstoneEntries(parsed, now, ttlMs, maxEntries);
+    return new Set(Object.keys(cleaned));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Synchronous variant of readAckTombstones.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Set<string>}
+ */
+function readAckTombstonesSync(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) return new Set();
+  try {
+    const raw = retryNtfsOperationSync(() => fs.readFileSync(tombstonePath, 'utf8'));
+    const parsed = JSON.parse(raw);
+    const { cleaned } = pruneTombstoneEntries(parsed, now, ttlMs, maxEntries);
+    return new Set(Object.keys(cleaned));
+  } catch {
+    return new Set();
+  }
+}
+
+async function isMessageTombstoned(agentName, messageId, options = {}) {
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const set = await readAckTombstones(agentName, options);
+  return set.has(messageId.trim());
+}
+
+function isMessageTombstonedSync(agentName, messageId, options = {}) {
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const set = readAckTombstonesSync(agentName, options);
+  return set.has(messageId.trim());
+}
+
+/**
+ * Prunes expired or excess tombstone entries on disk for an agent without touching active inbox locks.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Promise<{ prunedCount: number, remainingCount: number }>}
+ */
+async function pruneAckTombstones(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) {
+    return { prunedCount: 0, remainingCount: 0 };
+  }
+
+  return await withLock(`tombstones_${cleanRecipient}`, async () => {
+    let existing = {};
+    try {
+      const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      return { prunedCount: 0, remainingCount: 0 };
+    }
+
+    const { cleaned, prunedCount } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    const remainingCount = Object.keys(cleaned).length;
+    if (prunedCount > 0) {
+      await atomicWriteFile(tombstonePath, JSON.stringify(cleaned, null, 2));
+    }
+    return { prunedCount, remainingCount };
+  }, { meshDir });
+}
+
+function pruneAckTombstonesSync(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) {
+    return { prunedCount: 0, remainingCount: 0 };
+  }
+
+  return withLockSync(`tombstones_${cleanRecipient}`, () => {
+    let existing = {};
+    try {
+      const raw = retryNtfsOperationSync(() => fs.readFileSync(tombstonePath, 'utf8'));
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      return { prunedCount: 0, remainingCount: 0 };
+    }
+
+    const { cleaned, prunedCount } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    const remainingCount = Object.keys(cleaned).length;
+    if (prunedCount > 0) {
+      atomicWriteFileSync(tombstonePath, JSON.stringify(cleaned, null, 2));
+    }
+    return { prunedCount, remainingCount };
+  }, { meshDir });
+}
+
+async function removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, primaryInboxDir) {
+  if (cleanRecipient.toLowerCase() !== 'antigravity') return;
+  try {
+    const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
+    if (workspaceInbox === path.resolve(primaryInboxDir) || !fs.existsSync(workspaceInbox)) return;
+
+    const exactPath = path.join(workspaceInbox, targetFile);
+    if (fs.existsSync(exactPath)) {
+      await retryNtfsOperation(async () => {
+        if (fs.existsSync(exactPath)) {
+          await fs.promises.unlink(exactPath);
+        }
+      });
+    }
+
+    const mirrorFiles = await retryNtfsOperation(() => fs.promises.readdir(workspaceInbox));
+    for (const f of mirrorFiles) {
+      if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
+      if (!/^\d+_/.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (f.slice(sepIdx + 1, -5) === targetId) {
+        const candidatePath = path.join(workspaceInbox, f);
+        await retryNtfsOperation(async () => {
+          if (fs.existsSync(candidatePath)) {
+            await fs.promises.unlink(candidatePath);
+          }
+        });
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Acknowledges a discrete message by moving it to archive or unlinking,
+ * recording a bounded acknowledgement tombstone, and cleaning mirrored Antigravity copies.
  * @param {string} agentName 
  * @param {string} messageId 
  * @param {object} options { unlink: boolean }
@@ -1164,6 +1410,8 @@ async function ackMessage(agentName, messageId, options = {}) {
       }
     });
     invalidateInboxCache(inboxDir, srcPath);
+    await recordAckTombstone(cleanRecipient, targetId, { meshDir, ttlMs: options.tombstoneTtlMs });
+    await removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, inboxDir);
     return true;
   }
 
@@ -1176,6 +1424,8 @@ async function ackMessage(agentName, messageId, options = {}) {
   await retryNtfsOperation(() => safeRename(srcPath, destPath, { baseDir: meshDir }));
 
   invalidateInboxCache(inboxDir, srcPath);
+  await recordAckTombstone(cleanRecipient, targetId, { meshDir, ttlMs: options.tombstoneTtlMs });
+  await removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, inboxDir);
   return true;
 }
 
@@ -2493,6 +2743,15 @@ module.exports = {
   readInbox,
   readInboxSync,
   ackMessage,
+  recordAckTombstone,
+  readAckTombstones,
+  readAckTombstonesSync,
+  isMessageTombstoned,
+  isMessageTombstonedSync,
+  pruneAckTombstones,
+  pruneAckTombstonesSync,
+  DEFAULT_TOMBSTONE_TTL_MS,
+  MAX_TOMBSTONE_ENTRIES,
   acquireLock,
   acquireLockSync,
   releaseLock,

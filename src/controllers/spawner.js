@@ -4,8 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const { tryAutoSpawnPiBroker } = require('../bridges/pi-intercom');
 const { getMeshDir } = require('../config');
-
-const UNSAFE_CMD_ARG_REGEX = /[\r\n\0&|;<>^%!]/;
+const {
+  UNSAFE_CMD_ARG_REGEX,
+  DEFAULT_ALLOWED_SPAWN_COMMANDS,
+  validateAllowedCommand,
+  validateSpawnArgs,
+  createSafeProfileMap,
+  getSafeProfile,
+  validateEndpointUrl
+} = require('../core/policy');
 
 function getConfigFile() {
   return path.join(path.dirname(getMeshDir()), 'agents.config.json');
@@ -39,24 +46,35 @@ function getProfiles() {
   const configFile = getConfigFile();
   if (fs.existsSync(configFile)) {
     try {
-      custom = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        custom = parsed;
+      }
     } catch {}
   }
-  return { ...DEFAULT_PROFILES, ...custom };
+  return createSafeProfileMap(DEFAULT_PROFILES, custom);
 }
 
 async function isEndpointReady(url, timeoutMs = 1000) {
+  const urlCheck = validateEndpointUrl(url, {
+    allowedProtocols: ['http:'],
+    context: 'spawner checkEndpoint'
+  });
+  if (!urlCheck.ok) {
+    return false;
+  }
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(urlCheck.url, { signal: AbortSignal.timeout(timeoutMs) });
     return res.ok || res.status < 500;
   } catch {
     return false;
   }
 }
 
-function resolveCommandInvocation(command, args) {
+function resolveCommandInvocation(command, args, options = {}) {
   const safeArgs = Array.isArray(args) ? args.map(String) : [];
-  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(command || ''));
+  const platform = (options && options.platform) || process.platform;
+  const isWinBatch = platform === 'win32' && /\.(cmd|bat)$/i.test(String(command || ''));
 
   if (isWinBatch) {
     if (UNSAFE_CMD_ARG_REGEX.test(String(command))) {
@@ -109,7 +127,7 @@ async function spawnAgent(agentName, options = {}) {
 
   const clean = agentName.toLowerCase().trim();
   const profiles = getProfiles();
-  const profile = profiles[clean];
+  const profile = getSafeProfile(profiles, clean);
 
   if (!profile) {
     return { success: false, error: `No spawn profile found for "${clean}". Create one in agents.config.json` };
@@ -121,13 +139,54 @@ async function spawnAgent(agentName, options = {}) {
     return { success: spawned, method: 'pi-broker-spawn', target: clean };
   }
 
+  // Validate checkEndpoint (loopback http only)
+  if (profile.checkEndpoint !== undefined && profile.checkEndpoint !== null && profile.checkEndpoint !== '') {
+    const endpointCheck = validateEndpointUrl(profile.checkEndpoint, {
+      allowedProtocols: ['http:'],
+      context: `spawner checkEndpoint for "${clean}"`
+    });
+    if (!endpointCheck.ok) {
+      return { success: false, error: endpointCheck.reason };
+    }
+  }
+
+  // Validate command, fallbackCommand, and args against explicit allowlist
+  const cmdCheck = validateAllowedCommand(profile.command, {
+    baseAllowlist: DEFAULT_ALLOWED_SPAWN_COMMANDS,
+    allowedCommands: options && options.allowedCommands,
+    envVar: 'INTERCOM_ALLOWED_SPAWN_COMMANDS',
+    context: `spawner command for "${clean}"`
+  });
+  if (!cmdCheck.ok) {
+    return { success: false, error: cmdCheck.reason };
+  }
+
+  let validatedFallback = null;
+  if (profile.fallbackCommand !== undefined && profile.fallbackCommand !== null && profile.fallbackCommand !== '') {
+    const fbCheck = validateAllowedCommand(profile.fallbackCommand, {
+      baseAllowlist: DEFAULT_ALLOWED_SPAWN_COMMANDS,
+      allowedCommands: options && options.allowedCommands,
+      envVar: 'INTERCOM_ALLOWED_SPAWN_COMMANDS',
+      context: `spawner fallbackCommand for "${clean}"`
+    });
+    if (!fbCheck.ok) {
+      return { success: false, error: fbCheck.reason };
+    }
+    validatedFallback = fbCheck.command;
+  }
+
+  const argsCheck = validateSpawnArgs(profile.args);
+  if (!argsCheck.ok) {
+    return { success: false, error: argsCheck.reason };
+  }
+  const args = argsCheck.args;
+
   // Check if already running
   if (!options.force && profile.checkEndpoint && await isEndpointReady(profile.checkEndpoint, 800)) {
     return { success: true, message: `${profile.name} is already online`, alreadyRunning: true, port: profile.port };
   }
 
-  const args = Array.isArray(profile.args) ? profile.args : [];
-  console.log(`🚀 [AUTO-SPAWN] Launching agent process: "${profile.name}" (${profile.command} ${args.join(' ')})...`);
+  console.log(`🚀 [AUTO-SPAWN] Launching agent process: "${profile.name}" (${cmdCheck.command} ${args.join(' ')})...`);
 
   const spawnOptions = {
     detached: true,
@@ -137,11 +196,11 @@ async function spawnAgent(agentName, options = {}) {
   };
 
   try {
-    let launch = await launchChild(profile.command, args, spawnOptions);
+    let launch = await launchChild(cmdCheck.command, args, spawnOptions);
     let err = launch.getError();
 
-    if (err && (err.code === 'ENOENT' || err.code === 'EINVAL') && profile.fallbackCommand && profile.fallbackCommand !== profile.command) {
-      launch = await launchChild(profile.fallbackCommand, args, spawnOptions);
+    if (err && (err.code === 'ENOENT' || err.code === 'EINVAL') && validatedFallback && validatedFallback !== cmdCheck.command) {
+      launch = await launchChild(validatedFallback, args, spawnOptions);
       err = launch.getError();
     }
 
@@ -157,8 +216,8 @@ async function spawnAgent(agentName, options = {}) {
     while (Date.now() - start < maxWait) {
       if (launch.getError()) {
         const asyncErr = launch.getError();
-        if ((asyncErr.code === 'ENOENT' || asyncErr.code === 'EINVAL') && profile.fallbackCommand && profile.fallbackCommand !== profile.command) {
-          const fallbackLaunch = await launchChild(profile.fallbackCommand, args, spawnOptions);
+        if ((asyncErr.code === 'ENOENT' || asyncErr.code === 'EINVAL') && validatedFallback && validatedFallback !== cmdCheck.command) {
+          const fallbackLaunch = await launchChild(validatedFallback, args, spawnOptions);
           if (fallbackLaunch.getError()) {
             return { success: false, error: `Failed to spawn ${profile.name}: ${fallbackLaunch.getError().message}` };
           }
@@ -184,5 +243,7 @@ async function spawnAgent(agentName, options = {}) {
 module.exports = {
   spawnAgent,
   getProfiles,
-  isEndpointReady
+  isEndpointReady,
+  resolveCommandInvocation,
+  UNSAFE_CMD_ARG_REGEX
 };

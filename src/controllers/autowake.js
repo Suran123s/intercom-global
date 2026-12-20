@@ -5,6 +5,20 @@ const { validateAgentName, sanitizeAgentName, writeMessageSync, listActiveMailbo
 const { MessageEnvelope } = require('../core/message');
 const piIntercom = require('../bridges/pi-intercom');
 const { spawnAgent } = require('./spawner');
+const {
+  validateEndpointUrl,
+  authorizeCloudWake,
+  SlidingWindowRateLimiter
+} = require('../core/policy');
+
+const cloudWakeRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: 3,
+  windowMs: 60 * 1000
+});
+
+function resetCloudWakeRateLimit() {
+  cloudWakeRateLimiter.reset();
+}
 
 const connectSocket = piIntercom.connectSocket || ((target, connectListener) => {
   if (typeof target === 'object' && target !== null && target.host && target.port) {
@@ -127,9 +141,21 @@ function wakeCliAgent(targetName, message) {
 function wakeOpenCodeAgent(targetName, message, callback) {
   const isOpenCode = targetName.toLowerCase().startsWith('opencode') || targetName.toLowerCase() === 'all';
   const port = process.env.OPENCODE_PORT || 4096;
-  const baseUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${port}`;
+  const rawBaseUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${port}`;
 
   if (isOpenCode) {
+    const urlCheck = validateEndpointUrl(rawBaseUrl, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'OPENCODE_URL'
+    });
+    if (!urlCheck.ok) {
+      console.error(`[AUTOWAKE OPENCODE BLOCKED] ${urlCheck.reason}`);
+      if (callback) callback({ delivered: false, method: 'opencode-rest', reason: urlCheck.reason });
+      return;
+    }
+    const baseUrl = urlCheck.url;
+
     fetch(`${baseUrl}/session`, {
       method: 'GET',
       signal: AbortSignal.timeout(1500)
@@ -168,9 +194,21 @@ function wakeOpenCodeAgent(targetName, message, callback) {
 function wakeHermesAgent(targetName, message, callback) {
   const isHermes = targetName.toLowerCase().startsWith('hermes') || targetName.toLowerCase() === 'all';
   const port = process.env.HERMES_PORT || 8000;
-  const baseUrl = process.env.HERMES_URL || `http://127.0.0.1:${port}`;
+  const rawBaseUrl = process.env.HERMES_URL || `http://127.0.0.1:${port}`;
 
   if (isHermes) {
+    const urlCheck = validateEndpointUrl(rawBaseUrl, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'HERMES_URL'
+    });
+    if (!urlCheck.ok) {
+      console.error(`[AUTOWAKE HERMES BLOCKED] ${urlCheck.reason}`);
+      if (callback) callback({ delivered: false, method: 'hermes-gateway', reason: urlCheck.reason });
+      return;
+    }
+    const baseUrl = urlCheck.url;
+
     fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -196,8 +234,25 @@ function wakeHermesAgent(targetName, message, callback) {
   }
 }
 
-function wakeCloudAgent(targetName, message) {
+function wakeCloudAgent(targetName, message, options = {}) {
   if (targetName.toLowerCase().startsWith('devin')) {
+    const auth = authorizeCloudWake(options);
+    if (!auth.ok) {
+      console.error(`[AUTOWAKE CLOUD BLOCKED] ${auth.reason}`);
+      return { delivered: false, method: 'devin-cloud', reason: auth.reason };
+    }
+
+    const envMax = Number(process.env.INTERCOM_CLOUD_WAKE_MAX_REQUESTS);
+    const envWindow = Number(process.env.INTERCOM_CLOUD_WAKE_WINDOW_MS);
+    const rateCheck = cloudWakeRateLimiter.consume(Date.now(), {
+      maxRequests: (options && options.rateLimit && options.rateLimit.maxRequests) || (Number.isFinite(envMax) && envMax > 0 ? envMax : undefined),
+      windowMs: (options && options.rateLimit && options.rateLimit.windowMs) || (Number.isFinite(envWindow) && envWindow > 0 ? envWindow : undefined)
+    });
+    if (!rateCheck.ok) {
+      console.error(`[AUTOWAKE CLOUD BLOCKED] ${rateCheck.reason}`);
+      return { delivered: false, method: 'devin-cloud', reason: rateCheck.reason };
+    }
+
     if (process.env.DEVIN_API_KEY) {
       console.log(`🚀 [AUTOWAKE CLOUD] Triggering Devin API session...`);
       fetch('https://api.devin.ai/v1/sessions', {
@@ -217,7 +272,7 @@ function wakeCloudAgent(targetName, message) {
         .catch(err => console.error('Devin wake error:', err.message));
       return { delivered: true, method: 'devin-cloud' };
     } else {
-      const reason = 'Devin API key not set ($env:DEVIN_API_KEY missing)';
+      const reason = 'Devin API key not set (DEVIN_API_KEY missing)';
       console.log(`ℹ️ [AUTOWAKE CLOUD NOTICE] ${reason}`);
       return { delivered: false, method: 'devin-cloud', reason };
     }
@@ -326,24 +381,44 @@ async function diagnoseMesh() {
 
   // 2. OpenCode API
   const opencodePort = process.env.OPENCODE_PORT || 4096;
-  const opencodeUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${opencodePort}`;
-  status.services.opencodeApi = await fetch(`${opencodeUrl}/session`, { signal: AbortSignal.timeout(1000) })
-    .then(async res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const sessions = await res.json();
-      return { status: 'ONLINE', url: opencodeUrl, activeSessions: Array.isArray(sessions) ? sessions.length : 0 };
-    })
-    .catch(err => ({ status: 'OFFLINE', url: opencodeUrl, reason: err.message, remediation: `Start OpenCode with 'opencode serve --port ${opencodePort}'` }));
+  const rawOpencodeUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${opencodePort}`;
+  const opencodeUrlCheck = validateEndpointUrl(rawOpencodeUrl, {
+    allowedProtocols: ['http:', 'https:'],
+    allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+    context: 'OPENCODE_URL'
+  });
+  if (!opencodeUrlCheck.ok) {
+    status.services.opencodeApi = { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
+  } else {
+    const opencodeUrl = opencodeUrlCheck.url;
+    status.services.opencodeApi = await fetch(`${opencodeUrl}/session`, { signal: AbortSignal.timeout(1000) })
+      .then(async res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const sessions = await res.json();
+        return { status: 'ONLINE', url: opencodeUrl, activeSessions: Array.isArray(sessions) ? sessions.length : 0 };
+      })
+      .catch(err => ({ status: 'OFFLINE', url: opencodeUrl, reason: err.message, remediation: `Start OpenCode with 'opencode serve --port ${opencodePort}'` }));
+  }
 
   // 3. Hermes Gateway
   const hermesPort = process.env.HERMES_PORT || 8000;
-  const hermesUrl = process.env.HERMES_URL || `http://127.0.0.1:${hermesPort}`;
-  status.services.hermesGateway = await fetch(`${hermesUrl}/v1/models`, { signal: AbortSignal.timeout(1000) })
-    .then(res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return { status: 'ONLINE', url: hermesUrl };
-    })
-    .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
+  const rawHermesUrl = process.env.HERMES_URL || `http://127.0.0.1:${hermesPort}`;
+  const hermesUrlCheck = validateEndpointUrl(rawHermesUrl, {
+    allowedProtocols: ['http:', 'https:'],
+    allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+    context: 'HERMES_URL'
+  });
+  if (!hermesUrlCheck.ok) {
+    status.services.hermesGateway = { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
+  } else {
+    const hermesUrl = hermesUrlCheck.url;
+    status.services.hermesGateway = await fetch(`${hermesUrl}/v1/models`, { signal: AbortSignal.timeout(1000) })
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return { status: 'ONLINE', url: hermesUrl };
+      })
+      .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
+  }
 
   // 4. Global Intercom Daemon
   status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, { signal: AbortSignal.timeout(1000) })
@@ -367,7 +442,8 @@ module.exports = {
   wakeHermesAgent,
   wakeCliAgent,
   wakeCloudAgent,
-  diagnoseMesh
+  diagnoseMesh,
+  resetCloudWakeRateLimit
 };
 
 if (require.main === module) {

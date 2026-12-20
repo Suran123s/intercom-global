@@ -16,7 +16,9 @@ const {
   safeMkdir,
   safeMkdirSync,
   DIR_MODE,
-  SecurityError
+  SecurityError,
+  readAckTombstones,
+  readAckTombstonesSync
 } = require('../core/mesh');
 
 const ANTIGRAVITY_DEFAULT_URL = process.env.ANTIGRAVITY_URL || 'https://127.0.0.1:58055/';
@@ -413,15 +415,24 @@ function readAntigravityInboxSync(options = {}) {
   return messages;
 }
 
+function extractMessageIdFromFilename(filename) {
+  if (typeof filename !== 'string' || !filename.endsWith('.json')) return null;
+  const sepIdx = filename.indexOf('_');
+  if (sepIdx <= 0) return null;
+  return filename.slice(sepIdx + 1, -5);
+}
+
 /**
  * Automatically synchronizes message envelopes between Antigravity's dual mailboxes
- * (global user inbox and local workspace inbox), ensuring bidirectional zero-loss parity.
+ * (global user inbox and local workspace inbox), ensuring bidirectional zero-loss parity
+ * while honoring mesh acknowledgement tombstones so acknowledged messages are never resurrected.
  * 
  * @param {object} [options]
  * @returns {Promise<{
  *   syncedCount: number,
  *   copiedToWorkspace: number,
  *   copiedToGlobal: number,
+ *   prunedTombstoned: number,
  *   files: string[]
  * }>}
  */
@@ -431,6 +442,7 @@ async function syncDualMailboxes(options = {}) {
     syncedCount: 0,
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
+    prunedTombstoned: 0,
     files: []
   };
 
@@ -439,6 +451,8 @@ async function syncDualMailboxes(options = {}) {
   }
 
   const [globalDir, workspaceDir] = dirs;
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const tombstones = await readAckTombstones('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
   if (!fs.existsSync(globalDir)) {
     try { await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
@@ -463,8 +477,12 @@ async function syncDualMailboxes(options = {}) {
   const gSet = new Set(globalFiles);
   const wSet = new Set(workspaceFiles);
 
-  // 1. Copy files in globalDir missing from workspaceDir
+  // 1. Copy non-tombstoned files in globalDir missing from workspaceDir
   for (const f of globalFiles) {
+    const fileMsgId = extractMessageIdFromFilename(f);
+    if (fileMsgId && tombstones.has(fileMsgId)) {
+      continue;
+    }
     if (!wSet.has(f)) {
       const src = path.join(globalDir, f);
       const dst = path.join(workspaceDir, f);
@@ -478,13 +496,44 @@ async function syncDualMailboxes(options = {}) {
     }
   }
 
-  // 2. Copy files in workspaceDir missing from globalDir
+  // 2. Clean tombstoned workspace files and copy non-tombstoned files missing from globalDir
   for (const f of workspaceFiles) {
+    const src = path.join(workspaceDir, f);
+    const fileMsgId = extractMessageIdFromFilename(f);
+    if (fileMsgId && tombstones.has(fileMsgId)) {
+      try {
+        await retryNtfsOperation(async () => {
+          if (fs.existsSync(src)) {
+            await fs.promises.unlink(src);
+          }
+        });
+        report.prunedTombstoned++;
+      } catch {}
+      continue;
+    }
+
     if (!gSet.has(f)) {
-      const src = path.join(workspaceDir, f);
       const dst = path.join(globalDir, f);
       try {
         const content = await retryNtfsOperation(() => fs.promises.readFile(src, 'utf8'));
+        let payloadMsgId = null;
+        try {
+          const parsed = JSON.parse(content);
+          if (parsed && parsed.id !== undefined && parsed.id !== null) {
+            payloadMsgId = String(parsed.id);
+          }
+        } catch {}
+
+        if (payloadMsgId && tombstones.has(payloadMsgId)) {
+          await retryNtfsOperation(async () => {
+            if (fs.existsSync(src)) {
+              await fs.promises.unlink(src);
+            }
+          });
+          report.prunedTombstoned++;
+          continue;
+        }
+
         await atomicWriteFile(dst, content);
         report.copiedToGlobal++;
         report.syncedCount++;
@@ -493,7 +542,7 @@ async function syncDualMailboxes(options = {}) {
     }
   }
 
-  if (report.syncedCount > 0) {
+  if (report.syncedCount > 0 || report.prunedTombstoned > 0) {
     agInboxDirCache.clear();
   }
 
@@ -509,11 +558,14 @@ function syncDualMailboxesSync(options = {}) {
     syncedCount: 0,
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
+    prunedTombstoned: 0,
     files: []
   };
 
   if (dirs.length < 2) return report;
   const [globalDir, workspaceDir] = dirs;
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const tombstones = readAckTombstonesSync('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
   if (!fs.existsSync(globalDir)) {
     try { safeMkdirSync(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
@@ -536,6 +588,10 @@ function syncDualMailboxesSync(options = {}) {
   const wSet = new Set(workspaceFiles);
 
   for (const f of globalFiles) {
+    const fileMsgId = extractMessageIdFromFilename(f);
+    if (fileMsgId && tombstones.has(fileMsgId)) {
+      continue;
+    }
     if (!wSet.has(f)) {
       const src = path.join(globalDir, f);
       const dst = path.join(workspaceDir, f);
@@ -550,11 +606,42 @@ function syncDualMailboxesSync(options = {}) {
   }
 
   for (const f of workspaceFiles) {
+    const src = path.join(workspaceDir, f);
+    const fileMsgId = extractMessageIdFromFilename(f);
+    if (fileMsgId && tombstones.has(fileMsgId)) {
+      try {
+        retryNtfsOperationSync(() => {
+          if (fs.existsSync(src)) {
+            fs.unlinkSync(src);
+          }
+        });
+        report.prunedTombstoned++;
+      } catch {}
+      continue;
+    }
+
     if (!gSet.has(f)) {
-      const src = path.join(workspaceDir, f);
       const dst = path.join(globalDir, f);
       try {
         const content = retryNtfsOperationSync(() => fs.readFileSync(src, 'utf8'));
+        let payloadMsgId = null;
+        try {
+          const parsed = JSON.parse(content);
+          if (parsed && parsed.id !== undefined && parsed.id !== null) {
+            payloadMsgId = String(parsed.id);
+          }
+        } catch {}
+
+        if (payloadMsgId && tombstones.has(payloadMsgId)) {
+          retryNtfsOperationSync(() => {
+            if (fs.existsSync(src)) {
+              fs.unlinkSync(src);
+            }
+          });
+          report.prunedTombstoned++;
+          continue;
+        }
+
         atomicWriteFileSync(dst, content);
         report.copiedToGlobal++;
         report.syncedCount++;
@@ -563,7 +650,7 @@ function syncDualMailboxesSync(options = {}) {
     }
   }
 
-  if (report.syncedCount > 0) {
+  if (report.syncedCount > 0 || report.prunedTombstoned > 0) {
     agInboxDirCache.clear();
   }
 

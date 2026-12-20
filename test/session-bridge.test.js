@@ -119,3 +119,57 @@ test('session-bridge CLI spawns command and routes inbox messages to child stdin
     });
   });
 });
+
+test('session-bridge persists general-inbox read=true even when child exits immediately after one line', async (t) => {
+  const { root, meshDir, env } = withIsolatedMeshEnv(t, 'intercom-sbridge-race-');
+  const agent = 'test-sbridge-race-' + Date.now();
+  const session = 'sess-' + Math.random().toString(36).substring(2, 8);
+
+  const helperScript = path.join(root, `immediate_exit_${Date.now()}.js`);
+  fs.writeFileSync(
+    helperScript,
+    [
+      'const readline = require("readline");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'const timer = setTimeout(() => process.exit(1), 6000);',
+      'rl.on("line", (line) => {',
+      '  console.log("FAST_RECVD:" + line.trim());',
+      '  clearTimeout(timer); rl.close(); process.exit(0);',
+      '});'
+    ].join('\n')
+  );
+
+  const bridgeProcess = spawn('node', [
+    path.join(__dirname, '../src/bridges/session-bridge.js'),
+    '--agent', agent,
+    '--session', session,
+    '--',
+    'node', helperScript
+  ], { env });
+
+  let stdout = '';
+  let injected = false;
+  bridgeProcess.stdout.on('data', (d) => {
+    stdout += d.toString();
+    if (!injected && stdout.includes('GLOBAL INTERCOM SESSION BRIDGE ACTIVE')) {
+      injected = true;
+      writeInbox(agent, [{ id: 'sb-fast-1', from: 'master', to: agent, message: 'single general task', read: false }]);
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    bridgeProcess.on('error', reject);
+    bridgeProcess.on('close', (code) => {
+      try {
+        assert.strictEqual(code, 0);
+        assert.match(stdout, /FAST_RECVD:single general task/);
+
+        const generalInbox = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
+        assert.strictEqual(generalInbox[0].read, true);
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+});
