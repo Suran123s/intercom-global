@@ -287,7 +287,7 @@
     if (peersController) peersController.abort();
     peersController = new AbortController();
     try {
-      const res = await fetch(`${BASE}/api/intercom/peers`, { signal: peersController.signal });
+      const res = await apiFetch(`${BASE}/api/intercom/peers`, { signal: peersController.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
       renderAgents(normalizePeers(payload));
@@ -395,7 +395,7 @@
     }
 
     try {
-      const res = await fetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(agent)}`, {
+      const res = await apiFetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(agent)}`, {
         signal: messagesController.signal
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -459,7 +459,7 @@
     }
 
     try {
-      const res = await fetch(`${BASE}/api/intercom/doctor`, { signal: healthController.signal });
+      const res = await apiFetch(`${BASE}/api/intercom/doctor`, { signal: healthController.signal });
       if (res.ok) {
         const h = await res.json();
         hasLoadedHealth = true;
@@ -556,7 +556,7 @@
     channelsController = new AbortController();
 
     try {
-      const res = await fetch(`${BASE}/api/intercom/channels`, { signal: channelsController.signal });
+      const res = await apiFetch(`${BASE}/api/intercom/channels`, { signal: channelsController.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const channels = await res.json();
 
@@ -567,7 +567,7 @@
 
       const chansWithMsgs = await Promise.all(channels.map(async (c) => {
         try {
-          const r = await fetch(`${BASE}/api/intercom/channels/${encodeURIComponent(c.name)}`, {
+          const r = await apiFetch(`${BASE}/api/intercom/channels/${encodeURIComponent(c.name)}`, {
             signal: channelsController.signal
           });
           const msgs = r.ok ? await r.json() : [];
@@ -619,7 +619,7 @@
     dlqController = new AbortController();
 
     try {
-      const res = await fetch(`${BASE}/api/intercom/dlq`, { signal: dlqController.signal });
+      const res = await apiFetch(`${BASE}/api/intercom/dlq`, { signal: dlqController.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const dlq = await res.json();
 
@@ -655,7 +655,7 @@
 
   async function clearDLQ() {
     try {
-      const res = await fetch(`${BASE}/api/intercom/dlq/clear`, { method: 'POST' });
+      const res = await apiFetch(`${BASE}/api/intercom/dlq/clear`, { method: 'POST' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       showToast('DLQ cleared');
       loadDLQ();
@@ -675,7 +675,7 @@
     try {
       const isBroadcast = to.includes(',') || to === 'all';
       const url = isBroadcast ? `${BASE}/api/intercom/broadcast` : `${BASE}/api/intercom/send`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from, to, message: msg })
@@ -699,7 +699,7 @@
       return;
     }
     try {
-      const res = await fetch(`${BASE}/api/intercom/channels/send`, {
+      const res = await apiFetch(`${BASE}/api/intercom/channels/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel, from, message: msg })
@@ -722,14 +722,14 @@
       return;
     }
     try {
-      const res = await fetch(`${BASE}/api/intercom/send`, {
+      const res = await apiFetch(`${BASE}/api/intercom/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: 'dashboard', to, message: `[AutoWake] ${msg}` })
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       if (autoSpawn) {
-        fetch(`${BASE}/api/intercom/spawn`, {
+        apiFetch(`${BASE}/api/intercom/spawn`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ agent: to })
@@ -746,7 +746,7 @@
   async function clearSelectedInbox() {
     if (!selectedAgent) return;
     try {
-      const res = await fetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(selectedAgent)}`, {
+      const res = await apiFetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(selectedAgent)}`, {
         method: 'DELETE'
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
