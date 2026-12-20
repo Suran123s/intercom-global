@@ -215,3 +215,97 @@ test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms targe
 
   await clearInbox(agent);
 });
+
+test('INTERCOM_FSYNC_MODE=strict invokes handle.sync() on writeMessage while relaxed skips it', async (t) => {
+  const fs = require('fs');
+  const { writeMessage, acquireLock, releaseLock } = require('../src/core/mesh');
+  const { getFsyncMode } = require('../src/config');
+  withIsolatedMeshEnv(t, 'intercom-fsync-mode-');
+
+  const prevMode = process.env.INTERCOM_FSYNC_MODE;
+  const origOpen = fs.promises.open;
+  let syncCalls = 0;
+
+  fs.promises.open = async (...args) => {
+    const handle = await origOpen.apply(fs.promises, args);
+    const origSync = handle.sync.bind(handle);
+    handle.sync = async (...syncArgs) => {
+      syncCalls++;
+      return origSync(...syncArgs);
+    };
+    return handle;
+  };
+
+  t.after(() => {
+    fs.promises.open = origOpen;
+    if (prevMode === undefined) {
+      delete process.env.INTERCOM_FSYNC_MODE;
+    } else {
+      process.env.INTERCOM_FSYNC_MODE = prevMode;
+    }
+  });
+
+  // Default relaxed mode skips handle.sync() for inbox writes
+  delete process.env.INTERCOM_FSYNC_MODE;
+  assert.equal(getFsyncMode(), 'relaxed');
+  syncCalls = 0;
+  await writeMessage('fsync_peer', { sender: 'tester', payload: { message: 'relaxed' } });
+  if (process.platform !== 'win32') {
+    assert.equal(syncCalls, 0, 'Relaxed mode must not call handle.sync() on inbox write');
+  }
+
+  // Strict mode invokes handle.sync() for inbox writes
+  process.env.INTERCOM_FSYNC_MODE = 'strict';
+  assert.equal(getFsyncMode(), 'strict');
+  syncCalls = 0;
+  await writeMessage('fsync_peer', { sender: 'tester', payload: { message: 'strict' } });
+  if (process.platform !== 'win32') {
+    assert.ok(syncCalls >= 1, 'Strict mode must invoke handle.sync() on inbox write');
+  }
+
+  // Lock metadata writes always call handle.sync() even in relaxed mode
+  process.env.INTERCOM_FSYNC_MODE = 'relaxed';
+  syncCalls = 0;
+  const lock = await acquireLock('fsync_lock_resource');
+  try {
+    if (process.platform !== 'win32') {
+      assert.ok(syncCalls >= 1, 'Lock metadata write must always call handle.sync()');
+    }
+  } finally {
+    await releaseLock(lock);
+  }
+});
+
+test('broadcastToAgents parallelizes 8+ recipients while preserving deterministic order and propagating errors', async (t) => {
+  const { broadcastToAgents } = require('../src/core/mesh');
+  withIsolatedMeshEnv(t, 'intercom-broadcast-order-');
+
+  const targets = Array.from({ length: 12 }, (_, i) => `agent_${i}`);
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const results = await broadcastToAgents('coordinator', targets, 'hello-swarm', async (from, to, msg) => {
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    // Reverse delay so later targets finish earlier, proving deterministic index placement
+    const idx = Number(to.split('_')[1]);
+    await new Promise(r => setTimeout(r, (12 - idx) * 2));
+    inFlight--;
+    return { from, to, msg };
+  });
+
+  assert.equal(results.length, targets.length);
+  assert.deepEqual(results.map(r => r.to), targets, 'Broadcast results must preserve target order');
+  assert.ok(maxInFlight > 1, `Expected parallel broadcast execution, observed maxInFlight=${maxInFlight}`);
+
+  // Error propagation
+  await assert.rejects(
+    () => broadcastToAgents('coordinator', targets, 'fail-one', async (_from, to) => {
+      if (to === 'agent_5') {
+        throw new Error('Disk full for agent_5');
+      }
+      return { to };
+    }),
+    /Disk full for agent_5/
+  );
+});

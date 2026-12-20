@@ -34,6 +34,19 @@ function getPort() {
   return DEFAULT_PORT;
 }
 
+/**
+ * Resolves the durability fsync policy from INTERCOM_FSYNC_MODE.
+ * Supports 'relaxed' (default for local inbox writes) and 'strict' (per-message handle.sync()).
+ * @returns {'relaxed'|'strict'}
+ */
+function getFsyncMode() {
+  const raw = process.env.INTERCOM_FSYNC_MODE;
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'strict') {
+    return 'strict';
+  }
+  return 'relaxed';
+}
+
 function sanitizePipeSegment(value) {
   return value
     .replace(/[^a-zA-Z0-9]+/g, '-')
@@ -78,6 +91,7 @@ module.exports = {
   ROOT_DIR,
   getMeshDir,
   getPort,
+  getFsyncMode,
   getAgentDirPath,
   getBrokerConnectTarget,
   get MESH_DIR() {
@@ -85,6 +99,9 @@ module.exports = {
   },
   get PORT() {
     return getPort();
+  },
+  get FSYNC_MODE() {
+    return getFsyncMode();
   },
   get PI_PIPE_NAME() {
     return getBrokerConnectTarget();

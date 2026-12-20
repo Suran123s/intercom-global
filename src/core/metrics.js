@@ -17,6 +17,7 @@ const http = require('http');
 const { getMeshDir } = require('../config');
 
 const MAX_RECIPIENT_CARDINALITY = 200;
+const MAX_CHANNEL_CARDINALITY = 200;
 const MAX_DLQ_REASON_CARDINALITY = 50;
 const DEFAULT_LATENCY_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
 const DEFAULT_GAUGE_CACHE_TTL_MS = 1500;
@@ -59,6 +60,7 @@ class MetricsRegistry {
     this.gauges = new Map();
     this.histograms = new Map();
     this._knownRecipients = new Set();
+    this._knownChannels = new Set();
     this._knownDlqReasons = new Set();
 
     // Default compaction metrics counters
@@ -182,6 +184,16 @@ class MetricsRegistry {
     return '_other';
   }
 
+  _boundChannelLabel(channel = 'unknown') {
+    const clean = String(channel || 'unknown').slice(0, 64);
+    if (this._knownChannels.has(clean)) return clean;
+    if (this._knownChannels.size < MAX_CHANNEL_CARDINALITY) {
+      this._knownChannels.add(clean);
+      return clean;
+    }
+    return '_other';
+  }
+
   _boundDlqReasonLabel(reason = 'UNKNOWN') {
     const code = normalizeDlqReason(reason);
     if (this._knownDlqReasons.has(code)) return code;
@@ -240,6 +252,53 @@ class MetricsRegistry {
     this.compactionRuns++;
     this.compactionPrunedDirs += prunedDirs;
     this.compactionReclaimedBytes += reclaimedBytes;
+  }
+
+  /**
+   * Updates the active SSE client count gauge.
+   * @param {number} count
+   */
+  recordSseClientCount(count = 0) {
+    if (typeof count !== 'number' || !Number.isFinite(count)) return;
+    this.setGauge('intercom_sse_clients_active', {}, Math.max(0, Math.floor(count)));
+  }
+
+  /**
+   * Records an HTTP 429 SSE connection rejection.
+   * @param {string} [reason='global_limit']
+   */
+  recordSseRejection(reason = 'global_limit') {
+    const cleanReason = String(reason || 'global_limit').slice(0, 32);
+    this.increment('intercom_sse_rejections_total', { reason: cleanReason });
+  }
+
+  /**
+   * Records an SSE client eviction (e.g., 1 MB backpressure limit or write error).
+   * @param {string} [reason='backpressure']
+   */
+  recordSseEviction(reason = 'backpressure') {
+    const cleanReason = String(reason || 'backpressure').slice(0, 32);
+    this.increment('intercom_sse_evictions_total', { reason: cleanReason });
+  }
+
+  /**
+   * Records a pub/sub channel message write with bounded channel label cardinality.
+   * @param {string} [channel='#general']
+   */
+  recordChannelMessage(channel = '#general') {
+    const boundedChannel = this._boundChannelLabel(channel);
+    this.increment('intercom_channel_messages_total', { channel: boundedChannel });
+  }
+
+  /**
+   * Records messages trimmed from a pub/sub channel by bounded retention.
+   * @param {string} [channel='#general']
+   * @param {number} [trimmedCount=0]
+   */
+  recordChannelTrim(channel = '#general', trimmedCount = 0) {
+    if (typeof trimmedCount !== 'number' || !Number.isFinite(trimmedCount) || trimmedCount <= 0) return;
+    const boundedChannel = this._boundChannelLabel(channel);
+    this.increment('intercom_channel_trimmed_messages_total', { channel: boundedChannel }, trimmedCount);
   }
 
   /**
@@ -546,6 +605,10 @@ class MetricsRegistry {
       lines.push('# HELP intercom_compaction_pruned_dirs_total Total empty directories pruned');
       lines.push('# TYPE intercom_compaction_pruned_dirs_total counter');
       lines.push(`intercom_compaction_pruned_dirs_total ${this.compactionPrunedDirs}`);
+
+      lines.push('# HELP intercom_compaction_reclaimed_bytes_total Total bytes reclaimed by compaction runs');
+      lines.push('# TYPE intercom_compaction_reclaimed_bytes_total counter');
+      lines.push(`intercom_compaction_reclaimed_bytes_total ${this.compactionReclaimedBytes}`);
     }
 
     // 6b. FastQueue & DLQ enqueue counters (when recorded)
@@ -564,6 +627,55 @@ class MetricsRegistry {
       lines.push('# TYPE intercom_dlq_enqueued_total counter');
       for (const c of dlqEnqueueCounters) {
         lines.push(`intercom_dlq_enqueued_total${this.formatLabels(c.labels)} ${c.value}`);
+      }
+    }
+
+    // 6c. SSE stream gauges and counters
+    lines.push('# HELP intercom_sse_clients_active Current number of active SSE client connections');
+    lines.push('# TYPE intercom_sse_clients_active gauge');
+    const sseActiveGauges = Array.from(this.gauges.values()).filter((g) => g.name === 'intercom_sse_clients_active');
+    if (sseActiveGauges.length === 0) {
+      lines.push('intercom_sse_clients_active 0');
+    } else {
+      for (const g of sseActiveGauges) {
+        lines.push(`intercom_sse_clients_active${this.formatLabels(g.labels)} ${g.value}`);
+      }
+    }
+
+    const sseRejectionCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_sse_rejections_total');
+    if (sseRejectionCounters.length > 0) {
+      lines.push('# HELP intercom_sse_rejections_total Total SSE connection attempts rejected with HTTP 429');
+      lines.push('# TYPE intercom_sse_rejections_total counter');
+      for (const c of sseRejectionCounters) {
+        lines.push(`intercom_sse_rejections_total${this.formatLabels(c.labels)} ${c.value}`);
+      }
+    }
+
+    const sseEvictionCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_sse_evictions_total');
+    if (sseEvictionCounters.length > 0) {
+      lines.push('# HELP intercom_sse_evictions_total Total SSE clients evicted due to backpressure or write errors');
+      lines.push('# TYPE intercom_sse_evictions_total counter');
+      for (const c of sseEvictionCounters) {
+        lines.push(`intercom_sse_evictions_total${this.formatLabels(c.labels)} ${c.value}`);
+      }
+    }
+
+    // 6d. Pub/sub channel counters (when recorded)
+    const channelMsgCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_channel_messages_total');
+    if (channelMsgCounters.length > 0) {
+      lines.push('# HELP intercom_channel_messages_total Total messages published to pub/sub channels');
+      lines.push('# TYPE intercom_channel_messages_total counter');
+      for (const c of channelMsgCounters) {
+        lines.push(`intercom_channel_messages_total${this.formatLabels(c.labels)} ${c.value}`);
+      }
+    }
+
+    const channelTrimCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_channel_trimmed_messages_total');
+    if (channelTrimCounters.length > 0) {
+      lines.push('# HELP intercom_channel_trimmed_messages_total Total pub/sub channel messages trimmed by retention limits');
+      lines.push('# TYPE intercom_channel_trimmed_messages_total counter');
+      for (const c of channelTrimCounters) {
+        lines.push(`intercom_channel_trimmed_messages_total${this.formatLabels(c.labels)} ${c.value}`);
       }
     }
 
