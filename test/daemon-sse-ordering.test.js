@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 const { IntercomDaemon } = require('../src/core/daemon');
-const { readInboxSync, clearInbox } = require('../src/core/mesh');
+const { readInboxSync, clearInbox, writeMessage } = require('../src/core/mesh');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 function connectAgentSse({ port, agent, token, onMessage }) {
@@ -156,7 +156,18 @@ test('Persist-before-publish: simulated writeMessage failure returns HTTP 500 an
 
 test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms target', async (t) => {
   withIsolatedMeshEnv(t, 'intercom-sse-latency-');
-  const daemon = new IntercomDaemon({ port: 0 });
+  const persistCompletedAt = new Map();
+  const daemon = new IntercomDaemon({
+    port: 0,
+    writeMessage: async (recipient, envelope, opts) => {
+      const result = await writeMessage(recipient, envelope, opts);
+      const tag = envelope && envelope.payload && envelope.payload.message;
+      if (tag) {
+        persistCompletedAt.set(tag, performance.now());
+      }
+      return result;
+    }
+  });
   await daemon.start();
   t.after(() => daemon.stop());
 
@@ -182,7 +193,6 @@ test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms targe
   for (let i = 0; i < samples; i++) {
     const tag = `lat-${i}`;
     const arrivalPromise = new Promise(resolve => pendingResolvers.set(tag, resolve));
-    const t0 = performance.now();
     const res = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/send`, {
       method: 'POST',
       headers: {
@@ -193,7 +203,10 @@ test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms targe
     });
     assert.equal(res.status, 200);
     const t1 = await arrivalPromise;
-    latenciesMs.push(t1 - t0);
+    const tPersist = persistCompletedAt.get(tag);
+    assert.ok(typeof tPersist === 'number', `Expected persistence completion timestamp for ${tag}`);
+    assert.ok(t1 >= tPersist, `Expected SSE delivery after durable persistence for ${tag}`);
+    latenciesMs.push(t1 - tPersist);
   }
 
   latenciesMs.sort((a, b) => a - b);

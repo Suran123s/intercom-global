@@ -475,8 +475,8 @@ describe('Adversarial M3 - 3. Dead-Letter Auto-Retry Concurrency (#69)', () => {
     process.env.INTERCOM_MESH_DIR = tempDir;
     daemon = new DlqRetryDaemon(tempDir, {
       maxRetries: 3,
-      baseDelayMs: 20,
-      maxDelayMs: 200
+      baseDelayMs: 2000,
+      maxDelayMs: 10000
     });
   });
 

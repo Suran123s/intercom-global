@@ -154,10 +154,11 @@ function cacheTask(tasksDir, safeTaskId, taskRecord) {
   });
 }
 
-function pruneExpiredTaskFiles(tasksDir, force = false) {
+function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
   const now = Date.now();
   const ttlMs = getA2ATaskTtlMs();
   const maxTasks = getMaxA2ATasks();
+  const excludeTaskId = options && options.excludeTaskId ? String(options.excludeTaskId) : null;
   const minInterval = Math.min(60000, Math.max(10, ttlMs));
   if (!force && (now - lastDiskPruneAt) < minInterval) {
     return 0;
@@ -176,17 +177,20 @@ function pruneExpiredTaskFiles(tasksDir, force = false) {
       try {
         const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: tasksDir });
         const parsed = JSON.parse(raw);
-        if (isTaskExpired(parsed, now)) {
+        const parsedTaskId = parsed && parsed.taskId ? String(parsed.taskId) : null;
+        const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
+        if (!isExcluded && isTaskExpired(parsed, now)) {
           retryNtfsOperationSync(() => fs.unlinkSync(fullPath));
-          if (parsed && parsed.taskId) {
-            tasks.delete(getCacheKey(tasksDir, parsed.taskId));
+          if (parsedTaskId) {
+            tasks.delete(getCacheKey(tasksDir, parsedTaskId));
           }
           removed++;
         } else {
           activeEntries.push({
             fullPath,
-            taskId: parsed && parsed.taskId ? String(parsed.taskId) : null,
-            ts: getTaskTimestampMs(parsed)
+            taskId: parsedTaskId,
+            ts: getTaskTimestampMs(parsed),
+            protected: isExcluded
           });
         }
       } catch (err) {
@@ -196,14 +200,16 @@ function pruneExpiredTaskFiles(tasksDir, force = false) {
 
     if (activeEntries.length > maxTasks) {
       activeEntries.sort((a, b) => a.ts - b.ts);
-      const excess = activeEntries.length - maxTasks;
-      for (let i = 0; i < excess; i++) {
+      let excess = activeEntries.length - maxTasks;
+      for (let i = 0; i < activeEntries.length && excess > 0; i++) {
+        if (activeEntries[i].protected) continue;
         try {
           retryNtfsOperationSync(() => fs.unlinkSync(activeEntries[i].fullPath));
           if (activeEntries[i].taskId) {
             tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
           }
           removed++;
+          excess--;
         } catch {}
       }
     }
@@ -225,7 +231,7 @@ function persistTaskRecord(taskRecord, options = {}) {
   cacheTask(tasksDir, safeTaskId, taskRecord);
 
   if (options.prune) {
-    pruneExpiredTaskFiles(tasksDir, false);
+    pruneExpiredTaskFiles(tasksDir, false, { excludeTaskId: safeTaskId });
   }
 
   return taskRecord;

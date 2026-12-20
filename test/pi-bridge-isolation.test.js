@@ -136,7 +136,26 @@ test('PiIntercomClient.startMeshSyncLoop syncs only this.name and explicitly all
   };
 
   client.startMeshSyncLoop(20);
-  await new Promise(r => setTimeout(r, 90));
+  const pollDeadline = Date.now() + 5000;
+  while (Date.now() < pollDeadline) {
+    const currentTargets = decodeFrames(writtenBuffers)
+      .filter(f => f.type === 'send')
+      .map(f => f.to);
+    if (
+      currentTargets.includes('pi-self') &&
+      currentTargets.includes('pi-owned') &&
+      !client.isSyncing
+    ) {
+      const [selfInbox, ownedInbox] = await Promise.all([
+        readInbox('pi-self', { meshDir }),
+        readInbox('pi-owned', { meshDir })
+      ]);
+      if (selfInbox.length === 0 && ownedInbox.length === 0) {
+        break;
+      }
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
   client.disconnect();
 
   const frames = decodeFrames(writtenBuffers);
