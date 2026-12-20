@@ -77,9 +77,11 @@ function normalizeDlqRecord(record = {}, options = {}) {
   } = options;
 
   const reason = record.failureReason || record.lastError || defaultReason;
-  const baseRetries = Number.isFinite(record.retries)
-    ? record.retries
-    : (Number.isFinite(record.retryCount) ? record.retryCount : 0);
+  const hasRetries = Number.isFinite(record.retries) && record.retries >= 0;
+  const hasRetryCount = Number.isFinite(record.retryCount) && record.retryCount >= 0;
+  const baseRetries = hasRetries && hasRetryCount
+    ? Math.max(record.retries, record.retryCount)
+    : (hasRetries ? record.retries : (hasRetryCount ? record.retryCount : 0));
   const retries = incrementRetries ? baseRetries + 1 : baseRetries;
   const isTransient = record.isTransient !== undefined
     ? Boolean(record.isTransient)

@@ -302,4 +302,11 @@ describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
     assert.equal(afterSweep.retries, 1);
     assert.equal(afterSweep.retryCount, 1);
   });
+
+  test('normalizeDlqRecord preserves max count when retries=0 and retryCount=2', () => {
+    const { normalizeDlqRecord } = require('../src/core/dlq');
+    const normalized = normalizeDlqRecord({ retries: 0, retryCount: 2, failureReason: 'EBUSY' });
+    assert.equal(normalized.retries, 2);
+    assert.equal(normalized.retryCount, 2);
+  });
 });
