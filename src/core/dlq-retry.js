@@ -10,7 +10,12 @@ const {
   validateAgentName,
   resolveSafePath,
   atomicWriteFile,
-  atomicWriteFileSync
+  atomicWriteFileSync,
+  safeMkdirSync,
+  safeReadFile,
+  safeRename,
+  DIR_MODE,
+  SecurityError
 } = require('./mesh');
 const { UUID_REGEX } = require('./message');
 const {
@@ -90,10 +95,10 @@ class DlqRetryDaemon {
     this.isProcessing = false;
 
     if (!fs.existsSync(this.dlqDir)) {
-      try { fs.mkdirSync(this.dlqDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
     if (!fs.existsSync(this.poisonDir)) {
-      try { fs.mkdirSync(this.poisonDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
 
     this.stats = {
@@ -125,7 +130,7 @@ class DlqRetryDaemon {
 
     return withLockSync('dlq_storage', () => {
       if (!fs.existsSync(this.dlqDir)) {
-        fs.mkdirSync(this.dlqDir, { recursive: true });
+        safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
       }
 
       const reason = record.lastError || record.failureReason || 'UNKNOWN_ERROR';
@@ -153,10 +158,12 @@ class DlqRetryDaemon {
 
   async _moveToPoison(filePath, file) {
     try {
-      await fs.promises.mkdir(this.poisonDir, { recursive: true });
-    } catch {}
+      safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
     const poisonPath = resolveSafePath(this.poisonDir, file);
-    await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+    await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.meshDir }));
   }
 
   async processDlqOnce(deliveryFn = null) {
@@ -180,8 +187,9 @@ class DlqRetryDaemon {
           const filePath = resolveSafePath(this.dlqDir, file);
           let item;
           try {
-            item = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
-          } catch {
+            item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.meshDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             continue;
           }
 

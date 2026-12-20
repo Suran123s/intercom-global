@@ -2,7 +2,14 @@
 const fs = require('fs');
 const path = require('path');
 const { getMeshDir } = require('../config');
-const { withLockSync, atomicWriteFileSync } = require('./mesh');
+const {
+  withLockSync,
+  atomicWriteFileSync,
+  safeMkdirSync,
+  safeReadFileSync,
+  DIR_MODE,
+  SecurityError
+} = require('./mesh');
 
 class GovernanceViolationError extends Error {
   constructor(message) {
@@ -50,9 +57,10 @@ const REUSE_LIMITS = {
 const reuseStore = new Map();
 
 function getTrackerFilePath(ensureDir = false) {
-  const regDir = path.join(getMeshDir(), 'registry');
+  const meshDir = getMeshDir();
+  const regDir = path.join(meshDir, 'registry');
   if (ensureDir && !fs.existsSync(regDir)) {
-    try { fs.mkdirSync(regDir, { recursive: true }); } catch {}
+    try { safeMkdirSync(regDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
   }
   return path.join(regDir, 'reuse-tracker.json');
 }
@@ -64,13 +72,15 @@ function loadReuseStore(replace = false) {
   }
   if (fs.existsSync(filePath)) {
     try {
-      const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const data = JSON.parse(safeReadFileSync(filePath, 'utf8'));
       if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
         for (const [k, v] of Object.entries(data)) {
           reuseStore.set(k, v);
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 }
 

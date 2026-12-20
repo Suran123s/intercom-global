@@ -10,7 +10,13 @@ const {
   retryNtfsOperationSync,
   atomicWriteFile,
   atomicWriteFileSync,
-  withLock
+  withLock,
+  validateAgentName,
+  resolveSafePath,
+  safeMkdir,
+  safeMkdirSync,
+  DIR_MODE,
+  SecurityError
 } = require('../core/mesh');
 
 const ANTIGRAVITY_DEFAULT_URL = process.env.ANTIGRAVITY_URL || 'https://127.0.0.1:58055/';
@@ -37,7 +43,21 @@ const loopbackHttpsAgent = new https.Agent({
 function isLoopbackHost(hostname) {
   if (typeof hostname !== 'string') return false;
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return host === 'localhost' || host === '::1' || host === '127.0.0.1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+  if (host === 'localhost' || host === '::1') return true;
+  const ipv4Match = host.match(/^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every((octet) => {
+      const n = Number(octet);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  return false;
+}
+
+function shouldAllowInsecureLoopbackTls(options = {}) {
+  if (options && options.allowInsecureLoopbackTls === true) return true;
+  const flag = String(process.env.ANTIGRAVITY_ALLOW_INSECURE_TLS || '').trim().toLowerCase();
+  return flag === '1' || flag === 'true';
 }
 
 function setBoundedCache(map, key, value) {
@@ -67,13 +87,18 @@ async function getAntigravityConfig(options = {}) {
   try {
     parsedUrl = new URL(rawUrl);
   } catch (err) {
-    return {
-      online: false,
-      csrfToken: null,
-      config: null,
-      url: rawUrl,
-      error: err.message
-    };
+    throw new SecurityError(`Invalid URL in getAntigravityConfig: ${err.message}`);
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new SecurityError(
+      `Disallowed URL scheme "${parsedUrl.protocol}" in getAntigravityConfig: only http: and https: are permitted`
+    );
+  }
+  if (!isLoopbackHost(parsedUrl.hostname)) {
+    throw new SecurityError(
+      `SSRF rejected in getAntigravityConfig: host "${parsedUrl.hostname}" is not a loopback address`
+    );
   }
 
   const normalizedUrl = parsedUrl.toString();
@@ -130,7 +155,7 @@ async function getAntigravityConfig(options = {}) {
         }
       };
 
-      if (isHttps && isLoopbackHost(parsedUrl.hostname)) {
+      if (isHttps && isLoopbackHost(parsedUrl.hostname) && shouldAllowInsecureLoopbackTls(options)) {
         reqOptions.agent = loopbackHttpsAgent;
       }
 
@@ -243,12 +268,26 @@ function getDualMailboxDirs() {
  * @returns {Promise<{ success: boolean, messageId: string, dualMailboxes: string[], csrfTokenPresent: boolean, webViewOnline: boolean }>}
  */
 async function routeMessageToAntigravity(messageData, options = {}) {
-  const messageId = messageData.id || crypto.randomUUID();
-  const epochMs = messageData.epochMs || Date.now();
+  if (!messageData || typeof messageData !== 'object') {
+    throw new SecurityError('Invalid messageData: expected non-null object');
+  }
+  const messageId = messageData.id !== undefined && messageData.id !== null
+    ? validateAgentName(String(messageData.id))
+    : crypto.randomUUID();
+  const epochMs = messageData.epochMs !== undefined ? messageData.epochMs : Date.now();
+  if (!Number.isInteger(epochMs) || epochMs < 0) {
+    throw new SecurityError(`Invalid epochMs: "${epochMs}" must be a non-negative integer`);
+  }
   const timestamp = messageData.timestamp || new Date().toISOString();
 
   // 1. Check Antigravity webview connectivity & CSRF token
   const agConfig = await getAntigravityConfig({ timeoutMs: 1500 });
+
+  const safeMetadata = {
+    ...(messageData.metadata || {}),
+    antigravityOnline: agConfig.online
+  };
+  delete safeMetadata.csrfToken;
 
   const envelope = {
     id: messageId,
@@ -259,11 +298,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     type: messageData.type || 'task_dispatch',
     priority: messageData.priority || 'NORMAL',
     payload: messageData.payload || { message: messageData.message || '' },
-    metadata: {
-      ...(messageData.metadata || {}),
-      csrfToken: agConfig.csrfToken || undefined,
-      antigravityOnline: agConfig.online
-    }
+    metadata: safeMetadata
   };
 
   const serialized = JSON.stringify(envelope, null, 2);
@@ -273,12 +308,13 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   // 2. Deliver to Dual Mailboxes (User home/configured mesh & Workspace)
   const targetDirs = getDualMailboxDirs();
   for (const dir of targetDirs) {
+    const finalPath = resolveSafePath(dir, fileName);
     try {
-      const finalPath = path.join(dir, fileName);
-      await atomicWriteFile(finalPath, serialized);
+      await atomicWriteFile(finalPath, serialized, { baseDir: dir });
       agInboxDirCache.delete(dir);
       writtenPaths.push(finalPath);
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
       // Continue to next mailbox
     }
   }
@@ -405,10 +441,10 @@ async function syncDualMailboxes(options = {}) {
   const [globalDir, workspaceDir] = dirs;
 
   if (!fs.existsSync(globalDir)) {
-    try { await fs.promises.mkdir(globalDir, { recursive: true }); } catch {}
+    try { await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
   }
   if (!fs.existsSync(workspaceDir)) {
-    try { await fs.promises.mkdir(workspaceDir, { recursive: true }); } catch {}
+    try { await safeMkdir(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceDir }); } catch {}
   }
 
   let globalFiles = [];
@@ -480,10 +516,10 @@ function syncDualMailboxesSync(options = {}) {
   const [globalDir, workspaceDir] = dirs;
 
   if (!fs.existsSync(globalDir)) {
-    try { fs.mkdirSync(globalDir, { recursive: true }); } catch {}
+    try { safeMkdirSync(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
   }
   if (!fs.existsSync(workspaceDir)) {
-    try { fs.mkdirSync(workspaceDir, { recursive: true }); } catch {}
+    try { safeMkdirSync(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceDir }); } catch {}
   }
 
   let globalFiles = [];

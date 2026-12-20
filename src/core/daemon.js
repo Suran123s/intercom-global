@@ -4,7 +4,18 @@ const fs = require('fs');
 const path = require('path');
 const { getPort, getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
-const { writeMessage, writeMessageSync, readInbox, validateAgentName } = require('./mesh');
+const {
+  writeMessage,
+  writeMessageSync,
+  readInbox,
+  validateAgentName,
+  safeMkdirSync,
+  safeWriteFileSync,
+  safeReadFileSync,
+  DIR_MODE,
+  FILE_MODE,
+  SecurityError
+} = require('./mesh');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
 
@@ -392,10 +403,12 @@ class IntercomDaemon {
     const portPidFile = getPortPidPath(this.port, meshDir);
     const payload = JSON.stringify({ pid: process.pid, port: this.port });
     try {
-      fs.mkdirSync(meshDir, { recursive: true });
-      fs.writeFileSync(portPidFile, payload, 'utf8');
-      fs.writeFileSync(this.pidFile, payload, 'utf8');
-    } catch {}
+      safeMkdirSync(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+      safeWriteFileSync(portPidFile, payload, { encoding: 'utf8', mode: FILE_MODE, baseDir: meshDir });
+      safeWriteFileSync(this.pidFile, payload, { encoding: 'utf8', mode: FILE_MODE, baseDir: meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
   removePidFile() {
@@ -405,7 +418,7 @@ class IntercomDaemon {
     try { unlinkIgnoreEnoent(portPidFile); } catch {}
     try {
       if (fs.existsSync(defaultPidFile)) {
-        const raw = fs.readFileSync(defaultPidFile, 'utf8').trim();
+        const raw = safeReadFileSync(defaultPidFile, 'utf8', { baseDir: meshDir }).trim();
         let pid = parseInt(raw, 10);
         let pidPort = null;
         if (isNaN(pid)) {
@@ -459,7 +472,7 @@ async function startDaemon(port = getPort()) {
 
 function readPidData(filePath) {
   try {
-    const content = fs.readFileSync(filePath, 'utf8').trim();
+    const content = safeReadFileSync(filePath, 'utf8').trim();
     if (!content) return null;
     if (/^\d+$/.test(content)) {
       return { pid: parseInt(content, 10), port: null };
