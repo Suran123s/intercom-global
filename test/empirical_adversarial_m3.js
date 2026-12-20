@@ -34,6 +34,8 @@ const {
   REUSE_LIMITS
 } = require('../src/core/governance');
 
+const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
+
 const RESULTS = [];
 
 function recordResult(name, status, durationMs, details, error = null) {
@@ -378,7 +380,7 @@ async function testGovernanceInvariants() {
 /**
  * Suite 6: CLI Subprocess & Command Stability Tests
  */
-async function testCliSubprocess() {
+async function testCliSubprocess(env = process.env) {
   const start = Date.now();
   console.log('\n--- SUITE 6: CLI Subprocess & Execution Tests ---');
 
@@ -390,7 +392,7 @@ async function testCliSubprocess() {
       const stdout = execSync(`node "${cliPath}" ${args}`, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, JULES_DRY_RUN: 'true' }
+        env: { ...env, JULES_DRY_RUN: 'true' }
       });
       return { code: 0, stdout };
     } catch (err) {
@@ -427,26 +429,31 @@ async function testCliSubprocess() {
 }
 
 async function runAll() {
-  console.log('================================================================================');
-  console.log('    CHALLENGER 2: EMPIRICAL ADVERSARIAL STRESS-TEST HARNESS (MILESTONE 3)       ');
-  console.log('================================================================================');
+  const iso = createIsolatedMeshEnv('intercom-m3-');
+  try {
+    console.log('================================================================================');
+    console.log('    CHALLENGER 2: EMPIRICAL ADVERSARIAL STRESS-TEST HARNESS (MILESTONE 3)       ');
+    console.log('================================================================================');
 
-  await testJulesBridge();
-  await testClassifierBoundaries();
-  await test5Pillars();
-  await testQuotaAndFallback();
-  await testGovernanceInvariants();
-  await testCliSubprocess();
+    await testJulesBridge();
+    await testClassifierBoundaries();
+    await test5Pillars();
+    await testQuotaAndFallback();
+    await testGovernanceInvariants();
+    await testCliSubprocess(iso.env);
 
-  console.log('\n================================================================================');
-  console.log('                            EXECUTION SUMMARY REPORT                            ');
-  console.log('================================================================================');
-  const passed = RESULTS.filter(r => r.status === 'PASS').length;
-  const failed = RESULTS.filter(r => r.status === 'FAIL').length;
-  console.log(`TOTAL SUITES: ${RESULTS.length} | PASSED: ${passed} | FAILED: ${failed}`);
-  console.log('================================================================================');
+    console.log('\n================================================================================');
+    console.log('                            EXECUTION SUMMARY REPORT                            ');
+    console.log('================================================================================');
+    const passed = RESULTS.filter(r => r.status === 'PASS').length;
+    const failed = RESULTS.filter(r => r.status === 'FAIL').length;
+    console.log(`TOTAL SUITES: ${RESULTS.length} | PASSED: ${passed} | FAILED: ${failed}`);
+    console.log('================================================================================');
 
-  return { total: RESULTS.length, passed, failed, results: RESULTS };
+    return { total: RESULTS.length, passed, failed, results: RESULTS };
+  } finally {
+    iso.cleanup();
+  }
 }
 
 if (require.main === module) {
