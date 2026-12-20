@@ -384,7 +384,7 @@ async function handleMarkInboxRead(req, res, ctx) {
     if (!agent) {
       return sendError(res, 'agent field or query param required', 400);
     }
-    const marked = checkAndMarkRead(agent);
+    const marked = await checkAndMarkReadAsync(agent);
     return sendJson(res, 200, { status: 'marked_read', agent, count: marked.length, messages: marked });
   } catch (err) {
     sendError(res, err, err.statusCode || 400);

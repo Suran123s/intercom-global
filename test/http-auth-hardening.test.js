@@ -277,11 +277,11 @@ test('Handler hardening: GET /api/intercom/inbox is non-mutating and POST /api/i
   assert.strictEqual(markData.status, 'marked_read');
   assert.strictEqual(markData.count, 1);
 
-  // Subsequent GET now returns empty unread list
+  // Subsequent GET returns the message (now marked read; non-destructive v2 read)
   const get3 = await fetch(`http://127.0.0.1:${port}/api/intercom/inbox?agent=${agent}`, { headers: authHeaders });
   assert.strictEqual(get3.status, 200);
   const list3 = await get3.json();
-  assert.strictEqual(list3.length, 0);
+  assert.strictEqual(list3.filter(m => !m.read).length, 0);
 });
 
 test('Handler hardening: handleInterrupt ignores untrusted options and handleSend omits filesystem path', async (t) => {

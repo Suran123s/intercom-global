@@ -4,6 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 const { execFileSync } = require('child_process');
 const {
   getInboxFile,
@@ -30,7 +31,9 @@ const {
 } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const { registerAgent } = require('../src/core/registry');
-const { enqueueDlq, getDlqMessage, deleteDlqMessage } = require('../src/core/dlq');
+const { enqueueDlq, getDlqMessage, deleteDlqMessage, updateMessageStatus, VALID_MESSAGE_STATUSES } = require('../src/core/dlq');
+const { PiIntercomClient } = require('../src/bridges/pi-intercom');
+const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 const { SessionLedgerSync } = require('../src/core/session-sync');
 const { recordSubagentUse } = require('../src/core/governance');
 const { Interrupter } = require('../src/core/interrupter');
@@ -40,13 +43,7 @@ const {
   routeMessageToAntigravity
 } = require('../src/bridges/antigravity-bridge');
 
-const path = require('path');
-const vm = require('vm');
-const { getInboxFile, getChannelFile, sanitizeName, readInbox, writeMessageSync } = require('../src/core/mesh');
-const { MessageEnvelope } = require('../src/core/message');
-const { updateMessageStatus, VALID_MESSAGE_STATUSES } = require('../src/core/dlq');
-const { PiIntercomClient } = require('../src/bridges/pi-intercom');
-const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+
 
 test('sanitizeName strips directory traversal sequences and unsafe characters', () => {
   assert.strictEqual(sanitizeName('../../etc/passwd'), 'passwd');

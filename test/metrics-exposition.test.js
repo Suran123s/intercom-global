@@ -158,10 +158,10 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
       assert.equal(scrape.headers['content-type'], 'text/plain; version=0.0.4; charset=utf-8');
       const body = scrape.body;
 
-      // Traffic counters must be non-zero
-      assert.match(body, /intercom_messages_total\{status="sent",type="task_dispatch",priority="HIGH"\} [1-9]\d*/);
-      assert.match(body, /intercom_messages_total\{status="delivered_fast_path",recipient="metrics-sse-agent",type="task_dispatch"\} [1-9]\d*/);
-      assert.match(body, /intercom_messages_total\{status="delivered_safe_path",recipient="metrics-safe-agent",type="task_dispatch"\} [1-9]\d*/);
+      // Traffic counters must be non-zero (canonical sorted label keys)
+      assert.match(body, /intercom_messages_total\{priority="HIGH",status="sent",type="task_dispatch"\} [1-9]\d*/);
+      assert.match(body, /intercom_messages_total\{recipient="metrics-sse-agent",status="delivered_fast_path",type="task_dispatch"\} [1-9]\d*/);
+      assert.match(body, /intercom_messages_total\{recipient="metrics-safe-agent",status="delivered_safe_path",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_fast_queue_delivered_total\{mode="fast-path-sse"\} [1-9]\d*/);
       assert.match(body, /intercom_dlq_enqueued_total\{reason="ETIMEDOUT"\} [1-9]\d*/);
       assert.match(body, /intercom_dlq_enqueued_total\{reason="INVALID_SCHEMA"\} [1-9]\d*/);

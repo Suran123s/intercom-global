@@ -64,8 +64,8 @@ describe('Milestone 4 — #94: Prometheus Metrics Exporter Suite', () => {
 
     const output = registry.render();
 
-    assert.ok(output.includes('intercom_messages_total{status="delivered",recipient="worker-1"} 3'));
-    assert.ok(output.includes('intercom_messages_total{status="failed",recipient="worker-2"} 1'));
+    assert.ok(output.includes('intercom_messages_total{recipient="worker-1",status="delivered"} 3'));
+    assert.ok(output.includes('intercom_messages_total{recipient="worker-2",status="failed"} 1'));
   });
 
   test('Histogram Tracking: observe accumulates count and sum for delivery latency', () => {
