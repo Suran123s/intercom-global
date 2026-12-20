@@ -147,8 +147,33 @@ const HTML_NAMED_ENTITIES = {
   trade: '(TM)'
 };
 
+const CONFUSABLE_CHAR_MAP = {
+  // Cyrillic lookalikes (lowercase & uppercase)
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c',
+  '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's',
+  '\u04CF': 'l', '\u04BB': 'h', '\u0501': 'd', '\u051B': 'q', '\u051D': 'w',
+  '\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041A': 'K', '\u041C': 'M',
+  '\u041D': 'H', '\u041E': 'O', '\u0420': 'P', '\u0421': 'C', '\u0422': 'T',
+  '\u0425': 'X', '\u0406': 'I', '\u0408': 'J', '\u0405': 'S',
+  // Greek lookalikes (lowercase & uppercase)
+  '\u03B1': 'a', '\u03B5': 'e', '\u03BF': 'o', '\u03B9': 'i', '\u03BD': 'v',
+  '\u03C1': 'p', '\u03C4': 't', '\u03C5': 'u', '\u03C7': 'x', '\u03BA': 'k',
+  '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0396': 'Z', '\u0397': 'H',
+  '\u0399': 'I', '\u039A': 'K', '\u039C': 'M', '\u039D': 'N', '\u039F': 'O',
+  '\u03A1': 'P', '\u03A4': 'T', '\u03A5': 'Y', '\u03A7': 'X'
+};
+
+function foldConfusablesOneToOne(str) {
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    out += CONFUSABLE_CHAR_MAP[ch] || ch;
+  }
+  return out;
+}
+
 /**
- * Strips C0/C1 control characters and invisible/zero-width/bidi-override Unicode characters.
+ * Strips C0/C1 control characters and invisible/zero-width/bidi-override/tag/variation-selector Unicode characters.
  * Preserves standard newlines and tabs while normalizing CRLF to LF.
  * @param {string} input
  * @returns {string}
@@ -158,7 +183,8 @@ function stripControlAndInvisible(input) {
   return input
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '');
+    .replace(/[\u00AD\u034F\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu, '');
 }
 
 /**
@@ -185,11 +211,45 @@ function decodeHtmlEntities(input) {
   });
 }
 
+function decodeHrefEntities(input) {
+  if (typeof input !== 'string') return '';
+  let decoded = input;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = decoded.replace(/&([a-zA-Z0-9]+;|#\d+;?|#x[0-9a-fA-F]+;?)/g, (match, rawEntity) => {
+      const entity = rawEntity.endsWith(';') ? rawEntity.slice(0, -1) : rawEntity;
+      const lower = entity.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(HTML_NAMED_ENTITIES, lower)) {
+        return HTML_NAMED_ENTITIES[lower];
+      }
+      if (lower.startsWith('#x')) {
+        const code = parseInt(lower.slice(2), 16);
+        return isSafePrintableCodePoint(code) ? String.fromCodePoint(code) : '';
+      }
+      if (lower.startsWith('#')) {
+        const code = parseInt(lower.slice(1), 10);
+        return isSafePrintableCodePoint(code) ? String.fromCodePoint(code) : '';
+      }
+      return match;
+    });
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return decoded;
+}
+
 function isSafePrintableCodePoint(code) {
   if (!Number.isInteger(code) || code <= 0 || code > 0x10FFFF) return false;
   if (code >= 0xD800 && code <= 0xDFFF) return false;
   if (code < 32 && code !== 9 && code !== 10) return false;
   if (code >= 0x7F && code <= 0x9F) return false;
+  if (code === 0x00AD || code === 0x034F || code === 0x180E) return false;
+  if (code >= 0x200B && code <= 0x200F) return false;
+  if (code >= 0x202A && code <= 0x202E) return false;
+  if (code >= 0x2060 && code <= 0x206F) return false;
+  if (code === 0xFEFF) return false;
+  if (code >= 0xFE00 && code <= 0xFE0F) return false;
+  if (code >= 0xE0000 && code <= 0xE007F) return false;
+  if (code >= 0xE0100 && code <= 0xE01EF) return false;
   return true;
 }
 
@@ -223,20 +283,46 @@ function stripTrackingParamsFromText(input) {
 }
 
 /**
- * Removes known prompt-injection delimiters and instruction-override directives.
+ * Removes known prompt-injection delimiters and instruction-override directives
+ * using NFKC normalization, confusable detection, and bounded multi-pass fixed-point matching.
  * @param {string} input
  * @returns {{ text: string, strippedCount: number }}
  */
 function stripPromptInjections(input) {
   if (typeof input !== 'string') return { text: '', strippedCount: 0 };
-  let text = input;
+  let text = stripControlAndInvisible(input).normalize('NFKC');
   let strippedCount = 0;
 
-  for (const pattern of PROMPT_INJECTION_PATTERNS) {
-    text = text.replace(pattern, () => {
-      strippedCount += 1;
-      return ' ';
-    });
+  for (let pass = 0; pass < 5; pass++) {
+    const prev = text;
+    for (let pIdx = 0; pIdx < PROMPT_INJECTION_PATTERNS.length; pIdx++) {
+      const pattern = PROMPT_INJECTION_PATTERNS[pIdx];
+      const replacement = pIdx <= 2 ? '' : ' ';
+      const folded = foldConfusablesOneToOne(text);
+      const regex = new RegExp(pattern.source, pattern.flags);
+      const matches = [];
+      let m;
+      while ((m = regex.exec(folded)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex += 1;
+          continue;
+        }
+        matches.push([m.index, m.index + m[0].length]);
+      }
+      if (matches.length > 0) {
+        let rebuilt = '';
+        let cursor = 0;
+        for (const [start, end] of matches) {
+          if (start < cursor) continue;
+          rebuilt += text.slice(cursor, start) + replacement;
+          cursor = end;
+          strippedCount += 1;
+        }
+        rebuilt += text.slice(cursor);
+        text = rebuilt;
+      }
+    }
+    if (text === prev) break;
   }
 
   return { text, strippedCount };
@@ -257,7 +343,16 @@ function collapseWhitespace(input) {
     .trim();
 }
 
-const AD_CHROME_ATTR_RE = /(?:(?:class|id)\s*=\s*["'][^"']*\b(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b[^"']*["']|style\s*=\s*["'][^"']*display\s*:\s*none[^"']*["']|\bhidden\b|aria-hidden\s*=\s*["']true["'])/i;
+const AD_CHROME_ATTR_RE = /(?:(?:class|id)\s*=\s*(?:["'][^"']*\b(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b[^"']*["']|(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b)|style\s*=\s*(?:["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?=\s*;|\s*$|\s*["'])|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*!important)?(?=\s*;|\s*$|\s*["']))[^"']*["']|(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=\s*;|\s*$)|font-size\s*:\s*0(?:px|em|rem|%)?(?=\s*;|\s*$)))|(?:^|\s)hidden(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=\s|$)|aria-hidden\s*=\s*(?:["']\s*true\s*["']|true\b))/i;
+
+const HTML_LIKE_RE = /<!doctype\b|<!--[\s\S]*?--!?>|<\/?(?:html|head|body|script|style|noscript|svg|template|iframe|object|embed|canvas|nav|footer|header|aside|form|div|section|article|main|span|p|a|h[1-6]|ul|ol|li|table|tr|td|th|img|video|audio|meta|link|base|br|hr|blockquote|pre|code)\b/i;
+
+function looksLikeHtml(str) {
+  if (typeof str !== 'string' || !str) return false;
+  if (HTML_LIKE_RE.test(str)) return true;
+  if (str.includes('&') && HTML_LIKE_RE.test(decodeHtmlEntities(str))) return true;
+  return false;
+}
 
 function stripExecutableAndChromeBlocks(text) {
   let out = text;
@@ -266,7 +361,7 @@ function stripExecutableAndChromeBlocks(text) {
     'iframe', 'object', 'embed', 'canvas'
   ];
   for (const tag of strippedBlockTags) {
-    const blockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, 'gi');
+    const blockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s[^>]*)?>`, 'gi');
     out = out.replace(blockRegex, ' ');
     const selfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
     out = out.replace(selfCloseRegex, ' ');
@@ -274,7 +369,7 @@ function stripExecutableAndChromeBlocks(text) {
 
   // Strip balanced layout chrome tags innermost-first (bounded passes, linear per match)
   for (const tag of ['nav', 'footer', 'header', 'aside', 'form']) {
-    const re = new RegExp(`<${tag}\\b[^>]*>(?:(?!<${tag}\\b)[\\s\\S])*?<\\/${tag}>`, 'gi');
+    const re = new RegExp(`<${tag}\\b[^>]*>(?:(?!<${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi');
     let prev;
     for (let pass = 0; pass < 6; pass++) {
       prev = out;
@@ -284,8 +379,8 @@ function stripExecutableAndChromeBlocks(text) {
   }
 
   // Strip hidden/ad/tracking containers safely without nested attribute backtracking
-  for (const tag of ['div', 'section', 'span', 'p', 'ul']) {
-    const re = new RegExp(`<${tag}\\b([^>]*)>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}>`, 'gi');
+  for (const tag of ['div', 'section', 'span', 'p', 'ul', 'li', 'article']) {
+    const re = new RegExp(`<${tag}\\b([^>]*)>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
     let prev;
     for (let pass = 0; pass < 5; pass++) {
       prev = out;
@@ -307,39 +402,50 @@ function purifyHtmlInternal(rawHtml) {
 
   let text = stripControlAndInvisible(rawHtml);
 
-  // 1. Strip HTML comments
-  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+  // 1. Strip HTML comments (including HTML5 --!> comment closers)
+  text = text.replace(/<!--[\s\S]*?--!?>/g, ' ');
 
   // 2-3. Strip executable, styling, media-chrome, layout boilerplate, and ad/hidden containers
   text = stripExecutableAndChromeBlocks(text);
 
-  // 4. Convert safe links while neutralizing javascript:/data: hrefs
-  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs, inner) => {
-    const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+  // 4. Convert safe links: decode entities & strip invisible chars on href BEFORE enforcing http:/https: allowlist
+  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
+    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
     const label = inner.replace(/<[^>]+>/g, '').trim();
     if (!hrefMatch) return label;
-    const href = hrefMatch[1].trim();
-    if (/^(javascript|data|vbscript):/i.test(href)) {
+    const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
+    const decodedHref = stripControlAndInvisible(decodeHrefEntities(rawHref)).trim();
+    const compactHref = decodedHref.replace(/[\u0000-\u0020]+/g, '');
+    let parsedHref;
+    try {
+      parsedHref = new URL(compactHref);
+    } catch {
       return label;
     }
-    const cleanedHref = stripTrackingParamsFromText(href);
+    if (parsedHref.protocol !== 'http:' && parsedHref.protocol !== 'https:') {
+      return label;
+    }
+    const cleanedHref = stripTrackingParamsFromText(compactHref);
     return label ? `[${label}](${cleanedHref})` : cleanedHref;
   });
 
   // 5. Preserve structural markdown spacing for headings, lists, and paragraphs
   text = text
-    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
     .replace(/<li\b[^>]*>/gi, '\n- ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|tr|section|article|blockquote|pre)>/gi, '\n')
-    .replace(/<\/(?:td|th)>/gi, ' | ');
+    .replace(/<\/(?:p|div|li|tr|section|article|blockquote|pre)\s*>/gi, '\n')
+    .replace(/<\/(?:td|th)\s*>/gi, ' | ');
 
   // 6. Strip remaining HTML tags
   text = text.replace(/<[^>]+>/g, ' ');
 
-  // 7. Decode entities and re-scrub decoded invisibles & hidden executable tags (second pass)
+  // 7. Decode entities and re-scrub decoded invisibles, comments & hidden executable tags (second pass)
   text = decodeHtmlEntities(text);
   text = stripControlAndInvisible(text);
+  if (/<!--/.test(text)) {
+    text = text.replace(/<!--[\s\S]*?--!?>/g, ' ');
+  }
   if (/<(?:script|style|noscript|svg|iframe|object|embed|template|img|video|audio|meta|link|base)\b/i.test(text)) {
     text = stripExecutableAndChromeBlocks(text);
     text = text.replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b[^>]*>/gi, ' ');
@@ -385,9 +491,9 @@ function purifyContent(rawInput, options = {}) {
         JSON.parse(trimmed);
         detected = 'json';
       } catch {
-        detected = /<!doctype|<html|<script|<style|<div|<p|<span|<body|<h[1-6]\b/i.test(str) ? 'html' : 'text';
+        detected = looksLikeHtml(str) ? 'html' : 'text';
       }
-    } else if (/<!doctype|<html|<script|<style|<div|<p|<span|<body|<h[1-6]\b|<a\b/i.test(str)) {
+    } else if (looksLikeHtml(str)) {
       detected = 'html';
     } else {
       detected = 'text';
@@ -414,6 +520,13 @@ function purifyContent(rawInput, options = {}) {
       : res.content;
   }
 
+  if (looksLikeHtml(str)) {
+    const res = purifyHtmlInternal(str);
+    return options.withStats
+      ? { content: res.content, stats: { strippedInjections: res.strippedInjections, format: 'text' } }
+      : res.content;
+  }
+
   let text = stripControlAndInvisible(decodeHtmlEntities(str));
   text = stripTrackingParamsFromText(text);
   const inj = stripPromptInjections(text);
@@ -426,6 +539,11 @@ function purifyContent(rawInput, options = {}) {
 function purifyJsonValue(value, seen = new WeakSet()) {
   let strippedInjections = 0;
   if (typeof value === 'string') {
+    if (looksLikeHtml(value)) {
+      const res = purifyHtmlInternal(value);
+      strippedInjections += res.strippedInjections;
+      return { value: res.content, strippedInjections };
+    }
     let text = stripControlAndInvisible(decodeHtmlEntities(value));
     text = stripTrackingParamsFromText(text);
     const inj = stripPromptInjections(text);
@@ -922,7 +1040,11 @@ async function assertSafePublicUrl(rawUrl, options = {}) {
     return parsedUrl;
   }
 
-  if (BLOCKED_HOSTNAMES.has(normalizedHost) || normalizedHost.endsWith('.localhost')) {
+  if (
+    BLOCKED_HOSTNAMES.has(normalizedHost)
+    || normalizedHost.endsWith('.localhost')
+    || normalizedHost.endsWith('.internal')
+  ) {
     throw new Error(`SSRF blocked: restricted hostname ${normalizedHost}`);
   }
 
@@ -1012,9 +1134,27 @@ async function fetchWithTimeout(url, options = {}) {
         ? res.headers.get('location')
         : null;
 
-      if (REDIRECT_STATUS_CODES.has(res.status) && location) {
+      if (REDIRECT_STATUS_CODES.has(res.status)) {
         if (res.body && typeof res.body.cancel === 'function') {
           try { await res.body.cancel(); } catch {}
+        }
+        if (options.redirect === 'error') {
+          return {
+            ok: false,
+            status: res.status || 0,
+            contentType: '',
+            bodyText: '',
+            error: `Redirect blocked (status ${res.status})`
+          };
+        }
+        if (!location) {
+          return {
+            ok: false,
+            status: res.status || 0,
+            contentType: '',
+            bodyText: '',
+            error: `Redirect response (status ${res.status}) missing Location header`
+          };
         }
         if (hop >= maxRedirects) {
           return {
