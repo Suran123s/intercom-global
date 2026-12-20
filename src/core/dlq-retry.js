@@ -187,7 +187,7 @@ class DlqRetryDaemon {
           const filePath = resolveSafePath(this.dlqDir, file);
           let item;
           try {
-            item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.meshDir }));
+            item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.dlqDir }));
           } catch (err) {
             if (err instanceof SecurityError) throw err;
             continue;
