@@ -1588,6 +1588,11 @@ function scheduleBackgroundSync(options = {}) {
     return { scheduled: false, reason: 'disabled-by-env' };
   }
 
+  const enabled = process.env.INTERCOM_ENABLE_LIVE_SYNC === '1' || process.env.INTERCOM_ENABLE_LIVE_SYNC === 'true';
+  if (!enabled) {
+    return { scheduled: false, reason: 'opt-in-required' };
+  }
+
   const cachePath = options.cachePath || process.env.INTERCOM_SCRAPE_CACHE || DEFAULT_CACHE_PATH;
   const ttlMs = Number(options.ttlMs) > 0 ? Number(options.ttlMs) : DEFAULT_TTL_MS;
   const existing = loadCache(cachePath);
