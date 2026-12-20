@@ -803,10 +803,59 @@ function enableMouseTracking() {
 }
 
 const ANSI_TEARDOWN_RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h";
+const STREAM_CLOSED_ERROR_CODES = new Set([
+  "EPIPE",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ECONNRESET"
+]);
 let teardownDone = false;
 let signalHandlersRegistered = false;
+let stdinListenersRegistered = false;
+let stdoutBroken = false;
 let resizeDebounceTimer = null;
 let resizeHandlersRegistered = false;
+
+function isOutputStreamWritable(stream) {
+  if (!stream || typeof stream.write !== "function") return false;
+  if (stream === process.stdout && stdoutBroken) return false;
+  if (stream.destroyed || stream.writableEnded || stream.writableFinished) return false;
+  if (stream.writable === false) return false;
+  return true;
+}
+
+const onStdinEnd = () => {
+  safeTeardown("stdin_end", 0);
+};
+
+const onStdinClose = () => {
+  safeTeardown("stdin_close", 0);
+};
+
+const onStdoutError = (err) => {
+  stdoutBroken = true;
+  const code = err && err.code;
+  if (STREAM_CLOSED_ERROR_CODES.has(code)) {
+    safeTeardown("stdout_epipe", 0);
+    return;
+  }
+  try {
+    const msg = err && err.stack ? err.stack : String(err);
+    process.stderr.write(`[intercom-tui] stdout error: ${msg}\n`);
+  } catch {}
+  safeTeardown("stdout_error", 1);
+};
+
+function unregisterStdinListeners() {
+  if (!stdinListenersRegistered) return;
+  stdinListenersRegistered = false;
+  try {
+    if (process.stdin && typeof process.stdin.removeListener === "function") {
+      process.stdin.removeListener("end", onStdinEnd);
+      process.stdin.removeListener("close", onStdinClose);
+    }
+  } catch {}
+}
 
 function scheduleResizeRefresh(delayMs = 30) {
   if (resizeDebounceTimer) {
@@ -867,6 +916,7 @@ function unregisterResizeListeners() {
 
 function disableMouseTracking() {
   if (isHeadlessTest) return;
+  if (!isOutputStreamWritable(process.stdout)) return;
   try {
     process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   } catch {}
@@ -880,6 +930,7 @@ function reportUiError(context, err) {
 
 function destroyScreen() {
   unregisterResizeListeners();
+  unregisterStdinListeners();
   if (pollInterval) {
     try { clearInterval(pollInterval); } catch {}
     pollInterval = null;
@@ -904,9 +955,14 @@ function safeTeardown(reason = "exit", exitCode = 0, options = {}) {
   }
   teardownDone = true;
 
-  try {
-    disableMouseTracking();
-  } catch {}
+  const targetOut = options.output || (!isHeadlessTest ? process.stdout : null);
+  const canWriteOutput = isOutputStreamWritable(targetOut);
+
+  if (canWriteOutput) {
+    try {
+      disableMouseTracking();
+    } catch {}
+  }
 
   try {
     destroyScreen();
@@ -918,7 +974,6 @@ function safeTeardown(reason = "exit", exitCode = 0, options = {}) {
     }
   } catch {}
 
-  const targetOut = options.output || (!isHeadlessTest ? process.stdout : null);
   const code = typeof exitCode === "number" ? exitCode : 0;
   const shouldExit = !isHeadlessTest && !options.skipExit;
   const isFatal = reason === "uncaughtException" || reason === "unhandledRejection";
@@ -931,7 +986,7 @@ function safeTeardown(reason = "exit", exitCode = 0, options = {}) {
       process.exit(code);
     };
 
-    if (targetOut) {
+    if (canWriteOutput && isOutputStreamWritable(targetOut)) {
       if (isFatal && targetOut === process.stdout && typeof process.stdout.fd === "number") {
         try {
           fs.writeSync(process.stdout.fd, ANSI_TEARDOWN_RESET);
@@ -951,7 +1006,7 @@ function safeTeardown(reason = "exit", exitCode = 0, options = {}) {
     } else {
       finishExit();
     }
-  } else if (targetOut) {
+  } else if (canWriteOutput && isOutputStreamWritable(targetOut)) {
     try {
       targetOut.write(ANSI_TEARDOWN_RESET);
     } catch {}
@@ -967,6 +1022,14 @@ function registerProcessSignalHandlers() {
   process.on("SIGINT", () => safeTeardown("SIGINT", 0));
   process.on("SIGTERM", () => safeTeardown("SIGTERM", 0));
   process.on("SIGHUP", () => safeTeardown("SIGHUP", 0));
+  if (process.stdin && typeof process.stdin.on === "function" && !stdinListenersRegistered) {
+    stdinListenersRegistered = true;
+    process.stdin.on("end", onStdinEnd);
+    process.stdin.on("close", onStdinClose);
+  }
+  if (process.stdout && typeof process.stdout.on === "function") {
+    process.stdout.on("error", onStdoutError);
+  }
   process.on("uncaughtException", (err) => {
     try {
       const msg = err && err.stack ? err.stack : String(err);
@@ -4612,10 +4675,15 @@ module.exports = {
   resetSgrBuffer,
   registerResizeListeners,
   unregisterResizeListeners,
+  unregisterStdinListeners,
+  isOutputStreamWritable,
   scheduleResizeRefresh,
   ANSI_TEARDOWN_RESET,
   isTextOrComposerActive,
   safeTeardown,
-  resetTeardownState: () => { teardownDone = false; },
+  resetTeardownState: () => {
+    teardownDone = false;
+    stdoutBroken = false;
+  },
   destroyScreen
 };

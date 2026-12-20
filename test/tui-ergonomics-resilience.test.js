@@ -73,6 +73,75 @@ function spawnTuiAndSendSignal(signal, meshDir) {
   });
 }
 
+function spawnTuiAndTrigger(triggerFn, meshDir, label) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, INTERCOM_MESH_DIR: meshDir, INTERCOM_TUI_ALLOW_NON_TTY: "1" };
+    delete env.NODE_TEST_CONTEXT;
+
+    const child = spawn(process.execPath, [TUI_BIN], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let triggered = false;
+    let cleanupFn = null;
+
+    child.stdin.on("error", () => {});
+
+    const runTrigger = () => {
+      if (triggered) return;
+      triggered = true;
+      try {
+        const res = triggerFn(child);
+        if (typeof res === "function") cleanupFn = res;
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    const startupFallback = setTimeout(runTrigger, 400);
+    const hardTimeout = setTimeout(() => {
+      if (cleanupFn) {
+        try { cleanupFn(); } catch {}
+      }
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error(`Timed out waiting for child process to exit after ${label}. stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`));
+    }, 8000);
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      if (!triggered && stdout.includes("\x1b[?1006h")) {
+        clearTimeout(startupFallback);
+        setTimeout(runTrigger, 30);
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(startupFallback);
+      clearTimeout(hardTimeout);
+      if (cleanupFn) {
+        try { cleanupFn(); } catch {}
+      }
+      reject(err);
+    });
+
+    child.on("exit", (code, exitSignal) => {
+      clearTimeout(startupFallback);
+      clearTimeout(hardTimeout);
+      if (cleanupFn) {
+        try { cleanupFn(); } catch {}
+      }
+      resolve({ code, exitSignal, stdout, stderr });
+    });
+  });
+}
+
 describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
   after(() => {
     tui.destroyScreen();
@@ -145,6 +214,43 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       assert.ok(res.stdout.includes("\x1b[?1006l"), "Must disable SGR 1006 mouse tracking (\\x1b[?1006l)");
       assert.ok(res.stdout.includes("\x1b[?25h"), "Must restore terminal cursor visibility (\\x1b[?25h)");
     });
+
+    it("writes ANSI reset sequences and exits cleanly with code 0 on stdin EOF", async (t) => {
+      const { meshDir } = withIsolatedMeshEnv(t, "intercom-tui-stdin-eof-");
+      const res = await spawnTuiAndTrigger((child) => {
+        child.stdin.end();
+      }, meshDir, "stdin EOF");
+
+      assert.equal(res.code, 0, `Expected clean exit code 0 on stdin EOF, got code=${res.code}, signal=${res.exitSignal}, stderr=${res.stderr}`);
+      assert.equal(res.exitSignal, null);
+      assert.ok(res.stdout.includes("\x1b[?1000l"), "Must disable X10 mouse tracking (\\x1b[?1000l)");
+      assert.ok(res.stdout.includes("\x1b[?1006l"), "Must disable SGR 1006 mouse tracking (\\x1b[?1006l)");
+      assert.ok(res.stdout.includes("\x1b[?25h"), "Must restore terminal cursor visibility (\\x1b[?25h)");
+      assert.ok(!res.stderr.includes("uncaughtException"), `Unexpected uncaughtException on stderr: ${res.stderr}`);
+    });
+
+    it("exits cleanly with code 0 and no uncaughtException when stdout is destroyed before redraws", async (t) => {
+      const { meshDir } = withIsolatedMeshEnv(t, "intercom-tui-stdout-epipe-");
+      const res = await spawnTuiAndTrigger((child) => {
+        child.stdout.destroy();
+        const poke = () => {
+          try {
+            if (!child.stdin.destroyed && child.stdin.writable) {
+              child.stdin.write("\x0c");
+            }
+          } catch {}
+          try { child.kill("SIGWINCH"); } catch {}
+        };
+        poke();
+        const timer = setInterval(poke, 50);
+        return () => clearInterval(timer);
+      }, meshDir, "stdout EPIPE");
+
+      assert.equal(res.code, 0, `Expected clean exit code 0 on stdout EPIPE, got code=${res.code}, signal=${res.exitSignal}, stderr=${res.stderr}`);
+      assert.equal(res.exitSignal, null);
+      assert.ok(!res.stderr.includes("uncaughtException"), `Unexpected uncaughtException on stderr: ${res.stderr}`);
+      assert.equal(res.stderr.trim(), "", `Expected empty stderr on stdout EPIPE, got: ${res.stderr}`);
+    });
   });
 
   describe("2. Idempotent safeTeardown & Error Safety", () => {
@@ -188,6 +294,43 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
         tui.screen.destroy = origDestroy;
         process.stdin.setRawMode = origSetRawMode;
       }
+    });
+
+    it("skips ANSI reset writes and completes cleanly when output stream is destroyed or unwritable", () => {
+      // 1. Destroyed PassThrough stream
+      const destroyedOut = new PassThrough();
+      let destroyedWriteCalls = 0;
+      const origWrite = destroyedOut.write.bind(destroyedOut);
+      destroyedOut.write = (...args) => {
+        destroyedWriteCalls += 1;
+        return origWrite(...args);
+      };
+      destroyedOut.destroy();
+
+      let destroyedRes;
+      assert.doesNotThrow(() => {
+        destroyedRes = tui.safeTeardown("stdout_epipe", 0, { output: destroyedOut, skipExit: true });
+      });
+      assert.deepEqual(destroyedRes, { skipped: false, reason: "stdout_epipe", exitCode: 0 });
+      assert.equal(destroyedWriteCalls, 0, "Must not write ANSI reset to a destroyed output stream");
+
+      // 2. Unwritable stream (writable: false)
+      tui.resetTeardownState();
+      let unwritableWriteCalls = 0;
+      const unwritableOut = {
+        writable: false,
+        write() {
+          unwritableWriteCalls += 1;
+          throw new Error("write EPIPE");
+        }
+      };
+
+      let unwritableRes;
+      assert.doesNotThrow(() => {
+        unwritableRes = tui.safeTeardown("stdout_epipe", 0, { output: unwritableOut, skipExit: true });
+      });
+      assert.deepEqual(unwritableRes, { skipped: false, reason: "stdout_epipe", exitCode: 0 });
+      assert.equal(unwritableWriteCalls, 0, "Must not write ANSI reset to an unwritable output stream");
     });
   });
 
