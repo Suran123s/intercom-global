@@ -36,9 +36,11 @@
   let selectedAgent = null;
   const activityLog = [];
 
-  let eventSource = null;
+  let sseController = null;
   let sseReconnectTimer = null;
   let sseAttempt = 0;
+  let sseConnectionId = 0;
+  let sseAuthRequired = false;
 
   let peersController = null;
   let messagesController = null;
@@ -47,6 +49,15 @@
   let dlqController = null;
   let hasLoadedMessages = false;
   let hasLoadedHealth = false;
+
+  const lastRenderSnapshots = {
+    agents: null,
+    messages: null,
+    channels: null,
+    health: null,
+    dlq: null
+  };
+  let lastHealthStates = null;
 
   /**
    * Defense-in-depth HTML escaping (including single quotes).
@@ -97,6 +108,23 @@
     if (!badge) return;
     badge.className = `badge ${stateClass}`;
     badge.textContent = text;
+  }
+
+  function announceStatus(message) {
+    const el = document.getElementById('sr-status');
+    if (!el) return;
+    const text = String(message || '').trim();
+    if (!text) return;
+    if (el.textContent === text) {
+      el.textContent = '';
+    }
+    el.textContent = text;
+  }
+
+  function setTokenToggleAttention(needsAuth) {
+    const toggleBtn = document.getElementById('btn-token-toggle');
+    if (!toggleBtn) return;
+    toggleBtn.classList.toggle('btn-auth-needed', Boolean(needsAuth));
   }
 
   function normalizeEventPayload(raw) {
@@ -209,55 +237,248 @@
     return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  function scheduleSseReconnect() {
-    if (sseReconnectTimer) return;
-    const expDelay = Math.min(SSE_MAX_DELAY_MS, SSE_BASE_DELAY_MS * Math.pow(2, sseAttempt));
-    const jitter = Math.floor(Math.random() * SSE_JITTER_MS);
-    const delay = expDelay + jitter;
+  function parseRetryAfterMs(headerValue) {
+    if (headerValue == null) return null;
+    const raw = String(headerValue).trim();
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) {
+      return Math.max(1000, Number(raw) * 1000);
+    }
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max(1000, parsedDate - Date.now());
+    }
+    return null;
+  }
+
+  function createSseParser(onEvent) {
+    let buffer = '';
+    let eventName = '';
+    let dataLines = [];
+
+    function dispatchFrame() {
+      if (dataLines.length === 0) {
+        eventName = '';
+        return;
+      }
+      const evt = {
+        event: eventName || 'message',
+        data: dataLines.join('\n')
+      };
+      eventName = '';
+      dataLines = [];
+      if (typeof onEvent === 'function') {
+        onEvent(evt);
+      }
+    }
+
+    function processLine(line) {
+      if (line === '') {
+        dispatchFrame();
+        return;
+      }
+      if (line.startsWith(':')) {
+        return;
+      }
+      const colonIdx = line.indexOf(':');
+      let field;
+      let value;
+      if (colonIdx === -1) {
+        field = line;
+        value = '';
+      } else {
+        field = line.slice(0, colonIdx);
+        value = line.slice(colonIdx + 1);
+        if (value.startsWith(' ')) {
+          value = value.slice(1);
+        }
+      }
+      if (field === 'event') {
+        eventName = value;
+      } else if (field === 'data') {
+        dataLines.push(value);
+      }
+    }
+
+    function feed(chunk, isFinal = false) {
+      if (chunk) {
+        buffer += String(chunk);
+      }
+      let i = 0;
+      let lineStart = 0;
+      while (i < buffer.length) {
+        const ch = buffer.charCodeAt(i);
+        if (ch === 13) {
+          if (i + 1 < buffer.length) {
+            processLine(buffer.slice(lineStart, i));
+            i += buffer.charCodeAt(i + 1) === 10 ? 2 : 1;
+            lineStart = i;
+            continue;
+          }
+          if (isFinal) {
+            processLine(buffer.slice(lineStart, i));
+            i += 1;
+            lineStart = i;
+            continue;
+          }
+          break;
+        }
+        if (ch === 10) {
+          processLine(buffer.slice(lineStart, i));
+          i += 1;
+          lineStart = i;
+          continue;
+        }
+        i += 1;
+      }
+      buffer = buffer.slice(lineStart);
+      if (isFinal) {
+        if (buffer.length > 0) {
+          processLine(buffer);
+          buffer = '';
+        }
+        dispatchFrame();
+      }
+    }
+
+    return {
+      feed: (chunk) => feed(chunk, false),
+      flush: () => feed('', true)
+    };
+  }
+
+  function clearSseReconnectTimer() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
+  function disconnectSSE() {
+    sseConnectionId += 1;
+    clearSseReconnectTimer();
+    if (sseController) {
+      try { sseController.abort(); } catch {}
+      sseController = null;
+    }
+  }
+
+  function handleSseEvent(evt) {
+    const type = evt && evt.event ? evt.event : 'message';
+    if (type === 'shutdown') {
+      addActivity('DAEMON → MESH: Daemon shutting down');
+      announceStatus('Daemon shutting down');
+      return;
+    }
+    if (type === 'message' || type === 'broadcast' || type === 'channel_message' || type === 'task_ack') {
+      try {
+        const data = JSON.parse(evt.data);
+        const norm = normalizeEventPayload(data);
+        addActivity(`${norm.from.toUpperCase()} → ${norm.target.toUpperCase()}: ${norm.message.slice(0, 50)}`);
+      } catch {}
+      refreshAll();
+    }
+  }
+
+  function scheduleSseReconnect(overrideDelayMs = null, label = 'Daemon Offline') {
+    if (sseReconnectTimer || sseAuthRequired) return;
+    let delay;
+    if (Number.isFinite(overrideDelayMs) && overrideDelayMs > 0) {
+      delay = overrideDelayMs;
+    } else {
+      const expDelay = Math.min(SSE_MAX_DELAY_MS, SSE_BASE_DELAY_MS * Math.pow(2, sseAttempt));
+      const jitter = Math.floor(Math.random() * SSE_JITTER_MS);
+      delay = expDelay + jitter;
+    }
     sseAttempt = Math.min(sseAttempt + 1, 10);
-    setConnBadge('badge-offline', `● Daemon Offline (retrying in ${Math.ceil(delay / 1000)}s)`);
+    setConnBadge('badge-offline', `● ${label} (retrying in ${Math.ceil(delay / 1000)}s)`);
     sseReconnectTimer = setTimeout(() => {
       sseReconnectTimer = null;
       connectSSE();
     }, delay);
   }
 
-  function connectSSE() {
-    if (eventSource) {
-      try { eventSource.close(); } catch {}
-      eventSource = null;
-    }
+  async function connectSSE() {
+    disconnectSSE();
+    const connId = sseConnectionId;
+    const controller = new AbortController();
+    sseController = controller;
+    sseAuthRequired = false;
 
-    const es = new EventSource(`${BASE}/api/intercom/events`);
-    eventSource = es;
+    try {
+      const res = await apiFetch(`${BASE}/api/intercom/events`, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+        signal: controller.signal
+      });
 
-    es.onopen = () => {
-      sseAttempt = 0;
-      if (sseReconnectTimer) {
-        clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = null;
+      if (connId !== sseConnectionId) return;
+
+      if (res.status === 401) {
+        sseController = null;
+        sseAuthRequired = true;
+        clearSseReconnectTimer();
+        setConnBadge('badge-warn', '● Auth Required');
+        setTokenToggleAttention(true);
+        announceStatus('Authentication required. Enter daemon Bearer token.');
+        return;
       }
-      setConnBadge('badge-online', '● Mesh Online');
-    };
 
-    es.onerror = () => {
-      try { es.close(); } catch {}
-      if (eventSource === es) {
-        eventSource = null;
+      if (res.status === 429) {
+        sseController = null;
+        const retryHeader = res.headers && typeof res.headers.get === 'function'
+          ? res.headers.get('retry-after')
+          : null;
+        const retryMs = parseRetryAfterMs(retryHeader);
+        scheduleSseReconnect(retryMs, 'Rate Limited');
+        return;
+      }
+
+      if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+        sseController = null;
+        scheduleSseReconnect();
+        return;
+      }
+
+      sseAttempt = 0;
+      clearSseReconnectTimer();
+      setTokenToggleAttention(false);
+      setConnBadge('badge-online', '● Mesh Online');
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      const parser = createSseParser(handleSseEvent);
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (connId !== sseConnectionId) break;
+          if (done) {
+            const tail = decoder.decode();
+            if (tail) parser.feed(tail);
+            parser.flush();
+            break;
+          }
+          if (value) {
+            parser.feed(decoder.decode(value, { stream: true }));
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+
+      if (connId === sseConnectionId) {
+        sseController = null;
+        scheduleSseReconnect();
+      }
+    } catch (err) {
+      if (connId !== sseConnectionId) return;
+      if (err && err.name === 'AbortError') return;
+      if (sseController === controller) {
+        sseController = null;
       }
       scheduleSseReconnect();
-    };
-
-    ['message', 'broadcast', 'channel_message', 'task_ack'].forEach((evt) => {
-      es.addEventListener(evt, (e) => {
-        try {
-          const data = JSON.parse(e.data);
-          const norm = normalizeEventPayload(data);
-          addActivity(`${norm.from.toUpperCase()} → ${norm.target.toUpperCase()}: ${norm.message.slice(0, 50)}`);
-        } catch {}
-        refreshAll();
-      });
-    });
+    }
   }
 
   function addActivity(msg) {
@@ -293,6 +514,7 @@
       renderAgents(normalizePeers(payload));
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      lastRenderSnapshots.agents = null;
       const el = document.getElementById('agent-list');
       if (el && el.children.length === 0) {
         el.replaceChildren(createErrorState('Unable to load agents', 'intercom daemon start'));
@@ -304,10 +526,15 @@
     const list = Array.isArray(peers) ? peers : normalizePeers(peers);
     const el = document.getElementById('agent-list');
     const countEl = document.getElementById('agent-count');
-    if (countEl) {
-      countEl.textContent = `${list.length} agent${list.length !== 1 ? 's' : ''}`;
+    const nextCountText = `${list.length} agent${list.length !== 1 ? 's' : ''}`;
+    if (countEl && countEl.textContent !== nextCountText) {
+      countEl.textContent = nextCountText;
     }
     if (!el) return;
+
+    const snapshotKey = JSON.stringify({ selectedAgent, list });
+    if (lastRenderSnapshots.agents === snapshotKey) return;
+    lastRenderSnapshots.agents = snapshotKey;
 
     if (list.length === 0) {
       el.replaceChildren(createEmptyState('📭', ['No agent mailboxes found.', 'Send a message to create one.']));
@@ -351,6 +578,8 @@
   function selectAgent(name) {
     selectedAgent = name;
     hasLoadedMessages = false;
+    lastRenderSnapshots.messages = null;
+    lastRenderSnapshots.agents = null;
     switchTab('inbox');
 
     document.querySelectorAll('.agent-item').forEach((btn) => {
@@ -361,6 +590,8 @@
 
     const titleEl = document.getElementById('inbox-title');
     if (titleEl) titleEl.textContent = `${name.toUpperCase()}'s Inbox`;
+    const refreshBtn = document.getElementById('refresh-inbox-btn');
+    if (refreshBtn) refreshBtn.classList.remove('hidden');
     const clearBtn = document.getElementById('clear-btn');
     if (clearBtn) clearBtn.classList.remove('hidden');
     const readBtn = document.getElementById('read-btn');
@@ -378,6 +609,8 @@
     const el = document.getElementById('message-list');
     if (!el) return;
     if (!agent) {
+      if (lastRenderSnapshots.messages === '__NO_AGENT__') return;
+      lastRenderSnapshots.messages = '__NO_AGENT__';
       el.replaceChildren(createEmptyState('👈', ['Select an agent from the left panel']));
       return;
     }
@@ -403,14 +636,27 @@
       if (agent !== selectedAgent) return;
 
       hasLoadedMessages = true;
-      if (!Array.isArray(msgs) || msgs.length === 0) {
+      const normalized = Array.isArray(msgs) ? msgs.map(normalizeInboxMessage) : [];
+      const snapshotKey = JSON.stringify({ agent, msgs: normalized });
+
+      if (lastRenderSnapshots.messages === snapshotKey) {
+        if (options.announce) {
+          announceStatus(`${agent.toUpperCase()} inbox refreshed (${normalized.length} message${normalized.length !== 1 ? 's' : ''})`);
+        }
+        return;
+      }
+      lastRenderSnapshots.messages = snapshotKey;
+
+      if (normalized.length === 0) {
         el.replaceChildren(createEmptyState('📭', ['Empty inbox']));
+        if (options.announce) {
+          announceStatus(`${agent.toUpperCase()} inbox refreshed (0 messages)`);
+        }
         return;
       }
 
       const frag = document.createDocumentFragment();
-      [...msgs].reverse().forEach((raw) => {
-        const m = normalizeInboxMessage(raw);
+      [...normalized].reverse().forEach((m) => {
         const card = createEl('article', `msg-card${!m.read ? ' msg-unread' : ''}`);
 
         const meta = createEl('div', 'msg-meta');
@@ -438,8 +684,12 @@
       });
 
       el.replaceChildren(frag);
+      if (options.announce) {
+        announceStatus(`${agent.toUpperCase()} inbox refreshed (${normalized.length} message${normalized.length !== 1 ? 's' : ''})`);
+      }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      lastRenderSnapshots.messages = null;
       el.replaceChildren(createErrorState(`Error: ${err.message}`, 'intercom daemon start'));
     }
   }
@@ -485,10 +735,31 @@
       { key: 'intercomDaemon', label: 'Daemon :4150', hint: 'intercom daemon start' }
     ];
 
-    const frag = document.createDocumentFragment();
-    rows.forEach((r) => {
+    const states = rows.map((r) => {
       const svc = svcs[r.key];
-      const online = Boolean(svc && svc.status === 'ONLINE');
+      return {
+        ...r,
+        online: Boolean(svc && svc.status === 'ONLINE')
+      };
+    });
+
+    const snapshotKey = JSON.stringify(states.map((r) => [r.key, r.online]));
+    if (lastRenderSnapshots.health === snapshotKey) return;
+
+    if (lastHealthStates) {
+      const transitions = states
+        .filter((r, idx) => lastHealthStates[idx] && lastHealthStates[idx].online !== r.online)
+        .map((r) => `${r.label} ${r.online ? 'online' : 'offline'}`);
+      if (transitions.length > 0) {
+        announceStatus(`Runtime health changed: ${transitions.join(', ')}`);
+      }
+    }
+    lastHealthStates = states.map((r) => ({ key: r.key, online: r.online }));
+    lastRenderSnapshots.health = snapshotKey;
+
+    const frag = document.createDocumentFragment();
+    states.forEach((r) => {
+      const online = r.online;
 
       const row = createEl('div', 'health-row');
       const indicator = createEl('span', `health-indicator ${online ? 'health-online' : 'health-offline'}`);
@@ -561,6 +832,8 @@
       const channels = await res.json();
 
       if (!Array.isArray(channels) || channels.length === 0) {
+        if (lastRenderSnapshots.channels === '__EMPTY__') return;
+        lastRenderSnapshots.channels = '__EMPTY__';
         el.replaceChildren(createEmptyState('💬', ['No channels yet.', 'Use the Send tab to publish to a channel.']));
         return;
       }
@@ -577,6 +850,17 @@
           return { ...c, msgs: [] };
         }
       }));
+
+      const snapshotKey = JSON.stringify(chansWithMsgs.map((c) => ({
+        name: String(c.name || '').replace(/^#+/, ''),
+        total: Number.isFinite(Number(c.total)) ? Number(c.total) : c.msgs.length,
+        msgs: c.msgs.slice(-5).map((m) => ({
+          from: String(m.from || m.sender || '?'),
+          text: String(m.message || (m.payload && m.payload.message) || '').slice(0, 80)
+        }))
+      })));
+      if (lastRenderSnapshots.channels === snapshotKey) return;
+      lastRenderSnapshots.channels = snapshotKey;
 
       const frag = document.createDocumentFragment();
       chansWithMsgs.forEach((c) => {
@@ -608,6 +892,7 @@
       el.replaceChildren(frag);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      lastRenderSnapshots.channels = null;
       el.replaceChildren(createErrorState('Cannot load channels', 'intercom daemon start'));
     }
   }
@@ -624,9 +909,23 @@
       const dlq = await res.json();
 
       if (!Array.isArray(dlq) || dlq.length === 0) {
+        if (lastRenderSnapshots.dlq === '__EMPTY__') return;
+        lastRenderSnapshots.dlq = '__EMPTY__';
         el.replaceChildren(createEl('div', 'dlq-clean', '✓ Clean — no failed messages'));
         return;
       }
+
+      const snapshotKey = JSON.stringify({
+        length: dlq.length,
+        items: dlq.slice(0, 5).map((d) => ({
+          target: String(d.to || d.recipient || '?'),
+          message: String(d.message || '').slice(0, 60),
+          enqueuedAt: d.enqueuedAt || '',
+          failureReason: String(d.failureReason || 'Unknown')
+        }))
+      });
+      if (lastRenderSnapshots.dlq === snapshotKey) return;
+      lastRenderSnapshots.dlq = snapshotKey;
 
       const frag = document.createDocumentFragment();
       dlq.slice(0, 5).forEach((d) => {
@@ -649,6 +948,7 @@
       el.replaceChildren(frag);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      lastRenderSnapshots.dlq = null;
       el.replaceChildren(createEl('div', 'muted-note', 'DLQ unavailable'));
     }
   }
@@ -787,6 +1087,72 @@
     });
   }
 
+  function setTokenPanelOpen(isOpen) {
+    const panel = document.getElementById('token-panel');
+    const toggleBtn = document.getElementById('btn-token-toggle');
+    if (!panel || !toggleBtn) return;
+    panel.classList.toggle('hidden', !isOpen);
+    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen) {
+      const input = document.getElementById('token-input');
+      if (input) {
+        input.placeholder = getAuthToken()
+          ? 'Token configured (paste to replace)...'
+          : 'Paste daemon Bearer token...';
+        if (typeof input.focus === 'function') input.focus();
+      }
+    }
+  }
+
+  function setAuthToken(rawToken) {
+    const token = String(rawToken == null ? '' : rawToken).trim();
+    if (!token) {
+      showToast('Enter a Bearer token', true);
+      const input = document.getElementById('token-input');
+      if (input && typeof input.focus === 'function') input.focus();
+      return false;
+    }
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem('intercom_api_token', token);
+      }
+      if (typeof window !== 'undefined' && typeof window.INTERCOM_API_TOKEN === 'string') {
+        window.INTERCOM_API_TOKEN = token;
+      }
+    } catch {}
+    const input = document.getElementById('token-input');
+    if (input) input.value = '';
+    setTokenPanelOpen(false);
+    setTokenToggleAttention(false);
+    sseAttempt = 0;
+    sseAuthRequired = false;
+    setConnBadge('badge-offline', '● Connecting...');
+    announceStatus('Token saved. Connecting to daemon.');
+    showToast('Token saved — connecting...');
+    connectSSE();
+    refreshAll();
+    return true;
+  }
+
+  function clearAuthToken() {
+    disconnectSSE();
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.removeItem('intercom_api_token');
+      }
+      if (typeof window !== 'undefined' && typeof window.INTERCOM_API_TOKEN === 'string') {
+        window.INTERCOM_API_TOKEN = '';
+      }
+    } catch {}
+    const input = document.getElementById('token-input');
+    if (input) input.value = '';
+    sseAuthRequired = true;
+    setConnBadge('badge-warn', '● Auth Required');
+    setTokenToggleAttention(true);
+    announceStatus('Token cleared. Authentication required.');
+    showToast('Token cleared');
+  }
+
   async function markAllRead() {
     if (!selectedAgent) return;
     try {
@@ -798,7 +1164,7 @@
         const e = await r.json().catch(() => ({}));
         throw new Error(e.error || r.status);
       }
-      await loadMessages(selectedAgent);
+      await Promise.all([loadPeersDirect(), loadMessages(selectedAgent)]);
       showToast(`Inbox for ${selectedAgent.toUpperCase()} marked read`);
     } catch (e) {
       showToast(`Mark read failed: ${e.message}`, true);
@@ -868,10 +1234,50 @@
     if (urlDisplay) urlDisplay.textContent = BASE;
 
     const btnRefreshAll = document.getElementById('btn-refresh-all');
-    if (btnRefreshAll) btnRefreshAll.addEventListener('click', refreshAll);
+    if (btnRefreshAll) {
+      btnRefreshAll.addEventListener('click', () => {
+        if (sseAuthRequired || !sseController) {
+          sseAttempt = 0;
+          sseAuthRequired = false;
+          connectSSE();
+        }
+        refreshAll();
+      });
+    }
+
+    const btnTokenToggle = document.getElementById('btn-token-toggle');
+    const tokenPanel = document.getElementById('token-panel');
+    if (btnTokenToggle && tokenPanel) {
+      btnTokenToggle.addEventListener('click', () => {
+        const isCurrentlyHidden = tokenPanel.classList.contains('hidden');
+        setTokenPanelOpen(isCurrentlyHidden);
+      });
+      tokenPanel.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const input = document.getElementById('token-input');
+        setAuthToken(input ? input.value : '');
+      });
+      tokenPanel.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          setTokenPanelOpen(false);
+          if (typeof btnTokenToggle.focus === 'function') btnTokenToggle.focus();
+        }
+      });
+    }
+
+    const btnTokenClear = document.getElementById('btn-token-clear');
+    if (btnTokenClear) btnTokenClear.addEventListener('click', clearAuthToken);
 
     const btnOpenSend = document.getElementById('btn-open-send');
     if (btnOpenSend) btnOpenSend.addEventListener('click', openSendModal);
+
+    const btnRefreshInbox = document.getElementById('refresh-inbox-btn');
+    if (btnRefreshInbox) {
+      btnRefreshInbox.addEventListener('click', () => {
+        if (!selectedAgent) return;
+        loadMessages(selectedAgent, { showLoading: true, announce: true });
+      });
+    }
 
     const btnClearInbox = document.getElementById('clear-btn');
     if (btnClearInbox) btnClearInbox.addEventListener('click', clearSelectedInbox);
@@ -964,6 +1370,20 @@
     normalizePeers,
     normalizeInboxMessage,
     normalizeEventPayload,
+    createSseParser,
+    parseRetryAfterMs,
+    connectSSE,
+    disconnectSSE,
+    setAuthToken,
+    clearAuthToken,
+    loadPeersDirect,
+    loadMessages,
+    loadChannels,
+    loadDLQ,
+    renderHealth,
+    renderAgents,
+    markAllRead,
+    refreshAll,
     ALLOWED_STATUSES: Array.from(ALLOWED_STATUSES),
     openSendModal,
     switchTab,
@@ -972,6 +1392,10 @@
 
   function boot() {
     bindEventListeners();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', disconnectSSE);
+      window.addEventListener('pagehide', disconnectSSE);
+    }
     connectSSE();
     refreshAll();
     renderActivity();
