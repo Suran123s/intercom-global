@@ -9,6 +9,7 @@ const {
   writeMessageSync,
   readInbox,
   readInboxAsync,
+  listActiveMailboxes,
   validateAgentName,
   safeMkdirSync,
   safeWriteFileSync,
@@ -54,6 +55,7 @@ class IntercomDaemon {
     this.host = '127.0.0.1'; // Invariant: Local loopback only!
     this.server = null;
     this.sseClients = new Map(); // agentName -> Set<http.ServerResponse>
+    this.observerClients = new Set(); // Observer-only SSE streams (do not drain inboxes or appear in connectedPeers)
     this.pidFile = getDefaultPidPath();
     this.heartbeatTimer = null;
     this._explicitAuthToken = options.authToken || null;
@@ -141,6 +143,17 @@ class IntercomDaemon {
     }
     this.sseClients.clear();
 
+    for (const res of this.observerClients) {
+      try {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write('event: shutdown\ndata: {"status": "DAEMON_SHUTDOWN"}\n\n');
+          res.end();
+        }
+      } catch {}
+      try { res.destroy(); } catch {}
+    }
+    this.observerClients.clear();
+
     if (this.server) {
       try {
         if (typeof this.server.closeAllConnections === 'function') {
@@ -187,6 +200,32 @@ class IntercomDaemon {
     }
   }
 
+  _writeObserverPacket(clientRes, packet) {
+    if (!clientRes || clientRes.destroyed || clientRes.writableEnded) {
+      this.observerClients.delete(clientRes);
+      return false;
+    }
+    try {
+      const ok = clientRes.write(packet);
+      if (!ok && clientRes.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+        this.observerClients.delete(clientRes);
+        try { clientRes.destroy(); } catch {}
+        return false;
+      }
+      return true;
+    } catch {
+      this.observerClients.delete(clientRes);
+      try { clientRes.destroy(); } catch {}
+      return false;
+    }
+  }
+
+  _notifyObservers(packet) {
+    for (const clientRes of Array.from(this.observerClients)) {
+      this._writeObserverPacket(clientRes, packet);
+    }
+  }
+
   broadcastEvent(type, payload) {
     const data = JSON.stringify({ type, timestamp: new Date().toISOString(), payload });
     const packet = `event: ${type}\ndata: ${data}\n\n`;
@@ -195,6 +234,7 @@ class IntercomDaemon {
         this._writeSsePacket(agent, clientRes, packet);
       }
     }
+    this._notifyObservers(packet);
   }
 
   /**
@@ -215,14 +255,15 @@ class IntercomDaemon {
       }),
       getPeers: async () => ({
         connectedPeers: Array.from(this.sseClients.keys()),
-        registeredAgents: await listActiveAgents()
+        registeredAgents: await listActiveAgents(),
+        mailboxes: await listActiveMailboxes()
       }),
       handleSend: (body) => this.handleSend(body),
       handleSseConnect: (rq, rs, parsedUrl) => {
         const agentName = parsedUrl.searchParams ? parsedUrl.searchParams.get('agent') : null;
-        if (!agentName) {
-          sendError(rs, 'Query parameter "agent" is required', 400);
-          return;
+        const mode = parsedUrl.searchParams ? parsedUrl.searchParams.get('mode') : null;
+        if (!agentName || mode === 'observer') {
+          return this.handleObserverSseConnect(rq, rs);
         }
         return this.handleSseConnect(agentName, rq, rs);
       },
@@ -257,6 +298,7 @@ class IntercomDaemon {
           deliveredCount > 0 ? 'delivered_fast_path' : 'delivered_safe_path',
           Math.max(0.01, performance.now() - startMs)
         );
+        this._notifyObservers(packet);
         return {
           id: envelope.id,
           from,
@@ -306,15 +348,16 @@ class IntercomDaemon {
 
     // Fast-Path: In-memory live delivery only after durable persistence succeeds
     const clientSet = this.sseClients.get(recipient);
+    const ssePacket = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
     let deliveredCount = 0;
     if (clientSet && clientSet.size > 0) {
-      const ssePacket = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
       for (const clientRes of Array.from(clientSet)) {
         if (this._writeSsePacket(recipient, clientRes, ssePacket)) {
           deliveredCount++;
         }
       }
     }
+    this._notifyObservers(ssePacket);
 
     const latencyMs = Math.max(0.01, performance.now() - startMs);
 
@@ -337,6 +380,39 @@ class IntercomDaemon {
       path: writeResult && writeResult.path,
       envelope: envelope.toJSON()
     };
+  }
+
+  /**
+   * Handles observer SSE connection (no agent inbox draining; receives live mesh traffic)
+   */
+  handleObserverSseConnect(req, res) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+
+    this.observerClients.add(res);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.observerClients.delete(res);
+      req.removeListener('close', cleanup);
+      req.removeListener('error', cleanup);
+      res.removeListener('close', cleanup);
+      res.removeListener('error', cleanup);
+      try { if (!res.writableEnded) res.end(); } catch {}
+    };
+
+    req.on('close', cleanup);
+    req.on('error', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+
+    this._writeObserverPacket(res, `: connected observer at ${new Date().toISOString()}\n\n`);
   }
 
   /**
@@ -452,6 +528,7 @@ class IntercomDaemon {
           this._writeSsePacket(agent, res, ping);
         }
       }
+      this._notifyObservers(ping);
     }, 15000);
     if (typeof this.heartbeatTimer.unref === 'function') {
       this.heartbeatTimer.unref();

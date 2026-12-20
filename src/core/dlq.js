@@ -111,6 +111,27 @@ function normalizeDlqRecord(record = {}, options = {}) {
   };
 }
 
+const VALID_MESSAGE_STATUSES = [
+  'QUEUED',
+  'PROCESSING',
+  'COMPLETED',
+  'ACKNOWLEDGED',
+  'FAILED',
+  'DLQ_FAILED'
+];
+const VALID_MESSAGE_STATUS_SET = new Set(VALID_MESSAGE_STATUSES);
+
+function validateMessageStatus(status) {
+  if (typeof status !== 'string' || !VALID_MESSAGE_STATUS_SET.has(status)) {
+    const err = new Error(
+      `Invalid status "${String(status)}". Allowed values: ${VALID_MESSAGE_STATUSES.join(', ')}`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  return status;
+}
+
 function getDlqFile() {
   return process.env.INTERCOM_DLQ_FILE || path.join(getMeshDir(), 'dlq.json');
 }
@@ -456,14 +477,15 @@ function deleteDlqMessage(id) {
  * @returns {object|null}
  */
 function updateMessageStatus(agentName, msgId, status, result = null) {
+  const validatedStatus = validateMessageStatus(status);
   const applyUpdate = (m) => {
     const next = {
       ...m,
-      status,
+      status: validatedStatus,
       statusUpdatedAt: new Date().toISOString()
     };
     if (result !== null) next.result = result;
-    if (status === 'COMPLETED' || status === 'ACKNOWLEDGED') {
+    if (validatedStatus === 'COMPLETED' || validatedStatus === 'ACKNOWLEDGED') {
       next.read = true;
       if (next.metadata && typeof next.metadata === 'object') {
         next.metadata = { ...next.metadata, read: true };
@@ -663,6 +685,8 @@ async function retryWithBackoff(taskFn, maxAttempts = 3, initialDelayMs = 1000) 
 }
 
 module.exports = {
+  VALID_MESSAGE_STATUSES,
+  validateMessageStatus,
   getDlq,
   getDlqAsync,
   enqueueDlq,
