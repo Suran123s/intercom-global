@@ -539,7 +539,7 @@ test('Dashboard fetch SSE client authenticates with Bearer header, stops retry o
 });
 
 test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildren on unchanged polls', async (t) => {
-  withIsolatedMeshEnv(t, 'intercom-dashboard-dom-');
+  const iso = withIsolatedMeshEnv(t, 'intercom-dashboard-dom-');
   const daemon = new IntercomDaemon({ port: 0 });
   await daemon.start();
   const baseUrl = `http://127.0.0.1:${daemon.port}`;
@@ -634,6 +634,21 @@ test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildre
   await harness.api.loadDLQ();
   assert.equal(dlqEl._replaceChildrenCount, dlqWrites1, 'Identical DLQ poll must skip replaceChildren');
 
+  // Send a second message so hermes has 2 unread v2 envelopes before Mark All Read
+  await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Second unread message before mark read' })
+  });
+  await harness.api.loadMessages('hermes');
+  const msgWritesBeforeRead = msgEl._replaceChildrenCount;
+
+  const peersBeforeRead = await fetch(`${baseUrl}/api/intercom/peers`, { headers: authHeaders }).then((r) => r.json());
+  const hermesBeforeRead = (peersBeforeRead.mailboxes || []).find((m) => m.name === 'hermes');
+  assert.ok(hermesBeforeRead, 'Expected hermes mailbox in /api/intercom/peers');
+  assert.equal(hermesBeforeRead.total, 2);
+  assert.equal(hermesBeforeRead.unread, 2);
+
   // markAllRead sends POST /api/intercom/inbox/read AND refreshes peers + messages
   requests.length = 0;
   await harness.api.markAllRead();
@@ -641,22 +656,87 @@ test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildre
   assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/api/intercom/peers')), 'markAllRead must refresh peers to clear sidebar unread badges');
   assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/api/intercom/inbox?agent=hermes')));
 
-  // Sending a new message invalidates snapshot and re-renders #message-list
+  // Verify GET /api/intercom/inbox now reports read: true on all envelopes
+  const inboxAfterRead = await fetch(`${baseUrl}/api/intercom/inbox?agent=hermes`, { headers: authHeaders }).then((r) => r.json());
+  assert.equal(inboxAfterRead.length, 2);
+  assert.ok(inboxAfterRead.every((m) => m.read === true), 'All messages must be marked read: true after Mark All Read');
+
+  // Verify GET /api/intercom/peers now reports total: 2, unread: 0
+  const peersAfterRead = await fetch(`${baseUrl}/api/intercom/peers`, { headers: authHeaders }).then((r) => r.json());
+  const hermesAfterRead = (peersAfterRead.mailboxes || []).find((m) => m.name === 'hermes');
+  assert.equal(hermesAfterRead.total, 2, 'Mark All Read must preserve total message count');
+  assert.equal(hermesAfterRead.unread, 0, 'Mark All Read must clear unread count to 0');
+
+  // Verify second POST /api/intercom/inbox/read is idempotent (count: 0) and does not rewrite already-read files
+  const hermesInboxDir = path.join(iso.meshDir, 'inbox', 'hermes');
+  const mtimesBeforeSecondRead = new Map(
+    fs.readdirSync(hermesInboxDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => [f, fs.statSync(path.join(hermesInboxDir, f)).mtimeMs])
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  const secondMarkRes = await fetch(`${baseUrl}/api/intercom/inbox/read`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent: 'hermes' })
+  });
+  assert.equal(secondMarkRes.status, 200);
+  const secondMarkBody = await secondMarkRes.json();
+  assert.equal(secondMarkBody.agent, 'hermes');
+  assert.equal(secondMarkBody.count, 0, 'Second Mark All Read must be idempotent with count: 0');
+  for (const [f, prevMtime] of mtimesBeforeSecondRead.entries()) {
+    assert.equal(
+      fs.statSync(path.join(hermesInboxDir, f)).mtimeMs,
+      prevMtime,
+      `Already-read envelope ${f} must not be rewritten on repeated Mark All Read`
+    );
+  }
+
+  // Verify invalid agent name returns HTTP 400 on POST /api/intercom/inbox/read
+  const invalidMarkRes = await fetch(`${baseUrl}/api/intercom/inbox/read`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent: '../escape' })
+  });
+  assert.equal(invalidMarkRes.status, 400, 'Invalid agent name on POST /api/intercom/inbox/read must return HTTP 400');
+
+  const msgWritesAfterRead = msgEl._replaceChildrenCount;
+  assert.equal(msgWritesAfterRead, msgWritesBeforeRead + 1, 'markAllRead must re-render message list when read state flips to true');
+
+  // Sending a third message increments unread to 1 (total: 3), invalidates snapshot, and re-renders #message-list
   await fetch(`${baseUrl}/api/intercom/send`, {
     method: 'POST',
     headers: { ...authHeaders, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Second message' })
+    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Third message after mark read' })
   });
+  const peersAfterThird = await fetch(`${baseUrl}/api/intercom/peers`, { headers: authHeaders }).then((r) => r.json());
+  const hermesAfterThird = (peersAfterThird.mailboxes || []).find((m) => m.name === 'hermes');
+  assert.equal(hermesAfterThird.total, 3);
+  assert.equal(hermesAfterThird.unread, 1, 'New message after Mark All Read must increment unread to 1');
+
+  // Verify direct POST /api/intercom/inbox/read returns exact count: 1 with normalized agent and read: true
+  const thirdMarkRes = await fetch(`${baseUrl}/api/intercom/inbox/read`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent: '  hermes  ' })
+  });
+  assert.equal(thirdMarkRes.status, 200);
+  const thirdMarkBody = await thirdMarkRes.json();
+  assert.equal(thirdMarkBody.agent, 'hermes');
+  assert.equal(thirdMarkBody.count, 1);
+  assert.equal(thirdMarkBody.messages.length, 1);
+  assert.equal(thirdMarkBody.messages[0].read, true);
+
   await harness.api.loadMessages('hermes');
-  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 1, 'Message list must re-render when inbox data changes');
+  assert.equal(msgEl._replaceChildrenCount, msgWritesAfterRead + 1, 'Message list must re-render when inbox data changes');
 
   // Error recovery: failed poll resets snapshot so next healthy poll replaces error banner
   const origFetch = harness.sandbox.fetch;
   harness.sandbox.fetch = async () => ({ ok: false, status: 503 });
   await harness.api.loadMessages('hermes');
-  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 2);
+  assert.equal(msgEl._replaceChildrenCount, msgWritesAfterRead + 2);
   harness.sandbox.fetch = origFetch;
   await harness.api.loadMessages('hermes');
-  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 3, 'Healthy poll after error must replace error banner');
+  assert.equal(msgEl._replaceChildrenCount, msgWritesAfterRead + 3, 'Healthy poll after error must replace error banner');
 });
 

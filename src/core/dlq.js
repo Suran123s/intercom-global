@@ -645,7 +645,51 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
 }
 
 /**
- * Asynchronously looks up message status across the recipient's inbox and DLQ.
+ * Asynchronously looks up a message in the DLQ poison-pill directory without blocking the event loop.
+ */
+async function getPoisonedDlqMessageAsync(msgId) {
+  if (!msgId) return null;
+  const poisonDir = getPoisonDir();
+  try {
+    await fs.promises.lstat(poisonDir);
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+
+  const safeId = sanitizeAgentName(String(msgId));
+  const directFile = path.join(poisonDir, `${safeId}.json`);
+  try {
+    const raw = await retryNtfsOperation(() => safeReadFile(directFile, 'utf8', { baseDir: poisonDir }));
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+
+  try {
+    const files = await retryNtfsOperation(() => fs.promises.readdir(poisonDir));
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.startsWith('.')) continue;
+      const fullPath = path.join(poisonDir, f);
+      try {
+        const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: poisonDir }));
+        const parsed = JSON.parse(raw);
+        if (parsed && String(parsed.id) === String(msgId)) {
+          return parsed;
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+
+  return null;
+}
+
+/**
+ * Asynchronously looks up message status across the recipient's inbox, DLQ, and poison-pill DLQ.
  */
 async function getMessageStatusAsync(agentName, msgId) {
   const inbox = await readInboxAsync(agentName);
@@ -665,6 +709,9 @@ async function getMessageStatusAsync(agentName, msgId) {
   const dlq = await getDlqAsync();
   const inDlq = dlq.find(m => String(m.id) === String(msgId));
   if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
+
+  const poisonItem = await getPoisonedDlqMessageAsync(msgId);
+  if (poisonItem) return { ...poisonItem, status: 'DLQ_POISONED' };
 
   return null;
 }
@@ -708,6 +755,7 @@ module.exports = {
   updateMessageStatusAsync,
   getMessageStatus,
   getMessageStatusAsync,
+  getPoisonedDlqMessageAsync,
   retryWithBackoff,
   getDlqFile,
   getDlqDir,

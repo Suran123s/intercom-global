@@ -2815,12 +2815,39 @@ async function listActiveMailboxes(options = {}) {
         const batchResults = await Promise.all(
           batch.map(async (entry) => {
             try {
-              const files = await fs.promises.readdir(path.join(inboxBase, entry.name));
+              const inboxDir = path.join(inboxBase, entry.name);
+              await assertNoSymlinkPath(inboxDir, meshDir);
+              const files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
               let msgCount = 0;
+              let unreadCount = 0;
               for (const f of files) {
-                if (/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) msgCount++;
+                if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+                const fullPath = path.join(inboxDir, f);
+                try {
+                  await assertNoSymlinkPath(fullPath, meshDir);
+                  const fileStat = await fs.promises.lstat(fullPath);
+                  msgCount++;
+                  const cached = fileEnvelopeCache.get(fullPath);
+                  if (cached && cached.mtimeMs === fileStat.mtimeMs) {
+                    const env = cached.envelope;
+                    const isRead = Boolean(env && (env.read === true || (env.metadata && env.metadata.read === true)));
+                    if (!isRead) unreadCount++;
+                  } else {
+                    const content = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+                    const parsed = JSON.parse(content);
+                    const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+                    fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+                    if (!env.read) unreadCount++;
+                  }
+                } catch (fileErr) {
+                  if (fileErr instanceof SecurityError) throw fileErr;
+                  if (!fileErr || fileErr.code !== 'ENOENT') {
+                    // File exists but could not be parsed; count conservatively as unread if already counted
+                    unreadCount++;
+                  }
+                }
               }
-              return { name: entry.name, total: msgCount, unread: msgCount };
+              return { name: entry.name, total: msgCount, unread: unreadCount };
             } catch {
               return null;
             }
@@ -3049,30 +3076,139 @@ function checkAndMarkRead(agentName) {
   }
 }
 
-async function checkAndMarkReadAsync(agentName) {
-  const clean = sanitizeName(agentName);
-  const file = getInboxFile(clean);
-  try {
-    await fs.promises.access(file);
-  } catch {
-    return [];
+async function checkAndMarkReadAsync(agentName, options = {}) {
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const markedMessages = [];
+  const seenIds = new Set();
+  const nowIso = new Date().toISOString();
+
+  // 1. Mark unread v2 discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
+  let cleanDiscrete = null;
+  if (typeof agentName === 'string' && !agentName.includes('#')) {
+    cleanDiscrete = validateAgentName(agentName);
   }
 
-  return withLock(`legacy_${clean}`, async () => {
+  if (cleanDiscrete) {
+    const inboxDir = path.join(meshDir, 'inbox', cleanDiscrete);
+    await assertNoSymlinkPath(inboxDir, meshDir);
+    let inboxDirExists = false;
     try {
-      const raw = await retryNtfsOperation(() => fs.promises.readFile(file, 'utf8'));
-      const list = JSON.parse(raw);
-      if (!Array.isArray(list)) return [];
-      const unread = list.filter(m => !m.read);
-      if (unread.length > 0) {
-        list.forEach(m => (m.read = true));
-        await atomicWriteFile(file, JSON.stringify(list, null, 2));
-      }
-      return unread;
-    } catch {
-      return [];
+      const dirStat = await fs.promises.lstat(inboxDir);
+      inboxDirExists = dirStat.isDirectory();
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
     }
-  }, { ttlMs: 3000, timeoutMs: 10000 });
+
+    if (inboxDirExists) {
+      const discreteMarked = await withLock(cleanDiscrete, async () => {
+        await assertNoSymlinkPath(inboxDir, meshDir);
+        let files;
+        try {
+          files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+          return [];
+        }
+
+        const parsedFiles = [];
+        for (const f of files) {
+          if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+          const sepIdx = f.indexOf('_');
+          parsedFiles.push({
+            file: f,
+            ts: parseInt(f.slice(0, sepIdx), 10) || 0,
+            idPart: f.slice(sepIdx + 1, -5)
+          });
+        }
+
+        parsedFiles.sort((a, b) => {
+          if (a.ts !== b.ts) return a.ts - b.ts;
+          return a.idPart.localeCompare(b.idPart);
+        });
+
+        const updatedList = [];
+        for (const item of parsedFiles) {
+          const fullPath = path.join(inboxDir, item.file);
+          try {
+            await assertNoSymlinkPath(fullPath, meshDir);
+            const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') continue;
+            const alreadyRead = parsed.read === true || (parsed.metadata && parsed.metadata.read === true);
+            if (alreadyRead) continue;
+
+            const updated = {
+              ...parsed,
+              read: true,
+              readAt: parsed.readAt || nowIso
+            };
+            if (updated.metadata && typeof updated.metadata === 'object' && !Array.isArray(updated.metadata)) {
+              updated.metadata = { ...updated.metadata, read: true };
+            }
+
+            await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
+            invalidateInboxCache(inboxDir, fullPath);
+            updatedList.push(updated);
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
+        }
+        return updatedList;
+      }, { meshDir, ttlMs: 5000, timeoutMs: 10000 });
+
+      for (const msg of discreteMarked) {
+        if (msg && msg.id) seenIds.add(String(msg.id));
+        markedMessages.push(msg);
+      }
+    }
+  }
+
+  // 2. Preserve legacy monolithic <meshDir>/<agent>.json support
+  const cleanLegacy = sanitizeName(agentName);
+  const legacyFile = getInboxFile(cleanLegacy, meshDir);
+  let legacyExists = false;
+  try {
+    await assertNoSymlinkPath(legacyFile, meshDir);
+    await fs.promises.lstat(legacyFile);
+    legacyExists = true;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+
+  if (legacyExists) {
+    const legacyMarked = await withLock(`legacy_${cleanLegacy}`, async () => {
+      try {
+        await assertNoSymlinkPath(legacyFile, meshDir);
+        const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list)) return [];
+        const unread = [];
+        let mutated = false;
+        for (const m of list) {
+          if (m && !m.read) {
+            m.read = true;
+            if (!m.readAt) m.readAt = nowIso;
+            unread.push(m);
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir });
+        }
+        return unread;
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        return [];
+      }
+    }, { meshDir, ttlMs: 3000, timeoutMs: 10000 });
+
+    for (const msg of legacyMarked) {
+      if (msg && msg.id && seenIds.has(String(msg.id))) continue;
+      markedMessages.push(msg);
+    }
+  }
+
+  return markedMessages;
 }
 
 function sendChannelMessage(channelName, from, message, options = {}) {
