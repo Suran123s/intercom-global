@@ -41,7 +41,7 @@ test('Antigravity ackMessage records tombstone, cleans workspace mirror, and pre
     type: 'task_dispatch',
     payload: { message: 'do not resurrect me' }
   });
-  await writeMessage('antigravity', env, { meshDir });
+  await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: true });
 
   // Verify mirror exists in workspace
   const beforeGlobal = fs.readdirSync(globalDir).filter(f => f.endsWith('.json'));

@@ -13,6 +13,7 @@ const {
   updateDiscreteEnvelopeSync,
   getInboxFile,
   withLockSync,
+  sanitizeAgentName,
   validateAgentName,
   resolveSafePath,
   sanitizeName,

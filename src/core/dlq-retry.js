@@ -95,10 +95,10 @@ class DlqRetryDaemon {
     this.isProcessing = false;
 
     if (!fs.existsSync(this.dlqDir)) {
-      try { safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
+      try { safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
     if (!fs.existsSync(this.poisonDir)) {
-      try { safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
+      try { safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
 
     this.stats = {
@@ -130,7 +130,7 @@ class DlqRetryDaemon {
 
     return withLockSync('dlq_storage', () => {
       if (!fs.existsSync(this.dlqDir)) {
-        safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
+        safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir });
       }
 
       const reason = record.lastError || record.failureReason || 'UNKNOWN_ERROR';
@@ -158,12 +158,12 @@ class DlqRetryDaemon {
 
   async _moveToPoison(filePath, file) {
     try {
-      safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
+      safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir });
     } catch (err) {
       if (err instanceof SecurityError) throw err;
     }
     const poisonPath = resolveSafePath(this.poisonDir, file);
-    await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.meshDir }));
+    await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.dlqDir }));
   }
 
   async processDlqOnce(deliveryFn = null) {
