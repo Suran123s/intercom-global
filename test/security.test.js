@@ -578,7 +578,6 @@ print("PY_SECURITY_OK")
   assert.ok(out.includes('PY_SECURITY_OK'));
 });
 
-=======
 test('live-mesh-dashboard.html enforces CSP meta tag, external JS, zero inline onclick, and WCAG landmarks', () => {
   const htmlPath = path.join(__dirname, '..', 'examples', 'live-mesh-dashboard.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
