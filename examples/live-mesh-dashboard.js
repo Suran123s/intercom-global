@@ -757,6 +757,36 @@
     }
   }
 
+  function getAuthToken() {
+    if (typeof window !== 'undefined' && typeof window.INTERCOM_API_TOKEN === 'string' && window.INTERCOM_API_TOKEN) {
+      return window.INTERCOM_API_TOKEN;
+    }
+    try {
+      const stored = window.sessionStorage && window.sessionStorage.getItem('intercom_api_token');
+      if (stored) return stored;
+    } catch {}
+    return '';
+  }
+
+  function getAuthHeaders(extra = {}) {
+    const token = getAuthToken();
+    const headers = { ...extra };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  function apiFetch(urlOrPath, opts = {}) {
+    const url = urlOrPath.startsWith('http') ? urlOrPath : `${BASE}${urlOrPath}`;
+    const hasBody = opts.body !== undefined && opts.body !== null;
+    const baseHeaders = hasBody ? { 'Content-Type': 'application/json' } : {};
+    return fetch(url, {
+      ...opts,
+      headers: getAuthHeaders({ ...baseHeaders, ...(opts.headers || {}) })
+    });
+  }
+
   async function markAllRead() {
     if (!selectedAgent) return;
     try {
