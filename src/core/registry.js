@@ -8,7 +8,11 @@ const {
   resolveSafePath,
   retryNtfsOperation,
   withLock,
-  atomicWriteFile
+  atomicWriteFile,
+  safeMkdirSync,
+  safeReadFile,
+  DIR_MODE,
+  SecurityError
 } = require('./mesh');
 
 const VALID_IDES = [
@@ -93,7 +97,7 @@ function getRegistryFilePath(agentName, meshDir = getMeshDir()) {
   const clean = validateAgentName(agentName);
   const regDir = path.join(meshDir, 'registry');
   if (!fs.existsSync(regDir)) {
-    fs.mkdirSync(regDir, { recursive: true });
+    safeMkdirSync(regDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
   }
   return resolveSafePath(regDir, `${clean}.json`);
 }
@@ -170,14 +174,16 @@ async function unregisterAgent(agentName, purge = false) {
 
     // Soft unregister: mark OFFLINE atomically
     try {
-      const raw = await retryNtfsOperation(() => fs.promises.readFile(filePath, 'utf8'));
+      const raw = await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir: meshDir }));
       const state = JSON.parse(raw);
       if (state && typeof state === 'object') {
         state.status = 'OFFLINE';
         state.lastHeartbeat = new Date().toISOString();
-        await atomicWriteFile(filePath, JSON.stringify(state, null, 2));
+        await atomicWriteFile(filePath, JSON.stringify(state, null, 2), { baseDir: meshDir });
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
     return true;
   }, { meshDir });
 }
@@ -195,10 +201,11 @@ async function getAgentState(agentName) {
 
   try {
     const content = await retryNtfsOperation(async () => {
-      return await fs.promises.readFile(filePath, 'utf8');
+      return await safeReadFile(filePath, 'utf8');
     });
     return JSON.parse(content);
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
     return null;
   }
 }
@@ -226,7 +233,7 @@ async function listActiveAgents(options = {}) {
       batch.map(async (f) => {
         const fullPath = path.join(regDir, f);
         try {
-          const content = await fs.promises.readFile(fullPath, 'utf8');
+          const content = await safeReadFile(fullPath, 'utf8');
           const card = JSON.parse(content);
           if (!card || card.status === 'OFFLINE') return null;
 
@@ -279,9 +286,11 @@ async function touchHeartbeat(agentName) {
     let card = null;
     if (fs.existsSync(filePath)) {
       try {
-        const content = await retryNtfsOperation(() => fs.promises.readFile(filePath, 'utf8'));
+        const content = await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir: meshDir }));
         card = JSON.parse(content);
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
 
     if (!card || typeof card !== 'object') {

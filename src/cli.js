@@ -692,6 +692,11 @@ async function run(rawArgv = process.argv.slice(2)) {
       }
 
       case 'tui': {
+        if (!process.stdout.isTTY || !process.stdin.isTTY) {
+          console.error('Error: intercom tui requires an interactive TTY (stdin and stdout must be a terminal).');
+          process.exitCode = 1;
+          return;
+        }
         require('../bin/intercom-tui');
         break;
       }

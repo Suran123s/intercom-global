@@ -1,7 +1,44 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
 const path = require('path');
-const { getInboxFile, getChannelFile, sanitizeName, readInbox } = require('../src/core/mesh');
+const { execFileSync } = require('child_process');
+const {
+  getInboxFile,
+  getChannelFile,
+  sanitizeName,
+  readInbox,
+  readInboxSync,
+  writeMessage,
+  writeMessageSync,
+  writeMessagesBatch,
+  writeMessagesBatchSync,
+  acquireLock,
+  acquireLockSync,
+  releaseLock,
+  releaseLockSync,
+  resolveSafePath,
+  sanitizeWindowsPath,
+  HandoffCoordinator,
+  SecurityError,
+  safeReadFile,
+  safeWriteFile,
+  safeRename,
+  safeMkdir
+} = require('../src/core/mesh');
+const { MessageEnvelope } = require('../src/core/message');
+const { registerAgent } = require('../src/core/registry');
+const { enqueueDlq, getDlqMessage, deleteDlqMessage } = require('../src/core/dlq');
+const { SessionLedgerSync } = require('../src/core/session-sync');
+const { recordSubagentUse } = require('../src/core/governance');
+const { Interrupter } = require('../src/core/interrupter');
+const { IntercomDaemon } = require('../src/core/daemon');
+const {
+  getAntigravityConfig,
+  routeMessageToAntigravity
+} = require('../src/bridges/antigravity-bridge');
 const { PiIntercomClient } = require('../src/bridges/pi-intercom');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
@@ -52,3 +89,489 @@ test('PiIntercomClient sanitizes agent name and incoming message sender name', (
   assert.strictEqual(inbox[0].from, 'pi:attacker');
   assert.strictEqual(inbox[0].message, 'test payload');
 });
+
+// ============================================================================
+// Solution 1: Directory CAS Lock Hardening & Fenced Reclamation
+// ============================================================================
+
+test('CAS Lock: cas_corrupt_meta_reclaim reclaims 0-byte and truncated metadata.json in async & sync paths', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-lock-corrupt-');
+  const locksDir = path.join(meshDir, 'locks');
+  fs.mkdirSync(locksDir, { recursive: true });
+
+  // 1. Async path with 0-byte metadata.json
+  const asyncLockDir = path.join(locksDir, 'corrupt_async.lock');
+  fs.mkdirSync(asyncLockDir);
+  fs.writeFileSync(path.join(asyncLockDir, 'metadata.json'), '', 'utf8');
+  const pastTime = new Date(Date.now() - 2000);
+  fs.utimesSync(asyncLockDir, pastTime, pastTime);
+
+  const handleAsync = await acquireLock('corrupt_async', 300, { timeoutMs: 2500, meshDir });
+  assert.ok(handleAsync && handleAsync.token);
+  await releaseLock(handleAsync);
+  assert.strictEqual(fs.existsSync(asyncLockDir), false);
+
+  // 2. Sync path with truncated JSON metadata.json
+  const syncLockDir = path.join(locksDir, 'corrupt_sync.lock');
+  fs.mkdirSync(syncLockDir);
+  fs.writeFileSync(path.join(syncLockDir, 'metadata.json'), '{"ownerPid":123,"created', 'utf8');
+  fs.utimesSync(syncLockDir, pastTime, pastTime);
+
+  const handleSync = acquireLockSync('corrupt_sync', 300, { timeoutMs: 2500, meshDir });
+  assert.ok(handleSync && handleSync.token);
+  releaseLockSync(handleSync);
+  assert.strictEqual(fs.existsSync(syncLockDir), false);
+});
+
+test('CAS Lock: late releaseLock and releaseLockSync fail closed on ENOENT, corrupt metadata, and token mismatch', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-lock-failclosed-');
+  const locksDir = path.join(meshDir, 'locks');
+  fs.mkdirSync(locksDir, { recursive: true });
+
+  // Simulate a newly created lock directory where new holder has not yet written metadata.json
+  const activeLockDir = path.join(locksDir, 'shared_res.lock');
+  fs.mkdirSync(activeLockDir);
+
+  const staleHandle = {
+    lockDir: activeLockDir,
+    resourceName: 'shared_res',
+    token: 'expired-holder-token',
+    ownerPid: process.pid
+  };
+
+  // Neither async nor sync late release may delete a lock directory missing metadata.json (ENOENT)
+  await releaseLock(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Async late release must not delete lock dir on ENOENT');
+  releaseLockSync(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Sync late release must not delete lock dir on ENOENT');
+
+  // Corrupt metadata.json -> must also fail closed
+  fs.writeFileSync(path.join(activeLockDir, 'metadata.json'), '{broken', 'utf8');
+  await releaseLock(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Async late release must not delete lock dir on corrupt metadata');
+  releaseLockSync(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Sync late release must not delete lock dir on corrupt metadata');
+
+  // Missing token in metadata.json -> must also fail closed
+  fs.writeFileSync(path.join(activeLockDir, 'metadata.json'), JSON.stringify({ ownerPid: process.pid, createdAt: Date.now() }), 'utf8');
+  await releaseLock(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Async late release must not delete lock dir when meta.token is missing');
+  releaseLockSync(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Sync late release must not delete lock dir when meta.token is missing');
+
+  // Active lock owned by another token -> must also fail closed
+  fs.writeFileSync(path.join(activeLockDir, 'metadata.json'), JSON.stringify({
+    ownerPid: process.pid,
+    createdAt: Date.now(),
+    ttlMs: 5000,
+    resourceName: 'shared_res',
+    token: 'live-new-holder-token'
+  }), 'utf8');
+  await releaseLock(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Async late release must not delete active lock with different token');
+  releaseLockSync(staleHandle);
+  assert.strictEqual(fs.existsSync(activeLockDir), true, 'Sync late release must not delete active lock with different token');
+});
+
+test('CAS Lock: expired .reclaim guard directory does not deadlock stale lock recovery', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-lock-guard-ttl-');
+  const locksDir = path.join(meshDir, 'locks');
+  fs.mkdirSync(locksDir, { recursive: true });
+
+  const lockDir = path.join(locksDir, 'guarded_res.lock');
+  const guardDir = `${lockDir}.reclaim`;
+  fs.mkdirSync(lockDir);
+  fs.writeFileSync(path.join(lockDir, 'metadata.json'), JSON.stringify({
+    ownerPid: process.pid,
+    createdAt: Date.now() - 5000,
+    ttlMs: 300,
+    resourceName: 'guarded_res',
+    token: 'old-token'
+  }), 'utf8');
+
+  // Simulate crashed reclaimer leaving an expired .reclaim guard directory
+  fs.mkdirSync(guardDir);
+  const oldTime = new Date(Date.now() - 5000);
+  fs.utimesSync(guardDir, oldTime, oldTime);
+
+  const handle = await acquireLock('guarded_res', 2000, { timeoutMs: 2500, meshDir });
+  assert.ok(handle && handle.token && handle.token !== 'old-token');
+  await releaseLock(handle);
+  assert.strictEqual(fs.existsSync(lockDir), false);
+});
+
+// ============================================================================
+// Solution 2: Safe Filesystem Wrapper, POSIX Modes, Symlinks & Path Guards
+// ============================================================================
+
+test('Safe FS: enforces owner-only POSIX modes (0o700 dirs, 0o600 files) across core modules', async (t) => {
+  if (process.platform === 'win32') return;
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-modes-');
+
+  const msgRes = await writeMessage('alice', {
+    sender: 'bob',
+    recipient: 'alice',
+    payload: { message: 'private payload' }
+  }, { meshDir });
+  assert.strictEqual(fs.statSync(path.dirname(msgRes.path)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(msgRes.path).mode & 0o777, 0o600);
+
+  const lock = await acquireLock('mode_lock', 3000, { meshDir });
+  assert.strictEqual(fs.statSync(lock.lockDir).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(path.join(lock.lockDir, 'metadata.json')).mode & 0o777, 0o600);
+  await releaseLock(lock);
+
+  await registerAgent({ name: 'reg_agent', meshDir });
+  const regPath = path.join(meshDir, 'registry', 'reg_agent.json');
+  assert.strictEqual(fs.statSync(path.dirname(regPath)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(regPath).mode & 0o777, 0o600);
+
+  enqueueDlq({ id: 'dlq_mode_1', to: 'alice', from: 'bob', message: 'fail' }, 'EBUSY');
+  const dlqPath = path.join(meshDir, 'dlq', 'dlq_mode_1.json');
+  assert.strictEqual(fs.statSync(path.dirname(dlqPath)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(dlqPath).mode & 0o777, 0o600);
+
+  recordSubagentUse('gov_worker', 'SMALL');
+  const govPath = path.join(meshDir, 'registry', 'reuse-tracker.json');
+  assert.strictEqual(fs.statSync(govPath).mode & 0o777, 0o600);
+
+  const interrupter = new Interrupter({ meshDir });
+  await interrupter.interruptAgent('alice', 'pivot', { mode: 'mesh', skipHttp: true });
+  const flagPath = path.join(meshDir, 'interrupts', 'alice.flag');
+  assert.strictEqual(fs.statSync(path.dirname(flagPath)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(flagPath).mode & 0o777, 0o600);
+
+  const ledger = new SessionLedgerSync(meshDir);
+  ledger.recordSession({ sessionId: 'sess_mode_1', agent: 'alice' });
+  const sessPath = path.join(meshDir, 'sessions', 'sess_mode_1.json');
+  assert.strictEqual(fs.statSync(path.dirname(sessPath)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(sessPath).mode & 0o777, 0o600);
+
+  const daemon = new IntercomDaemon({ port: 49999 });
+  daemon.writePidFile();
+  const pidPath = path.join(meshDir, 'daemon.pid');
+  const portPidPath = path.join(meshDir, 'daemon.49999.pid');
+  assert.strictEqual(fs.statSync(pidPath).mode & 0o777, 0o600);
+  assert.strictEqual(fs.statSync(portPidPath).mode & 0o777, 0o600);
+  daemon.removePidFile();
+});
+
+test('Safe FS: rejects planted symlinks inside meshDir before read, write, rename, or mkdir', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-symlink-');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const outsideSecret = path.join(outsideDir, 'secret.json');
+  fs.writeFileSync(outsideSecret, JSON.stringify({ secret: 'do-not-touch' }), 'utf8');
+
+  const inboxBase = path.join(meshDir, 'inbox');
+  fs.mkdirSync(inboxBase, { recursive: true });
+
+  // 1. Planted directory symlink
+  const evilDirLink = path.join(inboxBase, 'evil_link');
+  fs.symlinkSync(outsideDir, evilDirLink, 'dir');
+
+  await assert.rejects(
+    async () => writeMessage('evil_link', { sender: 'a', recipient: 'evil_link', payload: { message: 'hi' } }, { meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  assert.throws(
+    () => readInboxSync('evil_link', { meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    async () => safeMkdir(path.join(evilDirLink, 'sub'), { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+
+  // 2. Planted file symlink
+  const normalDir = path.join(inboxBase, 'victim');
+  fs.mkdirSync(normalDir, { recursive: true });
+  const evilFileLink = path.join(normalDir, '1700000000000_link-id.json');
+  fs.symlinkSync(outsideSecret, evilFileLink, 'file');
+
+  await assert.rejects(
+    async () => safeReadFile(evilFileLink, 'utf8', { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    async () => safeWriteFile(evilFileLink, 'overwrite', { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  const srcFile = path.join(normalDir, 'src.json');
+  fs.writeFileSync(srcFile, '{}', 'utf8');
+  await assert.rejects(
+    async () => safeRename(srcFile, evilFileLink, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+
+  // Verify outside secret was never modified
+  assert.strictEqual(JSON.parse(fs.readFileSync(outsideSecret, 'utf8')).secret, 'do-not-touch');
+});
+
+test('Path Guards: resolveSafePath and sanitizeWindowsPath reject ".", DOS devices, and ASCII control chars', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-pathguard-');
+  const badInputs = [
+    '.',
+    ' . ',
+    'CON',
+    'PRN',
+    'AUX',
+    'NUL',
+    'COM1',
+    'LPT9',
+    'CONIN$',
+    'con.json',
+    'nul.txt',
+    'agent\x00name',
+    'agent\x07bell',
+    'agent\x1b[31m',
+    'agent\nnewline',
+    'agent\x7fdel'
+  ];
+
+  for (const input of badInputs) {
+    assert.throws(
+      () => resolveSafePath(meshDir, input),
+      (err) => err instanceof SecurityError,
+      `resolveSafePath must reject "${JSON.stringify(input)}"`
+    );
+    assert.throws(
+      () => sanitizeWindowsPath(meshDir, input),
+      (err) => err instanceof SecurityError,
+      `sanitizeWindowsPath must reject "${JSON.stringify(input)}"`
+    );
+  }
+});
+
+test('Strict ID validation: traversal IDs fail closed in locks, handoffs, DLQ, and session sync', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-strict-ids-');
+
+  // Seed existing records that silent prefix stripping would otherwise collide with
+  const existingDlq = enqueueDlq({ id: 'victim', to: 'alice', from: 'bob', message: 'original' }, 'EBUSY');
+  assert.strictEqual(existingDlq.message, 'original');
+
+  const ledger = new SessionLedgerSync(meshDir);
+  ledger.recordSession({ sessionId: 'victim', agent: 'alice', status: 'active' });
+
+  const coordinator = new HandoffCoordinator(meshDir);
+  const ticket = await coordinator.initiateHandoff('alice', 'bob', 'task-1');
+
+  // Locks fail closed
+  await assert.rejects(() => acquireLock('../victim', 1000, { meshDir }), (err) => err instanceof SecurityError);
+  assert.throws(() => acquireLockSync('../victim', 1000, { meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => acquireLock('CON', 1000, { meshDir }), (err) => err instanceof SecurityError);
+
+  // Handoffs fail closed
+  await assert.rejects(
+    () => coordinator.confirmHandoff(`../${ticket.handoffId}`, 'bob'),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => coordinator.rejectHandoff(`../${ticket.handoffId}`, 'bob', 'spoof'),
+    (err) => err instanceof SecurityError
+  );
+  assert.strictEqual(coordinator.getHandoff(ticket.handoffId).status, 'INITIATED');
+
+  // DLQ fails closed and leaves existing record untouched
+  assert.throws(
+    () => enqueueDlq({ id: '../victim', to: 'alice', from: 'evil', message: 'overwritten' }, 'attack'),
+    (err) => err instanceof SecurityError
+  );
+  assert.throws(() => getDlqMessage('../victim'), (err) => err instanceof SecurityError);
+  assert.throws(() => deleteDlqMessage('../victim'), (err) => err instanceof SecurityError);
+  assert.strictEqual(getDlqMessage('victim').message, 'original');
+
+  // Session sync fails closed and leaves existing record untouched
+  assert.throws(
+    () => ledger.recordSession({ sessionId: '../victim', agent: 'evil', status: 'hijacked' }),
+    (err) => err instanceof SecurityError
+  );
+  assert.throws(() => ledger.getSession('../victim'), (err) => err instanceof SecurityError);
+  assert.strictEqual(ledger.getSession('victim').agent, 'alice');
+});
+
+test('Antigravity workspace mirroring stays inside meshDir by default and only mirrors when explicitly opted in', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-ag-mirror-');
+  const prevCwd = process.cwd();
+  const prevFlag = process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+  delete process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+  process.chdir(root);
+  t.after(() => {
+    process.chdir(prevCwd);
+    if (prevFlag === undefined) delete process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+    else process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE = prevFlag;
+  });
+
+  const workspaceMirrorDir = path.join(root, '.agents', 'mesh', 'inbox', 'antigravity');
+
+  await writeMessage('antigravity', { sender: 'tester', payload: { message: 'isolated-only' } }, { meshDir });
+  writeMessageSync('antigravity', { sender: 'tester', payload: { message: 'isolated-sync' } }, { meshDir });
+  assert.strictEqual(fs.existsSync(workspaceMirrorDir), false, 'Default writes to antigravity must not mirror outside meshDir');
+
+  // Explicit opt-in enables mirroring
+  await writeMessage('antigravity', { sender: 'tester', payload: { message: 'opted-in' } }, {
+    meshDir,
+    mirrorAntigravityWorkspace: true
+  });
+  assert.strictEqual(fs.existsSync(workspaceMirrorDir), true, 'Opt-in flag should allow workspace mirroring');
+  const mirroredFiles = fs.readdirSync(workspaceMirrorDir).filter((f) => f.endsWith('.json'));
+  assert.strictEqual(mirroredFiles.length, 1);
+});
+
+// ============================================================================
+// Solution 3: Envelope ID Validation & Antigravity Bridge Boundaries
+// ============================================================================
+
+test('Envelope Validation: all four inbox writers reject traversal envelope.id, invalid epochMs, and duck-typed toJSON()', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-envelope-');
+
+  const badEnvelopeInstance = new MessageEnvelope({
+    id: '../../escaped',
+    sender: 'alice',
+    recipient: 'bob',
+    payload: { message: 'evil' }
+  });
+
+  const badDuckTyped = {
+    id: '../duck-escape',
+    epochMs: Date.now(),
+    sender: 'alice',
+    recipient: 'bob',
+    toJSON() {
+      return { id: this.id, epochMs: this.epochMs, sender: 'alice', recipient: 'bob', payload: { message: 'evil' } };
+    }
+  };
+
+  const badEpochDuckTyped = {
+    id: 'valid-id-123',
+    epochMs: -5,
+    toJSON() {
+      return { id: this.id, epochMs: this.epochMs, sender: 'alice', recipient: 'bob', payload: { message: 'evil' } };
+    }
+  };
+
+  const badDosInstance = new MessageEnvelope({
+    id: 'CON',
+    sender: 'alice',
+    recipient: 'bob',
+    payload: { message: 'evil' }
+  });
+
+  for (const bad of [badEnvelopeInstance, badDuckTyped, badEpochDuckTyped, badDosInstance]) {
+    await assert.rejects(() => writeMessage('bob', bad, { meshDir }), (err) => err instanceof SecurityError);
+    assert.throws(() => writeMessageSync('bob', bad, { meshDir }), (err) => err instanceof SecurityError);
+    await assert.rejects(() => writeMessagesBatch('bob', [bad], { meshDir }), (err) => err instanceof SecurityError);
+    assert.throws(() => writeMessagesBatchSync('bob', [bad], { meshDir }), (err) => err instanceof SecurityError);
+  }
+});
+
+test('Antigravity Bridge JS: rejects traversal messageData.id, omits plaintext csrfToken, and blocks SSRF', async (t) => {
+  const { root } = withIsolatedMeshEnv(t, 'intercom-sec-ag-bridge-');
+  const prevCwd = process.cwd();
+  process.chdir(root);
+  t.after(() => process.chdir(prevCwd));
+
+  // 1. Traversal messageData.id and invalid epochMs rejected
+  await assert.rejects(
+    () => routeMessageToAntigravity({ id: '../../evil', message: 'attack' }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => routeMessageToAntigravity({ id: 'CON', message: 'attack' }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => routeMessageToAntigravity({ id: 'valid_id', epochMs: -10, message: 'attack' }),
+    (err) => err instanceof SecurityError
+  );
+
+  // 2. Non-loopback SSRF and non-HTTP schemes rejected
+  const disallowedUrls = [
+    'file:///etc/passwd',
+    'ftp://127.0.0.1/secret',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://example.com/',
+    'http://[::ffff:169.254.169.254]/',
+    'http://127.999.0.1/'
+  ];
+  for (const badUrl of disallowedUrls) {
+    await assert.rejects(
+      () => getAntigravityConfig({ url: badUrl, forceRefresh: true }),
+      (err) => err instanceof SecurityError,
+      `getAntigravityConfig must reject disallowed URL: ${badUrl}`
+    );
+  }
+
+  // 3. Loopback HTTP server works and csrfToken is never persisted to mailbox files
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<script>window.__APP_CONFIG__ = {"csrfToken":"super-secret-live-token"};</script>');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const cfg = await getAntigravityConfig({ url: `http://127.0.0.1:${port}/`, forceRefresh: true });
+  assert.strictEqual(cfg.online, true);
+  assert.strictEqual(cfg.csrfToken, 'super-secret-live-token');
+
+  // Even if caller passes metadata.csrfToken, routeMessageToAntigravity strips plaintext csrfToken before writing
+  const receipt = await routeMessageToAntigravity({
+    id: 'safe_ag_msg_1',
+    sender: 'tester',
+    message: 'hello',
+    metadata: { csrfToken: 'should-not-persist', traceId: 't1' }
+  });
+  assert.strictEqual(receipt.success, true);
+  for (const filePath of receipt.dualMailboxes) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    assert.strictEqual(raw.includes('should-not-persist'), false, 'Plaintext csrfToken must not be written to disk');
+    const parsed = JSON.parse(raw);
+    assert.strictEqual(parsed.metadata.csrfToken, undefined);
+    assert.strictEqual(parsed.metadata.traceId, 't1');
+  }
+});
+
+test('Antigravity Bridge Python SDK: check_inbox rejects traversal/absolute agent_name and contains paths', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-ag-py-');
+  const sdkPath = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+
+  // Plant a valid message inside meshDir/inbox/valid_agent
+  const validInbox = path.join(meshDir, 'inbox', 'valid_agent');
+  fs.mkdirSync(validInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(validInbox, '1700000000000_msg1.json'),
+    JSON.stringify({ id: 'msg1', sender: 'tester', payload: { message: 'hello py' } }),
+    'utf8'
+  );
+
+  // Plant an outside secret JSON that traversal would try to read
+  fs.writeFileSync(path.join(root, 'outside.json'), JSON.stringify([{ id: 'secret', read: false, message: 'leak' }]), 'utf8');
+
+  const pyScript = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+bad_names = ["../outside", "../../etc/passwd", "/etc/passwd", "a/b", "a\\\\b", "CON", "NUL", "agent\\x00bad", ""]
+for bad in bad_names:
+    try:
+        mod.check_inbox(bad)
+        raise AssertionError(f"Expected ValueError for {bad!r}")
+    except ValueError:
+        pass
+
+msgs = mod.check_inbox("valid_agent")
+assert len(msgs) == 1 and msgs[0]["id"] == "msg1", f"Unexpected msgs: {msgs}"
+print("PY_SECURITY_OK")
+`;
+
+  const out = execFileSync('python3', ['-c', pyScript, sdkPath], {
+    cwd: root,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  assert.ok(out.includes('PY_SECURITY_OK'));
+});
+
