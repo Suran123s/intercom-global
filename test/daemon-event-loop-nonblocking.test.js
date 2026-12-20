@@ -19,10 +19,13 @@ const { acquireLock, releaseLock, writeMessage } = require('../src/core/mesh');
 const { enqueueDlq } = require('../src/core/dlq');
 const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 
-function httpRequest(port, method, urlPath, body = null) {
+function httpRequest(port, method, urlPath, body = null, token = null) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const headers = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     if (payload !== null) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(payload);
@@ -49,7 +52,7 @@ function httpRequest(port, method, urlPath, body = null) {
   });
 }
 
-function connectSseAndWaitForMessage(port, agentName) {
+function connectSseAndWaitForMessage(port, agentName, token = null) {
   return new Promise((resolve, reject) => {
     let connectedResolve;
     let messageResolve;
@@ -57,7 +60,13 @@ function connectSseAndWaitForMessage(port, agentName) {
     const messagePromise = new Promise((r) => { messageResolve = r; });
     let buffer = '';
 
-    const req = http.get(`http://127.0.0.1:${port}/api/intercom/events?agent=${encodeURIComponent(agentName)}`, (res) => {
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const req = http.get({
+      hostname: '127.0.0.1',
+      port,
+      path: `/api/intercom/events?agent=${encodeURIComponent(agentName)}`,
+      headers
+    }, (res) => {
       if (res.statusCode !== 200) {
         reject(new Error(`Unexpected SSE status: ${res.statusCode}`));
         return;
@@ -118,7 +127,7 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
     enqueueDlq({ id: 'dlq-lock-test-1', to: 'locked-worker', message: 'dlq item' }, 'EBUSY');
 
     // Connect SSE listener for an independent unlocked agent
-    const sse = await connectSseAndWaitForMessage(daemon.port, 'sse-fast-agent');
+    const sse = await connectSseAndWaitForMessage(daemon.port, 'sse-fast-agent', daemon.authToken);
 
     // Warm up HTTP/event-loop path before measuring
     const warmup = await httpRequest(daemon.port, 'GET', '/health');
@@ -136,13 +145,13 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
         messageId: seeded.messageId,
         status: 'COMPLETED',
         result: { ok: true }
-      });
+      }, daemon.authToken);
       const contendedChannel = httpRequest(daemon.port, 'POST', '/api/intercom/channels/send', {
         channel: '#contended',
         from: 'tester',
         message: 'Channel write under lock contention'
-      });
-      const contendedDlqClear = httpRequest(daemon.port, 'POST', '/api/intercom/dlq/clear');
+      }, daemon.authToken);
+      const contendedDlqClear = httpRequest(daemon.port, 'POST', '/api/intercom/dlq/clear', null, daemon.authToken);
 
       // Give contended requests a moment to enter their async lock retry loops
       await new Promise((r) => setTimeout(r, 30));
@@ -160,7 +169,7 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
         from: 'coordinator',
         to: 'sse-fast-agent',
         message: 'Real-time SSE fanout during lock contention'
-      });
+      }, daemon.authToken);
       const sseDeliveredAt = await sse.messagePromise;
       const sseFanoutMs = sseDeliveredAt - fanoutStart;
 
@@ -191,15 +200,15 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       assert.equal(JSON.parse(dlqRes.body).status, 'cleared');
 
       // Verify async status & channel read endpoints reflect the completed writes
-      const statusRes = await httpRequest(daemon.port, 'GET', `/api/intercom/status/locked-worker/${seeded.messageId}`);
+      const statusRes = await httpRequest(daemon.port, 'GET', `/api/intercom/status/locked-worker/${seeded.messageId}`, null, daemon.authToken);
       assert.equal(statusRes.statusCode, 200);
       assert.equal(JSON.parse(statusRes.body).status, 'COMPLETED');
 
-      const readChanRes = await httpRequest(daemon.port, 'GET', '/api/intercom/channels/contended');
+      const readChanRes = await httpRequest(daemon.port, 'GET', '/api/intercom/channels/contended', null, daemon.authToken);
       assert.equal(readChanRes.statusCode, 200);
       assert.equal(JSON.parse(readChanRes.body).length, 1);
 
-      const listChanRes = await httpRequest(daemon.port, 'GET', '/api/intercom/channels');
+      const listChanRes = await httpRequest(daemon.port, 'GET', '/api/intercom/channels', null, daemon.authToken);
       assert.equal(listChanRes.statusCode, 200);
       assert.ok(JSON.parse(listChanRes.body).some((c) => c.name === '#contended'));
     } finally {

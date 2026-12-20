@@ -21,10 +21,13 @@ const { enqueueDlq } = require('../src/core/dlq');
 const { DlqRetryDaemon } = require('../src/core/dlq-retry');
 const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 
-function httpRequest(port, method, urlPath, body = null) {
+function httpRequest(port, method, urlPath, body = null, token = null) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const headers = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     if (payload !== null) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(payload);
@@ -46,10 +49,16 @@ function httpRequest(port, method, urlPath, body = null) {
   });
 }
 
-function openSseClient(port, agentName) {
+function openSseClient(port, agentName, token = null) {
   return new Promise((resolve, reject) => {
     const events = [];
-    const req = http.get(`http://127.0.0.1:${port}/api/intercom/events?agent=${encodeURIComponent(agentName)}`, (res) => {
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const req = http.get({
+      hostname: '127.0.0.1',
+      port,
+      path: `/api/intercom/events?agent=${encodeURIComponent(agentName)}`,
+      headers
+    }, (res) => {
       assert.equal(res.statusCode, 200);
       let connected = false;
       res.on('data', (chunk) => {
@@ -97,7 +106,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
 
   test('End-to-end GET /metrics emits live traffic counters, cumulative histogram buckets, compaction, and DLQ poison gauge', async () => {
     // 1. Connect an SSE client so one send uses Fast-Path SSE and another uses Safe-Path
-    const sseClient = await openSseClient(daemon.port, 'metrics-sse-agent');
+    const sseClient = await openSseClient(daemon.port, 'metrics-sse-agent', daemon.authToken);
 
     try {
       // Send via Fast-Path SSE
@@ -107,7 +116,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
         type: 'task_dispatch',
         priority: 'HIGH',
         message: 'Fast-path SSE observability test'
-      });
+      }, daemon.authToken);
       assert.equal(fastRes.statusCode, 200);
       assert.equal(JSON.parse(fastRes.body).status, 'DELIVERED_FAST_PATH');
 
@@ -118,7 +127,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
         type: 'task_dispatch',
         priority: 'NORMAL',
         message: 'Safe-path observability test'
-      });
+      }, daemon.authToken);
       assert.equal(safeRes.statusCode, 200);
       assert.equal(JSON.parse(safeRes.body).status, 'DELIVERED_SAFE_PATH');
 
@@ -144,7 +153,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
       metrics.invalidateGaugeCache();
 
       // 4. Scrape GET /metrics
-      const scrape = await httpRequest(daemon.port, 'GET', '/metrics');
+      const scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
       assert.equal(scrape.statusCode, 200);
       assert.equal(scrape.headers['content-type'], 'text/plain; version=0.0.4; charset=utf-8');
       const body = scrape.body;
