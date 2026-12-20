@@ -667,13 +667,13 @@ async function run(rawArgv = process.argv.slice(2)) {
       case 'metrics': {
         const { metrics } = require('./core/metrics');
         if (flags.json) {
-          const gauges = metrics.gatherFilesystemGauges(getMeshDir(), { includeMailboxCounts: true });
+          const gauges = await metrics.gatherFilesystemGauges(getMeshDir(), { includeMailboxCounts: true, forceRefresh: true });
           console.log(JSON.stringify({
             ...gauges,
             mailboxCounts: Object.fromEntries(gauges.mailboxCounts || [])
           }, null, 2));
         } else {
-          console.log(metrics.formatPrometheus());
+          console.log(await metrics.formatPrometheusAsync({ forceRefresh: true }));
         }
         break;
       }

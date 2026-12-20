@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
+const { metrics } = require('./metrics');
 const {
   retryNtfsOperation,
   withLock,
@@ -152,6 +153,7 @@ class DlqRetryDaemon {
       });
 
       atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2));
+      metrics.recordDlqEnqueue(dlqItem.lastError);
       return dlqItem;
     }, { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir });
   }
@@ -253,6 +255,7 @@ class DlqRetryDaemon {
         const { file, filePath, item, retryCount, claimToken } = entry;
         let delivered = false;
         let deliveryError = null;
+        const retryStartMs = performance.now();
 
         try {
           if (deliveryFn) {
@@ -290,6 +293,12 @@ class DlqRetryDaemon {
               await retryNtfsOperation(() => fs.promises.unlink(filePath));
             } catch {}
             this.stats.retried++;
+            metrics.recordMessageDelivered(
+              item.type || 'task_dispatch',
+              item.recipient || item.to || 'unknown',
+              'dlq_retried',
+              Math.max(0.01, performance.now() - retryStartMs)
+            );
             return;
           }
 

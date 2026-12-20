@@ -1,7 +1,7 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
-const { readInbox, checkAndMarkRead, sendChannelMessage, readChannel, listChannels, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
-const { updateMessageStatus, getMessageStatus, getDlq, clearDlq } = require('../core/dlq');
+const { checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
 const {
@@ -186,7 +186,7 @@ async function handleA2AAgentCard(req, res, ctx) {
 async function handleA2ASendMessage(req, res, ctx) {
   try {
     const parsed = await parseJsonBody(req);
-    const task = processA2AMessage(parsed, ctx.dispatchMessage);
+    const task = await processA2AMessage(parsed, ctx.dispatchMessage);
     sendJson(res, 200, task);
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
@@ -276,7 +276,7 @@ async function handleIntercomSend(req, res, ctx) {
     }
     const { from, to, message } = body;
     if (!from || !to || !message) throw new Error('Missing from, to, or message fields');
-    const msgObj = ctx.dispatchMessage(from, to, message);
+    const msgObj = await ctx.dispatchMessage(from, to, message);
     return sendJson(res, 200, { status: 'delivered', to, messageId: msgObj.id, autoReply: ctx.AUTO_REPLY_ENABLED });
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
@@ -303,7 +303,7 @@ async function handleChannelSend(req, res, ctx) {
     const body = await parseJsonBody(req);
     const { channel, from, message } = body;
     if (!channel || !from || !message) throw new Error('Missing channel, from, or message fields');
-    const msg = sendChannelMessage(channel, from, message);
+    const msg = await sendChannelMessageAsync(channel, from, message);
     ctx.broadcastEvent('channel_message', msg);
     sendJson(res, 200, msg);
   } catch (err) {
@@ -314,7 +314,7 @@ async function handleChannelSend(req, res, ctx) {
 // 8. List Pub/Sub Channels
 async function handleListChannels(req, res, ctx) {
   try {
-    const channels = listChannels();
+    const channels = await listChannelsAsync();
     sendJson(res, 200, channels);
   } catch (err) {
     sendError(res, err, 500);
@@ -325,7 +325,7 @@ async function handleListChannels(req, res, ctx) {
 async function handleReadChannel(req, res, ctx) {
   const channel = ctx.parsedUrl.pathname.replace('/api/intercom/channels/', '');
   try {
-    const messages = readChannel(channel);
+    const messages = await readChannelAsync(channel);
     sendJson(res, 200, messages);
   } catch (err) {
     sendError(res, err, 400);
@@ -370,7 +370,7 @@ async function handleTaskAck(req, res, ctx) {
     const body = await parseJsonBody(req);
     const { agent, messageId, status, result } = body;
     if (!agent || !messageId) throw new Error('Missing agent or messageId');
-    const updated = updateMessageStatus(agent, messageId, status || 'COMPLETED', result);
+    const updated = await updateMessageStatusAsync(agent, messageId, status || 'COMPLETED', result);
     if (!updated) {
       return sendError(res, `Message #${messageId} not found for agent ${agent}`, 404);
     }
@@ -389,7 +389,7 @@ async function handleTaskStatus(req, res, ctx) {
     if (!agent || !messageId) {
       return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
     }
-    const status = getMessageStatus(agent, messageId);
+    const status = await getMessageStatusAsync(agent, messageId);
     if (!status) {
       return sendError(res, 'Message not found', 404);
     }
@@ -402,7 +402,7 @@ async function handleTaskStatus(req, res, ctx) {
 // 13. Dead Letter Queue (DLQ)
 async function handleGetDlq(req, res, ctx) {
   try {
-    const dlq = getDlq();
+    const dlq = await getDlqAsync();
     sendJson(res, 200, dlq);
   } catch (err) {
     sendError(res, err, 500);
@@ -411,7 +411,7 @@ async function handleGetDlq(req, res, ctx) {
 
 async function handleClearDlq(req, res, ctx) {
   try {
-    clearDlq();
+    await clearDlqAsync();
     return sendJson(res, 200, { status: 'cleared' });
   } catch (err) {
     sendError(res, err, 500);
@@ -435,8 +435,9 @@ async function handleSpawnAgent(req, res, ctx) {
 async function handleGetMetrics(req, res, ctx) {
   try {
     const { metrics } = require('../core/metrics');
+    const body = await metrics.formatPrometheusAsync();
     res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
-    res.end(metrics.formatPrometheus());
+    res.end(body);
   } catch (err) {
     sendError(res, err, 500);
   }
