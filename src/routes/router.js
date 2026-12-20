@@ -3,7 +3,16 @@ const { getPort } = require('../config');
 const { readInbox, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
 const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
-const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
+const {
+  generateAgentCard,
+  processA2AMessage,
+  getA2ATask,
+  isJsonRpcRequest,
+  handleA2AJsonRpc,
+  createJsonRpcError,
+  JSON_RPC_ERRORS,
+  syncA2ATaskFromMeshAck
+} = require('../bridges/a2a');
 const {
   isAuthorizedRequest,
   getSecurityHeaders,
@@ -182,10 +191,24 @@ async function handleA2AAgentCard(req, res, ctx) {
   }
 }
 
-// 2. A2A Send Message / Create Task
+// 2. A2A Send Message / Create Task / JSON-RPC 2.0 Dispatcher
 async function handleA2ASendMessage(req, res, ctx) {
+  let parsed;
   try {
-    const parsed = await parseJsonBody(req);
+    parsed = await parseJsonBody(req);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return sendJson(res, 200, createJsonRpcError(null, JSON_RPC_ERRORS.PARSE_ERROR, 'Parse error', err.message));
+    }
+    return sendError(res, err, err.statusCode || 400);
+  }
+
+  if (isJsonRpcRequest(parsed)) {
+    const rpcResponse = await handleA2AJsonRpc(parsed, ctx.dispatchMessage);
+    return sendJson(res, 200, rpcResponse);
+  }
+
+  try {
     const task = await processA2AMessage(parsed, ctx.dispatchMessage);
     sendJson(res, 200, task);
   } catch (err) {
@@ -197,14 +220,20 @@ async function handleA2ASendMessage(req, res, ctx) {
 async function handleA2AGetTask(req, res, ctx) {
   try {
     const parts = ctx.parsedUrl.pathname.split('/');
-    const taskId = parts[parts.length - 1];
+    const rawTaskId = parts[parts.length - 1];
+    let taskId;
+    try {
+      taskId = decodeURIComponent(rawTaskId);
+    } catch {
+      return sendError(res, 'Malformed task ID encoding', 400);
+    }
     const task = getA2ATask(taskId);
     if (!task) {
       return sendError(res, 'Task not found', 404);
     }
     sendJson(res, 200, task);
   } catch (err) {
-    sendError(res, err, 500);
+    sendError(res, err, err.name === 'SecurityError' ? 400 : 500);
   }
 }
 
@@ -403,6 +432,9 @@ async function handleTaskAck(req, res, ctx) {
     if (!updated) {
       return sendError(res, `Message #${messageId} not found for agent ${agent}`, 404);
     }
+    try {
+      syncA2ATaskFromMeshAck(agent, messageId, targetStatus, result, updated.statusUpdatedAt);
+    } catch {}
     ctx.broadcastEvent('task_ack', updated);
     sendJson(res, 200, updated);
   } catch (err) {
@@ -519,7 +551,7 @@ const routes = [
   },
   {
     method: 'POST',
-    match: pathname => pathname === '/a2a/sendMessage' || pathname === '/a2a/v1/sendMessage' || pathname === '/a2a/tasks',
+    match: pathname => pathname === '/a2a/sendMessage' || pathname === '/a2a/v1/sendMessage' || pathname === '/a2a/tasks' || pathname === '/a2a/v1/tasks',
     handler: handleA2ASendMessage
   },
   {
