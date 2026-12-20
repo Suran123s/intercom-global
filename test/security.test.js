@@ -610,6 +610,26 @@ test('live-mesh-dashboard.html enforces CSP meta tag, external JS, zero inline o
   assert.match(html, /<label[^>]+for="s-msg"/);
   assert.match(html, /:focus-visible/);
   assert.match(html, /@media\s*\(max-width:/);
+
+  // Split inbox controls: #read-btn is labeled Mark All Read and #refresh-inbox-btn is separate
+  assert.match(html, /<button[^>]+id="read-btn"[^>]*>Mark All Read<\/button>/);
+  assert.match(html, /<button[^>]+id="refresh-inbox-btn"[^>]*>Refresh Inbox<\/button>/);
+
+  // Polled panels omit aria-live="polite"; dedicated #sr-status live region is present
+  assert.match(html, /<div\s+id="message-list"\s*>/);
+  assert.match(html, /<div\s+id="channels-list"\s*>/);
+  assert.match(html, /<div\s+id="health-list"\s*>/);
+  assert.match(html, /<div\s+id="dlq-list"\s*>/);
+  assert.doesNotMatch(html, /id="(?:message-list|channels-list|health-list|dlq-list)"[^>]*aria-live=/i);
+  assert.match(html, /<div[^>]+id="sr-status"[^>]+role="status"[^>]+aria-live="polite"/);
+
+  // Accessible header token UI with masked password input, Save & Connect, and Clear
+  assert.match(html, /<button[^>]+id="btn-token-toggle"[^>]+aria-controls="token-panel"/);
+  assert.match(html, /<form[^>]+id="token-panel"/);
+  assert.match(html, /<label[^>]+for="token-input"/);
+  assert.match(html, /<input[^>]+id="token-input"[^>]+type="password"/);
+  assert.match(html, /<button[^>]+id="btn-token-save"/);
+  assert.match(html, /<button[^>]+id="btn-token-clear"/);
 });
 
 test('live-mesh-dashboard.js avoids innerHTML interpolation, escapes single quotes in escHtml, and allowlists statuses', () => {
@@ -619,6 +639,10 @@ test('live-mesh-dashboard.js avoids innerHTML interpolation, escapes single quot
   // Zero innerHTML or inline onclick usage
   assert.doesNotMatch(js, /\.innerHTML\s*[+]?=/);
   assert.doesNotMatch(js, /onclick=/i);
+
+  // Never uses EventSource (cannot send Authorization header) or localStorage for tokens
+  assert.doesNotMatch(js, /\bnew\s+EventSource\b/);
+  assert.doesNotMatch(js, /\blocalStorage\b/);
 
   // Execute escHtml in a minimal sandboxed context to verify escaping behavior
   const sandbox = {

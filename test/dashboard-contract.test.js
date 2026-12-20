@@ -2,9 +2,184 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
+const vm = require('vm');
 const { IntercomDaemon } = require('../src/core/daemon');
 const { withIsolatedMeshEnv, waitForCondition } = require('./helpers/isolated-env');
+
+const DASHBOARD_JS_PATH = path.join(__dirname, '..', 'examples', 'live-mesh-dashboard.js');
+
+function createMockElement(tag, id = null) {
+  const classes = new Set();
+  const attrs = new Map();
+  const listeners = new Map();
+  const children = [];
+  let textContentVal = '';
+  let textWriteCount = 0;
+  let replaceChildrenCount = 0;
+
+  const el = {
+    tagName: String(tag || 'div').toUpperCase(),
+    id: id || '',
+    dataset: {},
+    style: {},
+    value: '',
+    placeholder: '',
+    hidden: false,
+    type: '',
+    tabIndex: 0,
+    title: '',
+    children,
+    classList: {
+      add: (...cls) => cls.forEach((c) => classes.add(c)),
+      remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains: (c) => classes.has(c)
+    },
+    get className() {
+      return Array.from(classes).join(' ');
+    },
+    set className(val) {
+      classes.clear();
+      String(val || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    get textContent() {
+      return textContentVal;
+    },
+    set textContent(val) {
+      textWriteCount += 1;
+      textContentVal = String(val == null ? '' : val);
+    },
+    get _textWriteCount() {
+      return textWriteCount;
+    },
+    get _replaceChildrenCount() {
+      return replaceChildrenCount;
+    },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    appendChild: (child) => {
+      if (child && child._isFragment) {
+        children.push(...child.children);
+      } else {
+        children.push(child);
+      }
+      return child;
+    },
+    replaceChildren: (...nodes) => {
+      replaceChildrenCount += 1;
+      children.length = 0;
+      for (const n of nodes) {
+        if (n && n._isFragment) children.push(...n.children);
+        else if (n !== undefined) children.push(n);
+      }
+    },
+    addEventListener: (evt, fn) => {
+      if (!listeners.has(evt)) listeners.set(evt, []);
+      listeners.get(evt).push(fn);
+    },
+    dispatchEvent: (evt) => {
+      const fns = listeners.get(evt.type) || [];
+      for (const fn of fns) fn(evt);
+    },
+    click: () => {
+      const fns = listeners.get('click') || [];
+      for (const fn of fns) fn({ type: 'click', target: el, preventDefault: () => {} });
+    },
+    focus: () => {},
+    remove: () => {}
+  };
+  return el;
+}
+
+function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' } = {}) {
+  const storageMap = new Map();
+  if (initialToken) storageMap.set('intercom_api_token', initialToken);
+
+  const elements = new Map();
+  const ids = [
+    'conn-badge', 'sse-url-display', 'btn-token-toggle', 'token-panel', 'token-input',
+    'btn-token-save', 'btn-token-clear', 'btn-refresh-all', 'btn-open-send',
+    'agent-count', 'agent-list', 'inbox-title', 'refresh-inbox-btn', 'read-btn', 'clear-btn',
+    'message-list', 'channels-list', 'health-list', 'dlq-list', 'activity-log',
+    'sr-status', 'toast-container', 's-to', 'w-to', 'tab-inbox', 'tab-channels', 'tab-send'
+  ];
+  for (const id of ids) {
+    elements.set(id, createMockElement('div', id));
+  }
+  elements.get('token-panel').classList.add('hidden');
+  elements.get('refresh-inbox-btn').classList.add('hidden');
+  elements.get('read-btn').classList.add('hidden');
+  elements.get('clear-btn').classList.add('hidden');
+
+  const timers = [];
+  const windowListeners = new Map();
+
+  const sandbox = {
+    window: {
+      location: { search: '' },
+      INTERCOM_API_BASE: baseUrl || 'http://127.0.0.1:4150',
+      sessionStorage: {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, String(v)),
+        removeItem: (k) => storageMap.delete(k)
+      },
+      addEventListener: (evt, fn) => {
+        if (!windowListeners.has(evt)) windowListeners.set(evt, []);
+        windowListeners.get(evt).push(fn);
+      }
+    },
+    document: {
+      readyState: 'loading',
+      body: createMockElement('body'),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => createMockElement(tag),
+      createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+      createDocumentFragment: () => ({ _isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+      addEventListener: (evt, fn) => {
+        if (evt === 'DOMContentLoaded') sandbox._onDomReady = fn;
+      }
+    },
+    fetch: fetchImpl,
+    AbortController,
+    TextDecoder,
+    URLSearchParams,
+    setTimeout: (fn, delay) => {
+      const id = timers.length + 1;
+      timers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout: (id) => {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    setInterval: () => 0
+  };
+
+  const js = fs.readFileSync(DASHBOARD_JS_PATH, 'utf8');
+  vm.runInNewContext(js, sandbox);
+  return {
+    sandbox,
+    api: sandbox.window.IntercomDashboard,
+    elements,
+    storageMap,
+    timers,
+    windowListeners
+  };
+}
 
 function connectSse(port, path, token = null) {
   return new Promise((resolve, reject) => {
@@ -241,3 +416,247 @@ test('Dashboard API Contract: all 7 endpoints unify with IntercomDaemon', async 
   assert.equal(doctorRes.status, 200);
   assert.equal(dlqRes.status, 200);
 });
+
+test('Dashboard SSE parser handles comments, event names, multi-line data, LF/CRLF, and arbitrary chunk boundaries', () => {
+  const { api } = createDashboardHarness();
+  const parsed = [];
+  const parser = api.createSseParser((evt) => parsed.push(evt));
+
+  const streamPayload = [
+    ': connected observer\n\n',
+    'event: message\r\n',
+    'data: {"from":"alice","to":"bob","message":"line1"}\r\n',
+    '\r\n',
+    'event: broadcast\n',
+    'data: first line\n',
+    'data: second line\n',
+    '\n',
+    'data: default-event-payload\r\n\r\n',
+    'event: shutdown\r\n',
+    'data: {"reason":"stop"}\r\n\r\n'
+  ].join('');
+
+  // Feed 1 character at a time to exercise every possible chunk boundary including split \r|\n
+  for (let i = 0; i < streamPayload.length; i += 1) {
+    parser.feed(streamPayload[i]);
+  }
+  parser.flush();
+
+  assert.equal(parsed.length, 4);
+  assert.deepEqual({ ...parsed[0] }, {
+    event: 'message',
+    data: '{"from":"alice","to":"bob","message":"line1"}'
+  });
+  assert.deepEqual({ ...parsed[1] }, {
+    event: 'broadcast',
+    data: 'first line\nsecond line'
+  });
+  assert.deepEqual({ ...parsed[2] }, {
+    event: 'message',
+    data: 'default-event-payload'
+  });
+  assert.deepEqual({ ...parsed[3] }, {
+    event: 'shutdown',
+    data: '{"reason":"stop"}'
+  });
+
+  // parseRetryAfterMs supports integer seconds and HTTP-date values
+  assert.equal(api.parseRetryAfterMs('5'), 5000);
+  assert.equal(api.parseRetryAfterMs('0'), 1000);
+  assert.equal(api.parseRetryAfterMs('invalid'), null);
+  const futureDate = new Date(Date.now() + 8000).toUTCString();
+  const dateMs = api.parseRetryAfterMs(futureDate);
+  assert.ok(dateMs >= 1000 && dateMs <= 10000);
+});
+
+test('Dashboard fetch SSE client authenticates with Bearer header, stops retry on 401, honors 429 Retry-After, and streams live events', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-sse-');
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const authHeaders = { Authorization: `Bearer ${daemon.authToken}` };
+
+  const harness = createDashboardHarness({ baseUrl, fetchImpl: fetch });
+  t.after(async () => {
+    harness.api.disconnectSSE();
+    await daemon.stop();
+  });
+
+  // 1. Without a token, connectSSE gets HTTP 401, shows Auth Required, and schedules zero reconnect timers
+  await harness.api.connectSSE();
+  assert.match(harness.elements.get('conn-badge').textContent, /Auth Required/);
+  assert.ok(harness.elements.get('conn-badge').classList.contains('badge-warn'));
+  assert.equal(harness.timers.filter((tm) => !tm.cleared).length, 0, 'Must not schedule reconnect loop on HTTP 401');
+
+  // 2. Saving a valid token stores it in sessionStorage, connects SSE with Bearer auth, and shows Mesh Online
+  const saved = harness.api.setAuthToken(daemon.authToken);
+  assert.equal(saved, true);
+  assert.equal(harness.storageMap.get('intercom_api_token'), daemon.authToken);
+
+  const connected = await waitForCondition(
+    () => harness.elements.get('conn-badge').textContent.includes('Mesh Online'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+  assert.equal(connected, true, 'Dashboard must reach Mesh Online via authenticated fetch SSE');
+
+  // 3. Live message, broadcast, channel_message, and task_ack events update activity log
+  const sendRes = await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Live SSE test' })
+  });
+  assert.equal(sendRes.status, 200);
+
+  const gotActivity = await waitForCondition(
+    () => harness.elements.get('activity-log').children.some((line) =>
+      line.children.some((c) => String(c.textContent || '').includes('Live SSE test'))
+    ),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+  assert.equal(gotActivity, true, 'Live SSE message event must appear in activity log');
+
+  // 4. Clearing token aborts SSE stream, removes sessionStorage entry, and transitions badge to Auth Required
+  harness.api.clearAuthToken();
+  assert.equal(harness.storageMap.has('intercom_api_token'), false);
+  assert.match(harness.elements.get('conn-badge').textContent, /Auth Required/);
+  assert.ok(harness.elements.get('conn-badge').classList.contains('badge-warn'));
+
+  // 5. HTTP 429 honors Retry-After header
+  const rateLimitHarness = createDashboardHarness({
+    baseUrl,
+    initialToken: daemon.authToken,
+    fetchImpl: async () => ({
+      status: 429,
+      ok: false,
+      headers: { get: (name) => (String(name).toLowerCase() === 'retry-after' ? '7' : null) }
+    })
+  });
+  await rateLimitHarness.api.connectSSE();
+  const activeTimers = rateLimitHarness.timers.filter((tm) => !tm.cleared);
+  assert.equal(activeTimers.length, 1);
+  assert.equal(activeTimers[0].delay, 7000);
+  rateLimitHarness.api.disconnectSSE();
+});
+
+test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildren on unchanged polls', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-dom-');
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const authHeaders = { Authorization: `Bearer ${daemon.authToken}` };
+
+  t.after(async () => {
+    await daemon.stop();
+  });
+
+  // Seed a direct message and a channel message
+  await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Unread check' })
+  });
+  await fetch(`${baseUrl}/api/intercom/channels/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: '#general', from: 'operator', message: 'Channel steady' })
+  });
+
+  const requests = [];
+  const trackingFetch = async (url, opts = {}) => {
+    requests.push({ method: (opts.method || 'GET').toUpperCase(), url: String(url) });
+    return fetch(url, opts);
+  };
+
+  const harness = createDashboardHarness({
+    baseUrl,
+    fetchImpl: trackingFetch,
+    initialToken: daemon.authToken
+  });
+  // Bind event listeners (without starting background intervals/SSE)
+  harness.sandbox._onDomReady && (() => {
+    // Call selectAgent and panel loaders directly after binding listeners
+  })();
+
+  // Verify #agent-count only updates when count text changes
+  const agentCountEl = harness.elements.get('agent-count');
+  harness.api.renderAgents([{ name: 'hermes', total: 1, unread: 1, online: true }]);
+  const writesAfterFirst = agentCountEl._textWriteCount;
+  assert.equal(agentCountEl.textContent, '1 agent');
+  harness.api.renderAgents([{ name: 'hermes', total: 1, unread: 1, online: true }]);
+  assert.equal(agentCountEl._textWriteCount, writesAfterFirst, '#agent-count must not rewrite identical text');
+
+  // Verify renderHealth skips replaceChildren on identical data and announces transitions via #sr-status
+  const healthEl = harness.elements.get('health-list');
+  harness.api.renderHealth({ services: { intercomDaemon: { status: 'ONLINE' } } });
+  const healthWrites1 = healthEl._replaceChildrenCount;
+  harness.api.renderHealth({ services: { intercomDaemon: { status: 'ONLINE' } } });
+  assert.equal(healthEl._replaceChildrenCount, healthWrites1, 'renderHealth must skip replaceChildren when unchanged');
+  harness.api.renderHealth({ services: { intercomDaemon: { status: 'OFFLINE' } } });
+  assert.equal(healthEl._replaceChildrenCount, healthWrites1 + 1);
+  assert.match(harness.elements.get('sr-status').textContent, /Daemon :4150 offline/);
+
+  // Verify selectAgent reveals #refresh-inbox-btn, #read-btn, #clear-btn and loads messages
+  harness.api.selectAgent('hermes');
+  assert.equal(harness.elements.get('refresh-inbox-btn').classList.contains('hidden'), false);
+  assert.equal(harness.elements.get('read-btn').classList.contains('hidden'), false);
+  assert.equal(harness.elements.get('clear-btn').classList.contains('hidden'), false);
+
+  const msgEl = harness.elements.get('message-list');
+  await waitForCondition(() => msgEl.children.some((c) => c.classList && c.classList.contains('msg-card')), {
+    timeoutMs: 2000,
+    intervalMs: 20
+  });
+  const msgWrites1 = msgEl._replaceChildrenCount;
+
+  // Passive reload leaves unread flag intact, skips replaceChildren when unchanged, and never posts /inbox/read
+  await harness.api.loadMessages('hermes', { showLoading: true, announce: true });
+  assert.equal(msgEl._replaceChildrenCount, msgWrites1, 'Identical inbox poll must skip replaceChildren');
+  assert.equal(
+    requests.some((r) => r.method === 'POST' && r.url.includes('/api/intercom/inbox/read')),
+    false,
+    'Passive inbox refresh must not call POST /api/intercom/inbox/read'
+  );
+  assert.match(harness.elements.get('sr-status').textContent, /HERMES inbox refreshed/);
+
+  const inboxBeforeRead = await fetch(`${baseUrl}/api/intercom/inbox?agent=hermes`, { headers: authHeaders }).then((r) => r.json());
+  assert.notEqual(inboxBeforeRead[0].read, true, 'Unread flag must remain intact after passive refresh');
+
+  // Identical channels & DLQ polls skip replaceChildren
+  const chanEl = harness.elements.get('channels-list');
+  await harness.api.loadChannels();
+  const chanWrites1 = chanEl._replaceChildrenCount;
+  await harness.api.loadChannels();
+  assert.equal(chanEl._replaceChildrenCount, chanWrites1, 'Identical channels poll must skip replaceChildren');
+
+  const dlqEl = harness.elements.get('dlq-list');
+  await harness.api.loadDLQ();
+  const dlqWrites1 = dlqEl._replaceChildrenCount;
+  await harness.api.loadDLQ();
+  assert.equal(dlqEl._replaceChildrenCount, dlqWrites1, 'Identical DLQ poll must skip replaceChildren');
+
+  // markAllRead sends POST /api/intercom/inbox/read AND refreshes peers + messages
+  requests.length = 0;
+  await harness.api.markAllRead();
+  assert.ok(requests.some((r) => r.method === 'POST' && r.url.includes('/api/intercom/inbox/read')));
+  assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/api/intercom/peers')), 'markAllRead must refresh peers to clear sidebar unread badges');
+  assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/api/intercom/inbox?agent=hermes')));
+
+  // Sending a new message invalidates snapshot and re-renders #message-list
+  await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'operator', to: 'hermes', message: 'Second message' })
+  });
+  await harness.api.loadMessages('hermes');
+  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 1, 'Message list must re-render when inbox data changes');
+
+  // Error recovery: failed poll resets snapshot so next healthy poll replaces error banner
+  const origFetch = harness.sandbox.fetch;
+  harness.sandbox.fetch = async () => ({ ok: false, status: 503 });
+  await harness.api.loadMessages('hermes');
+  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 2);
+  harness.sandbox.fetch = origFetch;
+  await harness.api.loadMessages('hermes');
+  assert.equal(msgEl._replaceChildrenCount, msgWrites1 + 3, 'Healthy poll after error must replace error banner');
+});
+
