@@ -74,7 +74,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     throw new Error(cmdCheck.reason);
   }
 
-  const argsCheck = validateSpawnArgs(cmdArgs);
+  const argsCheck = validateSpawnArgs(cmdArgs, { command: cmdCheck.basename });
   if (!argsCheck.ok) {
     throw new Error(argsCheck.reason);
   }

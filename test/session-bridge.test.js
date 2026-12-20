@@ -45,7 +45,7 @@ test('session bridge spawns process with shell set to false', (t) => {
   try {
     delete require.cache[require.resolve('../src/bridges/session-bridge')];
     const { startSessionBridge: freshStart } = require('../src/bridges/session-bridge');
-    freshStart('test-agent', 's-test123', 'node', ['-v']);
+    freshStart('test-agent', 's-test123', 'node', ['-v'], { allowedCommands: ['node'] });
     assert.ok(capturedOptions, 'spawn should have been called');
     assert.strictEqual(capturedOptions.shell, false, 'shell option should be false to prevent command injection');
   } finally {
@@ -84,7 +84,7 @@ test('session-bridge CLI spawns command and routes inbox messages to child stdin
     '--session', session,
     '--',
     'node', helperScript
-  ], { env });
+  ], { env: { ...env, INTERCOM_ALLOWED_BRIDGE_COMMANDS: 'node' } });
 
   let stdout = '';
   let injected = false;
@@ -145,7 +145,7 @@ test('session-bridge persists general-inbox read=true even when child exits imme
     '--session', session,
     '--',
     'node', helperScript
-  ], { env });
+  ], { env: { ...env, INTERCOM_ALLOWED_BRIDGE_COMMANDS: 'node' } });
 
   let stdout = '';
   let injected = false;

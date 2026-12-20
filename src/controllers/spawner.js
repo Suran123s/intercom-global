@@ -11,7 +11,8 @@ const {
   validateSpawnArgs,
   createSafeProfileMap,
   getSafeProfile,
-  validateEndpointUrl
+  validateEndpointUrl,
+  assertSafeConfigFile
 } = require('../core/policy');
 
 function getConfigFile() {
@@ -44,14 +45,19 @@ const DEFAULT_PROFILES = {
 function getProfiles() {
   let custom = {};
   const configFile = getConfigFile();
-  if (fs.existsSync(configFile)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        custom = parsed;
-      }
-    } catch {}
+  const safeCheck = assertSafeConfigFile(configFile);
+  if (!safeCheck.ok) {
+    if (safeCheck.code !== 'ENOENT') {
+      console.warn(`[Spawner] Ignoring unsafe agents.config.json: ${safeCheck.reason}`);
+    }
+    return createSafeProfileMap(DEFAULT_PROFILES, custom);
   }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      custom = parsed;
+    }
+  } catch {}
   return createSafeProfileMap(DEFAULT_PROFILES, custom);
 }
 
@@ -175,9 +181,15 @@ async function spawnAgent(agentName, options = {}) {
     validatedFallback = fbCheck.command;
   }
 
-  const argsCheck = validateSpawnArgs(profile.args);
+  const argsCheck = validateSpawnArgs(profile.args, { command: cmdCheck.basename });
   if (!argsCheck.ok) {
     return { success: false, error: argsCheck.reason };
+  }
+  if (validatedFallback && validatedFallback !== cmdCheck.basename) {
+    const fbArgsCheck = validateSpawnArgs(profile.args, { command: validatedFallback });
+    if (!fbArgsCheck.ok) {
+      return { success: false, error: fbArgsCheck.reason };
+    }
   }
   const args = argsCheck.args;
 
