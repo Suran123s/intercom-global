@@ -183,9 +183,13 @@ async function testDaemonDualTransport() {
   const start = Date.now();
   const testPort = 4188;
   const daemon = new IntercomDaemon({ port: testPort });
+  let sseReq = null;
 
   try {
     await daemon.start();
+    const authHeaders = {
+      Authorization: `Bearer ${daemon.authToken}`
+    };
 
     // 1. Send to recipient with NO active listener -> Delivers via Safe-Path
     const offlineTarget = 'offline_agent_' + Date.now();
@@ -194,7 +198,10 @@ async function testDaemonDualTransport() {
     const safePathSendStart = Date.now();
     const sendRes1 = await fetch(`http://127.0.0.1:${testPort}/api/intercom/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
       body: JSON.stringify({
         sender: 'challenger',
         recipient: offlineTarget,
@@ -202,6 +209,7 @@ async function testDaemonDualTransport() {
       })
     });
     const safePathDuration = Date.now() - safePathSendStart;
+    assert.strictEqual(sendRes1.status, 200, `Expected HTTP 200 on Safe-Path send (got ${sendRes1.status})`);
     const sendData1 = await sendRes1.json();
 
     assert.strictEqual(sendData1.status, 'DELIVERED_SAFE_PATH');
@@ -217,12 +225,15 @@ async function testDaemonDualTransport() {
     let sseReceiveLatencyMs = 0;
     let sseConnected = false;
 
-    const sseReq = http.request({
+    sseReq = http.request({
       hostname: '127.0.0.1',
       port: testPort,
       path: `/api/intercom/events?agent=${onlineTarget}`,
       method: 'GET',
-      headers: { 'Accept': 'text/event-stream' }
+      headers: {
+        'Accept': 'text/event-stream',
+        ...authHeaders
+      }
     }, (res) => {
       let buffer = '';
       res.on('data', chunk => {
@@ -238,6 +249,7 @@ async function testDaemonDualTransport() {
         }
       });
     });
+    sseReq.on('error', () => {});
     sseReq.end();
 
     // Wait for SSE handshake
@@ -252,7 +264,10 @@ async function testDaemonDualTransport() {
     const fastPathSendStart = Date.now();
     const sendRes2 = await fetch(`http://127.0.0.1:${testPort}/api/intercom/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
       body: JSON.stringify({
         sender: 'challenger',
         recipient: onlineTarget,
@@ -260,6 +275,7 @@ async function testDaemonDualTransport() {
       })
     });
     const fastPathDuration = Date.now() - fastPathSendStart;
+    assert.strictEqual(sendRes2.status, 200, `Expected HTTP 200 on Fast-Path send (got ${sendRes2.status})`);
     const sendData2 = await sendRes2.json();
 
     // Wait up to 50ms for SSE packet to arrive on socket
@@ -268,6 +284,7 @@ async function testDaemonDualTransport() {
       await new Promise(r => setTimeout(r, 5));
     }
     sseReq.destroy();
+    sseReq = null;
 
     const isFastPath = sendData2.status === 'DELIVERED_FAST_PATH';
     assert.ok(isFastPath, 'Status must be DELIVERED_FAST_PATH');
@@ -283,7 +300,10 @@ async function testDaemonDualTransport() {
     try {
       await fetch(`http://127.0.0.1:${testPort}/api/intercom/send`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
         body: JSON.stringify({ sender: 'challenger', recipient: fallbackTarget, message: 'Daemon is dead' })
       });
     } catch {
@@ -315,6 +335,9 @@ async function testDaemonDualTransport() {
   } catch (err) {
     recordResult('Local Daemon Dual-Transport & Fast-Path Latency', 'FAIL', Date.now() - start, {}, err);
   } finally {
+    if (sseReq) {
+      try { sseReq.destroy(); } catch {}
+    }
     try { await daemon.stop(); } catch {}
   }
 }
@@ -431,10 +454,16 @@ async function runAll() {
 }
 
 if (require.main === module) {
-  runAll().catch(err => {
-    console.error('Fatal test harness execution error:', err);
-    process.exit(1);
-  });
+  runAll()
+    .then(({ failed }) => {
+      if (failed > 0) {
+        process.exitCode = 1;
+      }
+    })
+    .catch(err => {
+      console.error('Fatal test harness execution error:', err);
+      process.exit(1);
+    });
 }
 
-module.exports = { runAll, RESULTS };
+module.exports = { runAll, testDaemonDualTransport, RESULTS };
