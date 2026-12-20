@@ -333,3 +333,53 @@ test('MCP stdio client defaults omitted sender/agent to bound principal end-to-e
   assert.strictEqual(parsedRecv.count, 1);
   assert.strictEqual(parsedRecv.messages[0].sender, 'agent-self');
 });
+
+test('MCP ACL: loadMcpAcl rejects symlinked, group-writable, and world-writable ACL files and writeMcpAclFile rejects symlinks', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-acl-hardening-');
+  const outsideAcl = path.join(root, 'outside-acl.json');
+  fs.writeFileSync(outsideAcl, JSON.stringify({
+    rules: [{ caller: '*', actions: ['*'], targets: ['*'] }]
+  }), { encoding: 'utf8', mode: 0o600 });
+
+  // 1. Symlinked ACL file is rejected and fails closed to { rules: [] }
+  const symlinkAcl = path.join(meshDir, 'mcp-acl.json');
+  fs.symlinkSync(outsideAcl, symlinkAcl, 'file');
+  const symlinkLogs = [];
+  const loadedFromSymlink = loadMcpAcl({ meshDir, auditLogger: (msg) => symlinkLogs.push(msg) });
+  assert.deepStrictEqual(loadedFromSymlink, { rules: [] });
+  assert.ok(symlinkLogs.some(l => l.includes('[MCP AUDIT ERROR]') && /symlink/i.test(l)));
+
+  // writeMcpAclFile refuses to overwrite symlink target
+  assert.throws(() => writeMcpAclFile(symlinkAcl, { rules: [] }), /symlink/i);
+  fs.unlinkSync(symlinkAcl);
+
+  if (process.platform !== 'win32') {
+    // 2. Group-writable ACL file (0o620) is rejected
+    const groupWritablePath = path.join(root, 'acl-group.json');
+    fs.writeFileSync(groupWritablePath, JSON.stringify({
+      rules: [{ caller: 'a', actions: ['read'], targets: ['b'] }]
+    }), 'utf8');
+    fs.chmodSync(groupWritablePath, 0o620);
+    const groupLogs = [];
+    assert.deepStrictEqual(loadMcpAcl({ aclFile: groupWritablePath, auditLogger: (m) => groupLogs.push(m) }), { rules: [] });
+    assert.ok(groupLogs.some(l => l.includes('[MCP AUDIT ERROR]') && /group-writable/i.test(l)));
+
+    // 3. World-writable ACL file (0o666) is rejected
+    const worldWritablePath = path.join(root, 'acl-world.json');
+    fs.writeFileSync(worldWritablePath, JSON.stringify({
+      rules: [{ caller: 'a', actions: ['read'], targets: ['b'] }]
+    }), 'utf8');
+    fs.chmodSync(worldWritablePath, 0o666);
+    const worldLogs = [];
+    assert.deepStrictEqual(loadMcpAcl({ aclFile: worldWritablePath, auditLogger: (m) => worldLogs.push(m) }), { rules: [] });
+    assert.ok(worldLogs.some(l => l.includes('[MCP AUDIT ERROR]') && /world-writable/i.test(l)));
+
+    // 4. writeMcpAclFile creates 0o700 dir and 0o600 file on external path
+    const extAclPath = path.join(root, 'ext-acl-dir', 'custom-acl.json');
+    writeMcpAclFile(extAclPath, { rules: [{ caller: 'sup', actions: ['read'], targets: ['w'] }] });
+    assert.strictEqual(fs.statSync(path.dirname(extAclPath)).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(extAclPath).mode & 0o777, 0o600);
+    const loadedExt = loadMcpAcl({ aclFile: extAclPath, auditLogger: () => {} });
+    assert.strictEqual(loadedExt.rules.length, 1);
+  }
+});

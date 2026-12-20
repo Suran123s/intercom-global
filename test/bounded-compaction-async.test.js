@@ -300,3 +300,146 @@ test('HTTP GET /api/intercom/inbox, /api/intercom/channels, and /api/intercom/ch
   assert.equal(page[0].message, 'build-3');
   assert.equal(page[1].message, 'build-4');
 });
+
+test('compactMailboxes locks channel reads/writes so concurrent sendChannelMessageAsync writes are never lost', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-compact-chan-lock-');
+  const chan = 'concurrent-room';
+
+  for (let i = 0; i < 8; i++) {
+    await sendChannelMessageAsync(chan, 'bot', `seed-${i}`, { meshDir });
+  }
+
+  // Hold the channel lock to simulate an in-flight writer before compaction starts
+  const lockKey = `channel_${chan}`;
+  const lockHandle = await acquireLock(lockKey, { ttlMs: 3000, timeoutMs: 2000, meshDir });
+
+  // Start compaction while lock is held; it must block on withLock instead of reading a stale snapshot
+  const compactPromise = compactMailboxes({
+    dryRun: false,
+    meshDir,
+    channelMaxMessages: 5
+  });
+
+  // Append a new message while still holding the lock, then release
+  await new Promise(r => setTimeout(r, 80));
+  const jsonlFile = getChannelFile(chan, meshDir);
+  const concurrentMsg = {
+    id: `${Date.now()}_concurrent`,
+    from: 'writer',
+    channel: `#${chan}`,
+    message: 'concurrent-must-survive',
+    timestamp: new Date().toISOString()
+  };
+  fs.appendFileSync(jsonlFile, JSON.stringify(concurrentMsg) + '\n', 'utf8');
+  await releaseLock(lockHandle);
+
+  // Also fire a concurrent sendChannelMessageAsync right alongside compaction completion
+  const [report, liveMsg] = await Promise.all([
+    compactPromise,
+    sendChannelMessageAsync(chan, 'writer2', 'parallel-must-survive', { meshDir })
+  ]);
+
+  assert.equal(report.compactedChannels, 1);
+  const remaining = await readChannelAsync(chan, { meshDir });
+  const texts = remaining.map(m => m.message);
+  assert.ok(texts.includes('concurrent-must-survive'), `Expected concurrent write to survive compaction, got: ${JSON.stringify(texts)}`);
+  assert.ok(texts.includes(liveMsg.message), `Expected parallel sendChannelMessageAsync write to survive compaction, got: ${JSON.stringify(texts)}`);
+
+  // When a channel lock is held past timeoutMs, compaction records #channel in skippedLocked
+  const heldHandle = await acquireLock(lockKey, { ttlMs: 5000, timeoutMs: 2000, meshDir });
+  try {
+    const skippedReport = await compactMailboxes({
+      dryRun: false,
+      meshDir,
+      channelMaxMessages: 1
+    });
+    assert.ok(skippedReport.skippedLocked.includes(`#${chan}`), 'Locked channel must be reported in skippedLocked');
+    assert.equal(skippedReport.compactedChannels, 0, 'Locked channel must not increment compactedChannels');
+  } finally {
+    await releaseLock(heldHandle);
+  }
+});
+
+test('compactMailboxes acquires dlq_storage lock and protects active claimedUntil DLQ leases from TTL and maxCount pruning', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-compact-dlq-lease-');
+  const dlqDir = path.join(meshDir, 'dlq');
+  fs.mkdirSync(dlqDir, { recursive: true, mode: 0o700 });
+
+  const futureLease = Date.now() + 60_000;
+  const expiredLease = Date.now() - 60_000;
+
+  // 1. Old entry with ACTIVE claimedUntil lease -> must survive both TTL and dlqMaxCount
+  const claimedOldFile = path.join(dlqDir, 'claimed_old.json');
+  fs.writeFileSync(claimedOldFile, JSON.stringify({
+    id: 'claimed_old',
+    enqueuedAt: '2020-01-01T00:00:00.000Z',
+    claimedUntil: futureLease
+  }), 'utf8');
+
+  // 2. Old entry with EXPIRED claimedUntil lease -> must be pruned by TTL
+  const expiredLeaseOldFile = path.join(dlqDir, 'expired_lease_old.json');
+  fs.writeFileSync(expiredLeaseOldFile, JSON.stringify({
+    id: 'expired_lease_old',
+    enqueuedAt: '2020-01-01T00:00:01.000Z',
+    claimedUntil: expiredLease
+  }), 'utf8');
+
+  // 3. Fresh entry with ACTIVE claimedUntil lease -> must survive dlqMaxCount=1
+  const claimedFreshFile = path.join(dlqDir, 'claimed_fresh.json');
+  fs.writeFileSync(claimedFreshFile, JSON.stringify({
+    id: 'claimed_fresh',
+    enqueuedAt: new Date(Date.now() - 5000).toISOString(),
+    claimedUntil: futureLease
+  }), 'utf8');
+
+  // 4. Fresh unclaimed entry -> pruned by dlqMaxCount=1 overflow (since claimed entries are protected)
+  const unclaimedFreshFile = path.join(dlqDir, 'unclaimed_fresh.json');
+  fs.writeFileSync(unclaimedFreshFile, JSON.stringify({
+    id: 'unclaimed_fresh',
+    enqueuedAt: new Date(Date.now() - 3000).toISOString()
+  }), 'utf8');
+
+  // 5. Malformed JSON file -> handled gracefully without throwing
+  const malformedFile = path.join(dlqDir, 'malformed.json');
+  fs.writeFileSync(malformedFile, '{not valid json', 'utf8');
+
+  // Dry-run must also protect claimed entries
+  const dryReport = await compactMailboxes({
+    dryRun: true,
+    meshDir,
+    dlqTtlMs: 24 * 60 * 60 * 1000,
+    dlqMaxCount: 1
+  });
+  // expired_lease_old (TTL) + unclaimed_fresh + malformed (overflow past dlqMaxCount=1, leaving the 2 claimed entries untouched)
+  assert.equal(dryReport.prunedDlqFiles, 3);
+  assert.equal(fs.existsSync(claimedOldFile), true);
+  assert.equal(fs.existsSync(claimedFreshFile), true);
+
+  // Live compaction protects claimed entries while pruning expired/unclaimed ones
+  const liveReport = await compactMailboxes({
+    dryRun: false,
+    meshDir,
+    dlqTtlMs: 24 * 60 * 60 * 1000,
+    dlqMaxCount: 1
+  });
+  assert.equal(liveReport.prunedDlqFiles, 3);
+  assert.equal(fs.existsSync(claimedOldFile), true, 'Old DLQ entry with active claimedUntil lease must not be TTL-pruned');
+  assert.equal(fs.existsSync(claimedFreshFile), true, 'Fresh DLQ entry with active claimedUntil lease must not be maxCount-evicted');
+  assert.equal(fs.existsSync(expiredLeaseOldFile), false, 'Old DLQ entry with expired lease must be pruned');
+  assert.equal(fs.existsSync(unclaimedFreshFile), false, 'Unclaimed overflow DLQ entry must be evicted');
+
+  // Holding dlq_storage lock past timeoutMs skips DLQ pruning and records 'dlq' in skippedLocked
+  const dlqLockHandle = await acquireLock('dlq_storage', { ttlMs: 5000, timeoutMs: 2000, meshDir });
+  try {
+    const lockedReport = await compactMailboxes({
+      dryRun: false,
+      meshDir,
+      dlqTtlMs: 0,
+      dlqMaxCount: 1
+    });
+    assert.ok(lockedReport.skippedLocked.includes('dlq'), 'Locked DLQ storage must be reported in skippedLocked');
+    assert.equal(lockedReport.prunedDlqFiles, 0);
+  } finally {
+    await releaseLock(dlqLockHandle);
+  }
+});

@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
 const fs = require('fs');
-const { sendChannelMessage, readChannel, listChannels, broadcastToAgents, getChannelFile } = require('../src/core/mesh');
+const path = require('path');
+const { sendChannelMessage, sendChannelMessageAsync, readChannel, listChannels, broadcastToAgents, getChannelFile, SecurityError } = require('../src/core/mesh');
 const { createServer } = require('../src/core/server');
 const { withIsolatedMeshEnv, listenEphemeral, closeServer, waitForCondition } = require('./helpers/isolated-env');
 
@@ -110,4 +111,29 @@ test('HTTP server SSE streaming and broadcast endpoints', async (t) => {
   assert.ok(Array.isArray(chanReadRes));
   assert.strictEqual(chanReadRes.length, 1);
   assert.strictEqual(chanReadRes[0].message, 'All tests green');
+});
+
+test('sendChannelMessage and sendChannelMessageAsync reject symlinked .jsonl files and enforce 0o600 mode', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-channels-nofollow-');
+  const outsideFile = path.join(root, 'outside-channel.jsonl');
+  fs.writeFileSync(outsideFile, '{"safe":true}\n', 'utf8');
+
+  const safeFile = getChannelFile('mode-check', meshDir);
+  await sendChannelMessageAsync('mode-check', 'alice', 'hello');
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(safeFile).mode & 0o777, 0o600);
+  }
+
+  const evilChanFile = getChannelFile('evil-link', meshDir);
+  fs.symlinkSync(outsideFile, evilChanFile, 'file');
+
+  assert.throws(
+    () => sendChannelMessage('evil-link', 'alice', 'should-fail', { meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => sendChannelMessageAsync('evil-link', 'alice', 'should-fail', { meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  assert.strictEqual(fs.readFileSync(outsideFile, 'utf8'), '{"safe":true}\n');
 });

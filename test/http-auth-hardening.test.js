@@ -12,6 +12,9 @@ const { startMetricsServer } = require('../src/core/metrics');
 const {
   getDefaultTokenPath,
   getPortTokenPath,
+  loadAuthToken,
+  initServerAuthToken,
+  cleanupServerAuthToken,
   verifyBearerToken,
   sanitizeInterruptOptions,
   validateLoopbackHost
@@ -371,4 +374,41 @@ test('Host validation rejects non-loopback and malformed hosts', () => {
   assert.strictEqual(validateLoopbackHost('attacker.example:4150').valid, false);
   assert.strictEqual(validateLoopbackHost('127.0.0.1@attacker.example').valid, false);
   assert.strictEqual(validateLoopbackHost('localhost.attacker.example:4150').valid, false);
+});
+
+test('Bearer auth: token file helpers reject planted symlinks and enforce 0o700 dir / 0o600 file modes', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-auth-symlink-');
+  const prevToken = process.env.INTERCOM_API_TOKEN;
+  delete process.env.INTERCOM_API_TOKEN;
+  t.after(() => {
+    if (prevToken !== undefined) process.env.INTERCOM_API_TOKEN = prevToken;
+    else delete process.env.INTERCOM_API_TOKEN;
+  });
+
+  const outsideSecret = path.join(root, 'outside.token');
+  fs.writeFileSync(outsideSecret, 'external-secret-do-not-read', 'utf8');
+
+  // 1. Symlinked daemon.token is never read, overwritten, or unlinked
+  const defaultTokenPath = getDefaultTokenPath(meshDir);
+  fs.symlinkSync(outsideSecret, defaultTokenPath, 'file');
+
+  assert.strictEqual(loadAuthToken(null, meshDir), null, 'loadAuthToken must refuse to read symlinked token file');
+  const initialized = initServerAuthToken({ meshDir, port: 49123 });
+  assert.match(initialized.token, /^[0-9a-f]{64}$/, 'Server must still keep generated in-memory token');
+  assert.strictEqual(fs.readFileSync(outsideSecret, 'utf8'), 'external-secret-do-not-read', 'External target must not be overwritten');
+
+  cleanupServerAuthToken('external-secret-do-not-read', [defaultTokenPath]);
+  assert.strictEqual(fs.existsSync(outsideSecret), true, 'External target must not be unlinked');
+  assert.strictEqual(fs.lstatSync(defaultTokenPath).isSymbolicLink(), true, 'Symlink itself must not be unlinked');
+  fs.unlinkSync(defaultTokenPath);
+
+  // 2. Fresh meshDir gets 0o700 directory and 0o600 token file
+  const freshMeshDir = path.join(root, 'fresh-auth-mesh');
+  const res = initServerAuthToken({ meshDir: freshMeshDir, port: 49124 });
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(freshMeshDir).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(getDefaultTokenPath(freshMeshDir)).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(getPortTokenPath(49124, freshMeshDir)).mode & 0o777, 0o600);
+  }
+  cleanupServerAuthToken(res.token, res.ownedFiles);
 });
