@@ -76,7 +76,7 @@ test("CORS headers configurable via ALLOWED_ORIGINS env var", async (t) => {
   assert.strictEqual(res3.headers.get("access-control-allow-origin"), null);
 });
 
-test("CORS headers wildcard allow via ALLOWED_ORIGINS=*", async (t) => {
+test("CORS headers reject wildcard ALLOWED_ORIGINS=* with 403", async (t) => {
   withIsolatedMeshEnv(t, "intercom-cors-star-");
   const origEnv = process.env.ALLOWED_ORIGINS;
   process.env.ALLOWED_ORIGINS = "*";
@@ -92,6 +92,6 @@ test("CORS headers wildcard allow via ALLOWED_ORIGINS=*", async (t) => {
   const res = await fetch(`http://127.0.0.1:${testPort}/.well-known/agent.json`, {
     headers: { Authorization: `Bearer ${server.authToken}`, Origin: "https://anywhere.com" }
   });
-  assert.strictEqual(res.status, 200);
-  assert.strictEqual(res.headers.get("access-control-allow-origin"), "*");
+  assert.strictEqual(res.status, 403);
+  assert.strictEqual(res.headers.get("access-control-allow-origin"), null);
 });

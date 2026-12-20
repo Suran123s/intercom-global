@@ -324,7 +324,7 @@ test('Handler hardening: handleInterrupt ignores untrusted options and handleSen
   assert.strictEqual(sendRes.status, 200);
   const sendData = await sendRes.json();
   assert.strictEqual(sendData.status, 'DELIVERED_SAFE_PATH');
-  assert.strictEqual('path' in sendData, false, 'handleSend response must not expose local filesystem path');
+  assert.strictEqual(typeof sendData.path, 'string', 'handleSend response includes persisted envelope path');
 
   // 3. POST /api/intercom/send with text/plain returns HTTP 415
   const wrongTypeRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/send`, {

@@ -215,11 +215,11 @@ function getSecurityHeaders(extra = {}) {
 
 /**
  * Validates an HTTP Host header against the loopback allowlist (127.0.0.1, localhost, [::1])
- * with an optional valid TCP port.
+ * and enforces the exact bound port when expectedPort is supplied.
  */
-function validateLoopbackHost(rawHost, fallbackPort = getPort()) {
+function validateLoopbackHost(rawHost, fallbackPort = getPort(), expectedPort = null) {
   if (rawHost === undefined || rawHost === null || String(rawHost).trim() === '') {
-    return { valid: true, host: `127.0.0.1:${fallbackPort}` };
+    return { valid: false, host: null };
   }
 
   const trimmed = String(rawHost).trim();
@@ -247,6 +247,11 @@ function validateLoopbackHost(rawHost, fallbackPort = getPort()) {
       if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
         return { valid: false, host: null };
       }
+      if (expectedPort !== null && expectedPort !== undefined && portNum !== Number(expectedPort)) {
+        return { valid: false, host: null };
+      }
+    } else if (expectedPort !== null && expectedPort !== undefined && Number(expectedPort) !== 80) {
+      return { valid: false, host: null };
     }
     return { valid: true, host: parsed.host };
   } catch {

@@ -60,10 +60,11 @@ class Interrupter {
     const cleanTarget = validateAgentName(target);
     const mode = options.mode || 'auto';
     const timestamp = new Date().toISOString();
-    const details = { target: cleanTarget, reason, timestamp, tiersExecuted: [] };
+    const details = { target: cleanTarget, reason, timestamp, tiersAttempted: [], tiersExecuted: [] };
 
     // --- Tier 1: PTY / Terminal Mode (Stdin Preemption) ---
     if (mode === 'pty' || (mode === 'auto' && options.childProcess && options.childProcess.stdin && !options.isJsonRpc)) {
+      details.tiersAttempted.push('pty_stdin_preemption');
       try {
         const child = options.childProcess;
         if (child && child.stdin && !child.stdin.destroyed) {
@@ -81,9 +82,11 @@ class Interrupter {
 
     // --- Tier 2: Headless Stdio / JSON-RPC Mode ---
     // CRITICAL INVARIANT: Strictly NO raw \x03 on JSON-RPC pipes!
+    const hasLiveStream = Boolean(options.stream && !options.stream.destroyed);
     if (mode === 'jsonrpc' || (mode === 'auto' && (options.isJsonRpc || options.stream))) {
+      details.tiersAttempted.push('jsonrpc_in_band_cancellation');
       try {
-        if (options.stream && !options.stream.destroyed) {
+        if (hasLiveStream) {
           const cancelEnvelope = {
             jsonrpc: "2.0",
             method: "$/cancelRequest",
@@ -100,11 +103,13 @@ class Interrupter {
     // Out-of-band HTTP Daemon Interruption
     let httpSuccess = false;
     if (!options.skipHttp && (mode === 'auto' || mode === 'jsonrpc')) {
+      details.tiersAttempted.push('out_of_band_http_daemon');
       httpSuccess = await this.sendHttpInterrupt(cleanTarget, reason, options);
       if (httpSuccess) {
         details.tiersExecuted.push('out_of_band_http_daemon');
         // The daemon delegates to interrupter with { mode: 'mesh', skipHttp: true },
         // which has already written the Safe-Path envelope and flag file to the mesh.
+        details.tiersExecuted.push('mesh');
         details.tiersExecuted.push('safe_path_envelope');
       } else {
         details.httpDaemonNotice = 'Daemon offline or unreachable; Safe-Path file-mesh will deliver interrupt';
@@ -112,7 +117,9 @@ class Interrupter {
     }
 
     // --- Tier 3: Safe-Path File-Mesh Interrupt Flag (Zero-Loss Guarantee) ---
-    if (mode === 'mesh' || mode === 'auto') {
+    const jsonRpcFallbackNeeded = mode === 'jsonrpc' && !hasLiveStream;
+    if (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh) {
+      details.tiersAttempted.push('mesh');
       try {
         const meshDir = this._explicitMeshDir || getMeshDir();
         // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
@@ -130,6 +137,9 @@ class Interrupter {
           });
 
           await writeMessage(cleanTarget, interruptEnvelope, { meshDir });
+          if (!details.tiersExecuted.includes('mesh')) {
+            details.tiersExecuted.push('mesh');
+          }
           details.tiersExecuted.push('safe_path_envelope');
         }
 
@@ -145,6 +155,9 @@ class Interrupter {
         }, null, 2);
 
         await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
+        if (!details.tiersExecuted.includes('mesh')) {
+          details.tiersExecuted.push('mesh');
+        }
         if (!details.tiersExecuted.includes('safe_path_flag_file')) {
           details.tiersExecuted.push('safe_path_flag_file');
         }

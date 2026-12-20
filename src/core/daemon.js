@@ -57,6 +57,7 @@ class IntercomDaemon {
     this._explicitAuthToken = options.authToken || null;
     this.authToken = null;
     this._ownedTokenFiles = [];
+    this._writeMessage = typeof options.writeMessage === 'function' ? options.writeMessage : writeMessage;
   }
 
   /**
@@ -274,9 +275,21 @@ class IntercomDaemon {
     }
 
     const recipient = envelope.recipient;
-    const clientSet = this.sseClients.get(recipient);
 
-    // Fast-Path: In-memory live delivery if recipient has active SSE stream
+    // Persist durably to the discrete file-mesh BEFORE Fast-Path SSE fanout
+    let writeResult;
+    try {
+      const writeFn = this._writeMessage ? this._writeMessage.bind(this) : writeMessage;
+      writeResult = await writeFn(recipient, envelope);
+    } catch (err) {
+      if (err && err.name !== 'SecurityError' && !Number.isInteger(err.statusCode)) {
+        err.statusCode = 500;
+      }
+      throw err;
+    }
+
+    // Fast-Path: In-memory live delivery only after durable persistence succeeds
+    const clientSet = this.sseClients.get(recipient);
     let deliveredCount = 0;
     if (clientSet && clientSet.size > 0) {
       const ssePacket = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
@@ -287,14 +300,12 @@ class IntercomDaemon {
       }
     }
 
-    // Always persist durably to the discrete file-mesh even on Fast-Path SSE delivery
-    await writeMessage(recipient, envelope);
-
     if (deliveredCount > 0) {
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
         deliveredClients: deliveredCount,
+        path: writeResult && writeResult.path,
         envelope: envelope.toJSON()
       };
     }
@@ -302,6 +313,7 @@ class IntercomDaemon {
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
+      path: writeResult && writeResult.path,
       envelope: envelope.toJSON()
     };
   }

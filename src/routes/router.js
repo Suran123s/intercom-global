@@ -24,15 +24,15 @@ function setCorsHeaders(req, res) {
   res.setHeader('Vary', 'Origin');
 
   if (configuredOrigins) {
-    if (configuredOrigins === '*') {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      return;
+    const allowedList = configuredOrigins.split(',').map(o => o.trim()).filter(Boolean);
+    if (allowedList.includes('*')) {
+      return { wildcardRejected: true };
     }
 
-    const allowedList = configuredOrigins.split(',').map(o => o.trim()).filter(Boolean);
     if (requestOrigin && allowedList.includes(requestOrigin)) {
       res.setHeader('Access-Control-Allow-Origin', requestOrigin);
     }
+    return { wildcardRejected: false };
   } else if (requestOrigin) {
     try {
       if (requestOrigin !== 'null') {
@@ -46,6 +46,7 @@ function setCorsHeaders(req, res) {
       }
     } catch {}
   }
+  return { wildcardRejected: false };
 }
 
 function sendError(res, err, statusCode = 400) {
@@ -589,9 +590,13 @@ const routes = [
 ];
 
 function handleRequest(req, res, ctx = {}) {
-  setCorsHeaders(req, res);
+  const corsResult = setCorsHeaders(req, res);
+  if (corsResult && corsResult.wildcardRejected) {
+    return sendError(res, 'Forbidden: wildcard ALLOWED_ORIGINS=* is not permitted', 403);
+  }
 
-  const hostValidation = validateLoopbackHost(req.headers && req.headers.host, getPort());
+  const expectedPort = ctx.port || (req.socket && req.socket.localPort) || getPort();
+  const hostValidation = validateLoopbackHost(req.headers && req.headers.host, expectedPort, expectedPort);
   if (!hostValidation.valid) {
     return sendError(res, 'Forbidden: invalid Host header', 403);
   }
