@@ -681,6 +681,37 @@ function startAutoSyncDaemon(intervalMs = 5000) {
   };
 }
 
+const SAFE_MESSAGE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+
+function validateMessageId(messageId) {
+  if (typeof messageId !== 'string' || !messageId.trim()) {
+    throw new Error('Invalid message ID: must be a non-empty string');
+  }
+  if (
+    messageId.includes('\0') ||
+    messageId.includes('/') ||
+    messageId.includes('\\') ||
+    messageId.includes('..') ||
+    !SAFE_MESSAGE_ID_REGEX.test(messageId)
+  ) {
+    throw new Error(`Invalid message ID rejected: "${messageId.replace(/\0/g, '\\0')}"`);
+  }
+  return messageId;
+}
+
+function resolveContainedPath(dir, fileName) {
+  if (typeof fileName !== 'string' || !fileName || fileName.includes('\0')) {
+    throw new Error('Invalid envelope filename rejected');
+  }
+  const resolvedDir = path.resolve(dir);
+  const resolvedTarget = path.resolve(resolvedDir, fileName);
+  const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
+  if (!resolvedTarget.startsWith(dirPrefix)) {
+    throw new Error(`Path containment violation: "${fileName}" escapes "${resolvedDir}"`);
+  }
+  return resolvedTarget;
+}
+
 module.exports = {
   getAntigravityConfig,
   getDualMailboxDirs,
@@ -689,5 +720,7 @@ module.exports = {
   syncDualMailboxes,
   syncDualMailboxesSync,
   startAutoSyncDaemon,
+  validateMessageId,
+  resolveContainedPath,
   ANTIGRAVITY_DEFAULT_URL
 };

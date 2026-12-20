@@ -1,9 +1,13 @@
 // src/core/policy.js - Offline Local Policy & Guardrail Helper for Bridges and Controllers
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 // Tightened Windows cmd.exe / .bat metacharacter guard: rejects quotes, parens, whitespace, and shell operators
 const UNSAFE_CMD_ARG_REGEX = /[\r\n\0&|;<>^%!"'()\s]/;
+// Executable path metacharacter & traversal guards (sliced from PR #36)
+const UNSAFE_COMMAND_CHARS_REGEX = /[\0\r\n&|;<>^%!$`(){}\[\]*?~"']/;
+const PATH_TRAVERSAL_SEGMENT_REGEX = /(^|[\\/])\.\.([\\/]|$)/;
 
 // ANSI escape sequences (CSI, OSC, 2-byte ESC) and ASCII control characters
 const ANSI_ESCAPE_REGEX = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
@@ -132,6 +136,18 @@ function validateAllowedCommand(command, options = {}) {
     return {
       ok: false,
       reason: `Policy guardrail rejected ${context}: control characters are not permitted in executable names`
+    };
+  }
+  if (UNSAFE_COMMAND_CHARS_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Policy guardrail rejected ${context}: shell metacharacters are not permitted in executable paths`
+    };
+  }
+  if (PATH_TRAVERSAL_SEGMENT_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Policy guardrail rejected ${context}: path traversal segments ("..") are not permitted in executable paths`
     };
   }
 
@@ -477,8 +493,48 @@ class SlidingWindowRateLimiter {
   }
 }
 
+/**
+ * Validates that a local config file is not a symlink, is a regular file, and is not
+ * world-writable (or group-writable when checkGroupWritable is enabled).
+ * Sliced & hardened from PR #36.
+ * @param {string} filePath
+ * @param {object} [options]
+ * @param {boolean} [options.checkGroupWritable=true]
+ * @returns {{ ok: boolean, stat?: fs.Stats, reason?: string }}
+ */
+function assertSafeConfigFile(filePath, options = {}) {
+  const checkGroupWritable = options.checkGroupWritable !== false;
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    return { ok: false, reason: 'Invalid config file path' };
+  }
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    return { ok: false, reason: `Unable to stat config file "${filePath}": ${err.message}` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: `Unsafe config file "${filePath}": symlinks are rejected` };
+  }
+  if (!st.isFile()) {
+    return { ok: false, reason: `Unsafe config file "${filePath}": must be a regular file` };
+  }
+  if (process.platform !== 'win32') {
+    const mode = st.mode & 0o777;
+    if ((mode & 0o002) !== 0) {
+      return { ok: false, reason: `Unsafe config file "${filePath}": file is world-writable (mode ${mode.toString(8)})` };
+    }
+    if (checkGroupWritable && (mode & 0o020) !== 0) {
+      return { ok: false, reason: `Unsafe config file "${filePath}": file is group-writable (mode ${mode.toString(8)})` };
+    }
+  }
+  return { ok: true, stat: st };
+}
+
 module.exports = {
   UNSAFE_CMD_ARG_REGEX,
+  UNSAFE_COMMAND_CHARS_REGEX,
+  PATH_TRAVERSAL_SEGMENT_REGEX,
   FORBIDDEN_SHELL_BASENAMES,
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
@@ -492,5 +548,6 @@ module.exports = {
   isLoopbackHostname,
   validateEndpointUrl,
   authorizeCloudWake,
+  assertSafeConfigFile,
   SlidingWindowRateLimiter
 };
