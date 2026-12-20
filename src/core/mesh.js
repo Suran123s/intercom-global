@@ -305,7 +305,7 @@ async function mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized,
       const shouldFsync = (options && typeof options.fsync === 'boolean')
         ? options.fsync
         : getFsyncMode() === 'strict';
-      await atomicWriteFile(targetPath, serialized, { baseDir: workspaceInbox, fsync: shouldFsync });
+      await atomicWriteFile(targetPath, serialized, { baseDir: process.cwd(), fsync: shouldFsync });
     }
   } catch {}
 }
@@ -317,7 +317,7 @@ function mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, p
     const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
     if (workspaceInbox !== primaryInboxDir) {
       const targetPath = resolveSafePath(workspaceInbox, finalFileName);
-      atomicWriteFileSync(targetPath, serialized, { baseDir: workspaceInbox });
+      atomicWriteFileSync(targetPath, serialized, { baseDir: process.cwd() });
     }
   } catch {}
 }
