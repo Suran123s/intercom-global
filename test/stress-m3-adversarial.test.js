@@ -169,7 +169,8 @@ test('Adversarial Quota: detects active session overflow (>=15) and daily overfl
 
   try {
     // 1. Exactly 15 active sessions -> quota exceeded
-    const active15 = Array.from({ length: 15 }, (_, i) => ({ id: `s_${i}` }));
+    const nowIso = new Date().toISOString();
+    const active15 = Array.from({ length: 15 }, (_, i) => ({ id: `s_${i}`, startedAt: nowIso }));
     writeLedger({
       dailyDate: new Date().toISOString().slice(0, 10),
       dailyCount: 15,
@@ -183,7 +184,7 @@ test('Adversarial Quota: detects active session overflow (>=15) and daily overfl
     assert.ok(q1.reason.includes('concurrency cap reached: 15/15'));
 
     // 2. Overflow to 20 active sessions -> strictly rejected
-    const active20 = Array.from({ length: 20 }, (_, i) => ({ id: `s_${i}` }));
+    const active20 = Array.from({ length: 20 }, (_, i) => ({ id: `s_${i}`, startedAt: nowIso }));
     writeLedger({
       dailyDate: new Date().toISOString().slice(0, 10),
       dailyCount: 20,

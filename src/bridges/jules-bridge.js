@@ -383,6 +383,7 @@ function parseSessionListOutput(rawOutput) {
       else if (upper.includes('TESTING')) status = 'TESTING';
       else if (upper.includes('QUEUED')) status = 'QUEUED';
       else if (upper.includes('FAILED') || upper.includes('ERROR')) status = 'FAILED';
+      else if (upper.includes('CANCELLED') || upper.includes('CANCELED')) status = 'CANCELLED';
 
       sessions.push({
         id,

@@ -160,12 +160,14 @@ USAGE:
   intercom peers
     Lists all connected Fast-Path peers and registered agents.
 
-  intercom jules <check|dispatch|list|pull> [options]
+  intercom jules <check|dispatch|list|pull|release|prune> [options]
     Manages Google Jules cloud VM task offloading:
-      check                     Verifies CLI auth, git status, and concurrency/daily quota
+      check [--sync]            Verifies CLI auth, git status, and concurrency/daily quota
       dispatch <spec.json>      Validates 5-pillar spec and dispatches task to Jules
-      list                      Lists active and completed remote Jules sessions
-      pull <sessionId> [--apply] Fetches or applies session patch
+      list [--sync]             Lists active and completed remote Jules sessions
+      pull <sessionId> [--apply] Fetches or applies session patch and releases quota slot
+      release <sessionId>       Releases a session slot from the local concurrency ledger
+      prune                     Prunes stale sessions and expired reservations from the ledger
 
   intercom governance <check|verify-action> [options]
     Enforces Teamwork Execution & Governance Invariants:
@@ -785,15 +787,23 @@ async function run(rawArgv = process.argv.slice(2)) {
         const isDryRun = flags['dry-run'] || flags.dryRun || process.env.JULES_DRY_RUN === 'true';
 
         if (sub === 'check') {
-          console.log('\n=== GOOGLE JULES ENVIRONMENT & QUOTA CHECK ===');
+          const syncRemote = Boolean(flags.sync || flags['sync-remote'] || flags.syncRemote);
+          const limits = julesDelegator.getJulesLimits();
           const env = await julesBridge.checkJulesEnvironment({ dryRun: isDryRun });
+          const quota = await julesDelegator.checkQuota({ dryRun: isDryRun, syncRemote });
+
+          if (flags.json) {
+            console.log(JSON.stringify({ env, quota, limits, syncRemote }));
+            break;
+          }
+
+          console.log('\n=== GOOGLE JULES ENVIRONMENT & QUOTA CHECK ===');
           console.log(`  CLI Installed    : ${env.installed ? 'YES (' + env.version + ')' : 'NO'}`);
           console.log(`  Authenticated    : ${env.authenticated ? 'YES' : 'NO'}`);
           console.log(`  Inside Git Repo  : ${env.inGitRepo ? 'YES' : 'NO'}`);
-
-          const quota = await julesDelegator.checkQuota({ dryRun: isDryRun });
-          console.log(`  Active Sessions  : ${quota.activeSessions} / ${julesDelegator.JULES_LIMITS.MAX_CONCURRENT_SESSIONS}`);
-          console.log(`  Daily Sessions   : ${quota.dailySessions} / ${julesDelegator.JULES_LIMITS.MAX_DAILY_SESSIONS}`);
+          console.log(`  Remote Synced    : ${syncRemote ? 'YES' : 'NO'}`);
+          console.log(`  Active Sessions  : ${quota.activeSessions} / ${limits.MAX_CONCURRENT_SESSIONS}`);
+          console.log(`  Daily Sessions   : ${quota.dailySessions} / ${limits.MAX_DAILY_SESSIONS}`);
           console.log(`  Quota Available  : ${quota.available ? 'YES' : 'NO (' + quota.reason + ')'}\n`);
           break;
         }
@@ -842,6 +852,10 @@ async function run(rawArgv = process.argv.slice(2)) {
         }
 
         if (sub === 'list' || sub === 'status') {
+          const syncRemote = Boolean(flags.sync || flags['sync-remote'] || flags.syncRemote);
+          if (syncRemote) {
+            await julesDelegator.checkQuota({ dryRun: isDryRun, syncRemote: true });
+          }
           const sessions = await julesBridge.listSessions({ dryRun: isDryRun });
           if (flags.json) {
             console.log(JSON.stringify(sessions));
@@ -870,14 +884,49 @@ async function run(rawArgv = process.argv.slice(2)) {
             apply: flags.apply === true,
             dryRun: isDryRun
           });
-          console.log(`[JULES PULL SUCCESS] Session: ${sessionId} (Applied: ${pullRes.applied})`);
+          const releaseRes = await julesDelegator.releaseSession(pullRes.sessionId || sessionId);
+          console.log(`[JULES PULL SUCCESS] Session: ${pullRes.sessionId || sessionId} (Applied: ${pullRes.applied}, Released: ${releaseRes.released}, Active: ${releaseRes.activeSessions})`);
           if (!flags.apply) {
             console.log(pullRes.patch);
           }
           break;
         }
 
-        console.error(`Unknown jules command: "${sub}". Use check, dispatch, list, or pull.`);
+        if (sub === 'release') {
+          const sessionId = _[2] || flags.session || flags.id;
+          if (!sessionId) {
+            console.error('Error: Session ID required. Usage: intercom jules release <sessionId>');
+            process.exitCode = 1;
+            return;
+          }
+          const limits = julesDelegator.getJulesLimits();
+          const releaseRes = await julesDelegator.releaseSession(sessionId);
+          if (flags.json) {
+            console.log(JSON.stringify(releaseRes));
+            break;
+          }
+          console.log(`[JULES RELEASE] Session: ${releaseRes.sessionId} (Released: ${releaseRes.released})`);
+          console.log(`  Active Sessions  : ${releaseRes.activeSessions} / ${limits.MAX_CONCURRENT_SESSIONS}`);
+          console.log(`  Daily Sessions   : ${releaseRes.dailySessions} / ${limits.MAX_DAILY_SESSIONS}`);
+          console.log(`  Quota Available  : ${releaseRes.available ? 'YES' : 'NO (' + releaseRes.reason + ')'}`);
+          break;
+        }
+
+        if (sub === 'prune') {
+          const limits = julesDelegator.getJulesLimits();
+          const pruneRes = await julesDelegator.pruneLedger();
+          if (flags.json) {
+            console.log(JSON.stringify(pruneRes));
+            break;
+          }
+          console.log(`[JULES PRUNE] Pruned ${pruneRes.prunedCount} stale session(s).`);
+          console.log(`  Active Sessions  : ${pruneRes.activeSessions} / ${limits.MAX_CONCURRENT_SESSIONS}`);
+          console.log(`  Daily Sessions   : ${pruneRes.dailySessions} / ${limits.MAX_DAILY_SESSIONS}`);
+          console.log(`  Quota Available  : ${pruneRes.available ? 'YES' : 'NO (' + pruneRes.reason + ')'}`);
+          break;
+        }
+
+        console.error(`Unknown jules command: "${sub}". Use check, dispatch, list, pull, release, or prune.`);
         process.exitCode = 1;
         break;
       }

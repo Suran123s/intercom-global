@@ -5,7 +5,8 @@ const os = require('os');
 const crypto = require('crypto');
 const julesBridge = require('../bridges/jules-bridge');
 const { getMeshDir } = require('../config');
-const { withLock, withLockSync, atomicWriteFileSync } = require('./mesh');
+const { withLock, withLockSync } = require('./mesh');
+const { safeAtomicWriteFileSync, safeReadFileSync, safeMkdirSync } = require('./safe-fs');
 
 class FileBoundaryExceededError extends Error {
   constructor(message, fileCount, files) {
@@ -25,6 +26,10 @@ const JULES_LIMITS = {
 };
 
 const DEFAULT_SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const DEFAULT_RESERVATION_TTL_MS = 60 * 1000; // 60 seconds for in-flight dispatch reservations
+
+const ACTIVE_REMOTE_STATUSES = new Set(['EXECUTING', 'PLANNING', 'QUEUED', 'TESTING']);
+const TERMINAL_REMOTE_STATUSES = new Set(['COMPLETED', 'DONE', 'FAILED', 'ERROR', 'CANCELLED', 'CANCELED']);
 
 function parsePositiveInt(val, fallback) {
   if (val === undefined || val === null || val === '') return fallback;
@@ -66,13 +71,17 @@ function getSessionTtlMs() {
   return parsePositiveInt(process.env.JULES_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
 }
 
+function getReservationTtlMs() {
+  return parsePositiveInt(process.env.JULES_RESERVATION_TTL_MS, DEFAULT_RESERVATION_TTL_MS);
+}
+
 function getLedgerPath() {
   const explicitFile = process.env.JULES_LEDGER_FILE && process.env.JULES_LEDGER_FILE.trim();
   if (explicitFile) {
     const resolved = path.isAbsolute(explicitFile) ? explicitFile : path.resolve(process.cwd(), explicitFile);
     const dir = path.dirname(resolved);
     if (!fs.existsSync(dir)) {
-      try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+      try { safeMkdirSync(dir, { recursive: true }); } catch {}
     }
     return resolved;
   }
@@ -80,7 +89,7 @@ function getLedgerPath() {
   const meshEnv = process.env.INTERCOM_MESH_DIR && process.env.INTERCOM_MESH_DIR.trim();
   const dir = meshEnv ? getMeshDir() : path.join(os.homedir(), '.intercom-global');
   if (!fs.existsSync(dir)) {
-    try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+    try { safeMkdirSync(dir, { recursive: true }); } catch {}
   }
   return path.join(dir, 'jules-ledger.json');
 }
@@ -90,16 +99,26 @@ function getLedgerLockMeshDir() {
   return meshEnv ? getMeshDir() : path.dirname(getLedgerPath());
 }
 
-function pruneStaleSessions(ledger, ttlMs = getSessionTtlMs()) {
+function pruneStaleSessions(ledger, ttlMs = getSessionTtlMs(), reservationTtlMs = getReservationTtlMs()) {
   if (!ledger || !Array.isArray(ledger.activeSessions)) return false;
   if (ttlMs <= 0) return false;
   const now = Date.now();
   const before = ledger.activeSessions.length;
   ledger.activeSessions = ledger.activeSessions.filter((s) => {
     if (!s || typeof s !== 'object') return false;
-    if (!s.startedAt) return true;
+    if (!s.startedAt) return false;
     const startedMs = new Date(s.startedAt).getTime();
-    if (!Number.isFinite(startedMs)) return true;
+    if (!Number.isFinite(startedMs)) return false;
+
+    if (s.pending === true || s.status === 'PENDING') {
+      if (s.expiresAt !== undefined && s.expiresAt !== null) {
+        const expiresMs = new Date(s.expiresAt).getTime();
+        if (!Number.isFinite(expiresMs) || now > expiresMs) return false;
+      }
+      const effectivePendingTtl = reservationTtlMs > 0 ? Math.min(ttlMs, reservationTtlMs) : ttlMs;
+      return (now - startedMs) <= effectivePendingTtl;
+    }
+
     return (now - startedMs) <= ttlMs;
   });
   return ledger.activeSessions.length !== before;
@@ -119,7 +138,7 @@ function readLedgerUnlocked() {
   }
 
   try {
-    const raw = fs.readFileSync(filePath, 'utf8');
+    const raw = safeReadFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return defaultLedger;
 
@@ -139,21 +158,7 @@ function readLedgerUnlocked() {
 
 function writeLedgerUnlocked(ledger) {
   const filePath = getLedgerPath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  try {
-    atomicWriteFileSync(filePath, JSON.stringify(ledger, null, 2));
-  } catch {
-    const tmp = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2), 'utf8');
-      fs.renameSync(tmp, filePath);
-    } finally {
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
-    }
-  }
+  safeAtomicWriteFileSync(filePath, JSON.stringify(ledger, null, 2));
 }
 
 function readLedger() {
@@ -428,33 +433,212 @@ function evaluateQuotaAgainstLedger(ledger, limits) {
  */
 async function checkQuota(options = {}) {
   const limits = getJulesLimits();
-  let liveSessions = null;
+  let remoteSyncData = null;
+  const syncStartedAtMs = Date.now();
 
   // Optionally query live sessions outside lock to avoid holding lock over subprocess call
   if (options.syncRemote && !options.dryRun) {
     try {
       const live = await julesBridge.listSessions();
-      liveSessions = live
-        .filter(s => s.status === 'EXECUTING' || s.status === 'PLANNING' || s.status === 'QUEUED')
-        .map(s => ({
-          id: s.id,
-          startedAt: s.timestamp || new Date().toISOString()
-        }));
+      const active = [];
+      const terminalIds = new Set();
+
+      for (const s of Array.isArray(live) ? live : []) {
+        if (!s || !s.id) continue;
+        const normalizedStatus = String(s.status || '').toUpperCase();
+        if (ACTIVE_REMOTE_STATUSES.has(normalizedStatus)) {
+          const tsMs = s.timestamp ? new Date(s.timestamp).getTime() : NaN;
+          active.push({
+            id: s.id,
+            status: normalizedStatus,
+            startedAt: Number.isFinite(tsMs) ? new Date(tsMs).toISOString() : new Date(syncStartedAtMs).toISOString(),
+            repo: s.repo
+          });
+        } else if (TERMINAL_REMOTE_STATUSES.has(normalizedStatus)) {
+          terminalIds.add(s.id);
+        }
+      }
+
+      remoteSyncData = { active, terminalIds };
     } catch {}
   }
 
   return withLock('jules_ledger', async () => {
     const ledger = readLedgerUnlocked();
-    if (liveSessions !== null) {
-      ledger.activeSessions = liveSessions;
+    const pruned = pruneStaleSessions(ledger);
+
+    if (remoteSyncData !== null) {
+      const existingById = new Map();
+      for (const local of ledger.activeSessions) {
+        if (local && local.id) {
+          existingById.set(local.id, local);
+        }
+      }
+
+      const merged = new Map();
+
+      // 1. Add remote active sessions (including TESTING), preserving local metadata where present
+      for (const remote of remoteSyncData.active) {
+        const local = existingById.get(remote.id);
+        const localStartedMs = local && local.startedAt ? new Date(local.startedAt).getTime() : NaN;
+        merged.set(remote.id, {
+          ...(local || {}),
+          id: remote.id,
+          status: remote.status,
+          startedAt: Number.isFinite(localStartedMs) ? local.startedAt : remote.startedAt,
+          ...(remote.repo && !(local && local.repo) ? { repo: remote.repo } : {})
+        });
+      }
+
+      // 2. Preserve in-flight pending reservations and concurrent dispatches started after remote query began
+      for (const local of ledger.activeSessions) {
+        if (!local || !local.id) continue;
+        if (merged.has(local.id)) continue;
+        if (remoteSyncData.terminalIds.has(local.id)) continue;
+
+        const isPending = local.pending === true || local.status === 'PENDING';
+        const startedMs = new Date(local.startedAt).getTime();
+        const startedAfterSync = Number.isFinite(startedMs) && startedMs >= syncStartedAtMs;
+
+        if (isPending || startedAfterSync) {
+          merged.set(local.id, local);
+        }
+      }
+
+      ledger.activeSessions = Array.from(merged.values());
       writeLedgerUnlocked(ledger);
-    } else {
-      const pruned = pruneStaleSessions(ledger);
-      if (pruned && !options.dryRun) {
-        writeLedgerUnlocked(ledger);
+    } else if (pruned && !options.dryRun) {
+      writeLedgerUnlocked(ledger);
+    }
+
+    return evaluateQuotaAgainstLedger(ledger, limits);
+  }, { meshDir: getLedgerLockMeshDir() });
+}
+
+/**
+ * Idempotently releases an active or pending Jules session slot from the ledger.
+ * Does not decrement dailyCount because daily caps measure total UTC-day dispatches.
+ * @param {string} sessionId
+ * @returns {Promise<{ released: boolean, sessionId: string, removedCount: number, activeSessions: number, dailySessions: number, available: boolean, quotaExceeded: boolean, reason?: string }>}
+ */
+async function releaseSession(sessionId) {
+  if (!sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
+    throw new Error('Session ID is required to release a Jules session');
+  }
+  const cleanId = sessionId.trim();
+  const limits = getJulesLimits();
+
+  return withLock('jules_ledger', async () => {
+    const ledger = readLedgerUnlocked();
+    const pruned = pruneStaleSessions(ledger);
+    const before = ledger.activeSessions.length;
+
+    ledger.activeSessions = ledger.activeSessions.filter(
+      (s) => s && s.id !== cleanId && s.reservationId !== cleanId
+    );
+    const removedCount = before - ledger.activeSessions.length;
+
+    if (removedCount > 0 || pruned) {
+      writeLedgerUnlocked(ledger);
+    }
+
+    const quota = evaluateQuotaAgainstLedger(ledger, limits);
+    return {
+      released: removedCount > 0,
+      sessionId: cleanId,
+      removedCount,
+      activeSessions: quota.activeSessions,
+      dailySessions: quota.dailySessions,
+      available: quota.available,
+      quotaExceeded: quota.quotaExceeded,
+      ...(quota.reason ? { reason: quota.reason } : {})
+    };
+  }, { meshDir: getLedgerLockMeshDir() });
+}
+
+/**
+ * Reconciles a session's status; automatically releases the slot on terminal statuses
+ * (COMPLETED, DONE, FAILED, ERROR, CANCELLED, CANCELED).
+ * @param {string} sessionId
+ * @param {string} status
+ * @returns {Promise<object>}
+ */
+async function syncSessionStatus(sessionId, status) {
+  if (!sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
+    throw new Error('Session ID is required to synchronize session status');
+  }
+  const cleanId = sessionId.trim();
+  const normalizedStatus = String(status || '').trim().toUpperCase();
+
+  if (TERMINAL_REMOTE_STATUSES.has(normalizedStatus)) {
+    const releaseRes = await releaseSession(cleanId);
+    return { ...releaseRes, status: normalizedStatus };
+  }
+
+  const limits = getJulesLimits();
+  return withLock('jules_ledger', async () => {
+    const ledger = readLedgerUnlocked();
+    const pruned = pruneStaleSessions(ledger);
+    let updated = false;
+
+    for (const s of ledger.activeSessions) {
+      if (s && (s.id === cleanId || s.reservationId === cleanId)) {
+        if (normalizedStatus && s.status !== normalizedStatus) {
+          s.status = normalizedStatus;
+          updated = true;
+        }
       }
     }
-    return evaluateQuotaAgainstLedger(ledger, limits);
+
+    if (updated || pruned) {
+      writeLedgerUnlocked(ledger);
+    }
+
+    const quota = evaluateQuotaAgainstLedger(ledger, limits);
+    return {
+      released: false,
+      updated,
+      sessionId: cleanId,
+      status: normalizedStatus,
+      activeSessions: quota.activeSessions,
+      dailySessions: quota.dailySessions,
+      available: quota.available,
+      quotaExceeded: quota.quotaExceeded,
+      ...(quota.reason ? { reason: quota.reason } : {})
+    };
+  }, { meshDir: getLedgerLockMeshDir() });
+}
+
+/**
+ * Acquires the ledger lock, prunes stale active sessions and expired pending reservations,
+ * persists any changes, and returns updated quota stats.
+ * @param {object} [options] { ttlMs?: number, reservationTtlMs?: number }
+ * @returns {Promise<{ prunedCount: number, activeSessions: number, dailySessions: number, available: boolean, quotaExceeded: boolean, reason?: string }>}
+ */
+async function pruneLedger(options = {}) {
+  const limits = getJulesLimits();
+  const ttlMs = options.ttlMs !== undefined ? options.ttlMs : getSessionTtlMs();
+  const reservationTtlMs = options.reservationTtlMs !== undefined ? options.reservationTtlMs : getReservationTtlMs();
+
+  return withLock('jules_ledger', async () => {
+    const ledger = readLedgerUnlocked();
+    const before = ledger.activeSessions.length;
+    const pruned = pruneStaleSessions(ledger, ttlMs, reservationTtlMs);
+    const prunedCount = before - ledger.activeSessions.length;
+
+    if (pruned) {
+      writeLedgerUnlocked(ledger);
+    }
+
+    const quota = evaluateQuotaAgainstLedger(ledger, limits);
+    return {
+      prunedCount,
+      activeSessions: quota.activeSessions,
+      dailySessions: quota.dailySessions,
+      available: quota.available,
+      quotaExceeded: quota.quotaExceeded,
+      ...(quota.reason ? { reason: quota.reason } : {})
+    };
   }, { meshDir: getLedgerLockMeshDir() });
 }
 
@@ -533,40 +717,111 @@ async function dispatchTask(taskSpec = {}, options = {}) {
   const prompt = generatePillars({ ...spec, targetFiles });
   validateJulesPrompt(prompt);
 
-  // 6. Dispatch via Jules Bridge
-  const sessionResult = await julesBridge.newSession(prompt, {
-    repo: spec.repo,
-    parallel: spec.parallel,
-    dryRun: options.dryRun
-  });
-
-  // 7. Atomic CAS-locked check-increment-write on ledger
+  // 6. Phase 1: Reserve slot under CAS lock before spawning remote session
   const limits = getJulesLimits();
-  const ledgerSummary = await withLock('jules_ledger', async () => {
+  const reservationTtlMs = getReservationTtlMs();
+  const reservation = await withLock('jules_ledger', async () => {
     const ledger = readLedgerUnlocked();
-    pruneStaleSessions(ledger);
+    const pruned = pruneStaleSessions(ledger);
     const currentQuota = evaluateQuotaAgainstLedger(ledger, limits);
     if (!currentQuota.available) {
-      return { quotaExceeded: true, reason: currentQuota.reason };
+      if (pruned && !options.dryRun) {
+        writeLedgerUnlocked(ledger);
+      }
+      return { reserved: false, reason: currentQuota.reason };
     }
+
+    const nowMs = Date.now();
+    const reservationId = `pending_${process.pid}_${nowMs}_${crypto.randomUUID().slice(0, 8)}`;
     ledger.dailyCount += 1;
     ledger.activeSessions.push({
-      id: sessionResult.sessionId,
-      startedAt: new Date().toISOString(),
+      id: reservationId,
+      reservationId,
+      startedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + reservationTtlMs).toISOString(),
+      status: 'PENDING',
+      pending: true,
       files: targetFiles,
-      repo: sessionResult.repo
+      repo: spec.repo || 'current'
     });
     writeLedgerUnlocked(ledger);
     return {
-      quotaExceeded: false,
+      reserved: true,
+      reservationId,
+      dailyDate: ledger.dailyDate
+    };
+  }, { meshDir: getLedgerLockMeshDir() });
+
+  if (!reservation.reserved) {
+    return handleFallback(spec, reservation.reason);
+  }
+
+  // 7. Dispatch via Jules Bridge outside lock (subprocess may take up to 30s)
+  let sessionResult;
+  try {
+    sessionResult = await julesBridge.newSession(prompt, {
+      repo: spec.repo,
+      parallel: spec.parallel,
+      dryRun: options.dryRun
+    });
+    if (!sessionResult || !sessionResult.sessionId) {
+      throw new Error('Jules bridge did not return a valid sessionId');
+    }
+  } catch (err) {
+    // Phase 2a: Roll back pending reservation and dailyCount increment on error/timeout
+    await withLock('jules_ledger', async () => {
+      const ledger = readLedgerUnlocked();
+      const before = ledger.activeSessions.length;
+      ledger.activeSessions = ledger.activeSessions.filter(
+        (s) => s && s.id !== reservation.reservationId && s.reservationId !== reservation.reservationId
+      );
+      const removed = before - ledger.activeSessions.length;
+      if (removed > 0 && ledger.dailyDate === reservation.dailyDate && ledger.dailyCount > 0) {
+        ledger.dailyCount -= 1;
+      }
+      writeLedgerUnlocked(ledger);
+    }, { meshDir: getLedgerLockMeshDir() });
+    throw err;
+  }
+
+  // 8. Phase 2b: Commit reservation with returned sessionId (or release if terminal)
+  const normalizedResultStatus = String(sessionResult.status || 'QUEUED').toUpperCase();
+  const isTerminalResult = TERMINAL_REMOTE_STATUSES.has(normalizedResultStatus);
+
+  const ledgerSummary = await withLock('jules_ledger', async () => {
+    const ledger = readLedgerUnlocked();
+    pruneStaleSessions(ledger);
+
+    const pendingIdx = ledger.activeSessions.findIndex(
+      (s) => s && (s.id === reservation.reservationId || s.reservationId === reservation.reservationId)
+    );
+
+    if (isTerminalResult) {
+      if (pendingIdx !== -1) {
+        ledger.activeSessions.splice(pendingIdx, 1);
+      }
+    } else {
+      const committedEntry = {
+        id: sessionResult.sessionId,
+        startedAt: new Date().toISOString(),
+        status: normalizedResultStatus,
+        files: targetFiles,
+        repo: sessionResult.repo
+      };
+
+      if (pendingIdx !== -1) {
+        ledger.activeSessions[pendingIdx] = committedEntry;
+      } else if (!ledger.activeSessions.some((s) => s && s.id === sessionResult.sessionId)) {
+        ledger.activeSessions.push(committedEntry);
+      }
+    }
+
+    writeLedgerUnlocked(ledger);
+    return {
       activeSessions: ledger.activeSessions.length,
       dailyCount: ledger.dailyCount
     };
   }, { meshDir: getLedgerLockMeshDir() });
-
-  if (ledgerSummary.quotaExceeded) {
-    return handleFallback(spec, ledgerSummary.reason);
-  }
 
   return {
     status: 'DISPATCHED',
@@ -584,6 +839,10 @@ async function dispatchTask(taskSpec = {}, options = {}) {
 
 module.exports = {
   JULES_LIMITS,
+  DEFAULT_SESSION_TTL_MS,
+  DEFAULT_RESERVATION_TTL_MS,
+  ACTIVE_REMOTE_STATUSES,
+  TERMINAL_REMOTE_STATUSES,
   getJulesLimits,
   getLedgerPath,
   FileBoundaryExceededError,
@@ -592,7 +851,11 @@ module.exports = {
   validateFileBoundary,
   generatePillars,
   validateJulesPrompt,
+  pruneStaleSessions,
+  pruneLedger,
   checkQuota,
+  releaseSession,
+  syncSessionStatus,
   handleFallback,
   dispatchTask,
   readLedger,
