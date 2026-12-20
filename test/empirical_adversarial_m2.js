@@ -20,7 +20,7 @@ const {
   consumeInterruptFlag
 } = require('../src/core/interrupter');
 const { IntercomDaemon } = require('../src/core/daemon');
-const { MESH_DIR } = require('../src/config');
+const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 const RESULTS = [];
 
@@ -119,6 +119,8 @@ async function testLiveAgentInterruption() {
     stdio: ['pipe', 'pipe', 'pipe']
   });
 
+  const exitCodePromise = new Promise(resolve => child.once('close', resolve));
+
   let childOutput = '';
   child.stdout.on('data', chunk => { childOutput += chunk.toString(); });
 
@@ -133,7 +135,7 @@ async function testLiveAgentInterruption() {
   const interruptDuration = Date.now() - interruptStart;
 
   // Wait for child to exit
-  const exitCode = await new Promise(resolve => child.on('close', resolve));
+  const exitCode = await exitCodePromise;
 
   // Verify Safe-Path discrete envelope exists in inbox
   const inbox = readInboxSync(targetAgent);
@@ -375,11 +377,11 @@ async function testDaemonInterruptRecursion() {
   const start = Date.now();
   const testPort = 4166;
   const daemon = new IntercomDaemon({ port: testPort });
+  const targetAgent = 'recursion_test_' + Date.now();
   await daemon.start();
 
   try {
     const interrupter = new Interrupter({ port: testPort });
-    const targetAgent = 'recursion_test_' + Date.now();
 
     // Call sendHttpInterrupt
     const startReq = Date.now();
@@ -395,30 +397,37 @@ async function testDaemonInterruptRecursion() {
   } catch (err) {
     recordResult('Daemon Interruption HTTP Delegation', 'FAIL', Date.now() - start, {}, err);
   } finally {
+    try { await consumeInterruptFlag(targetAgent); } catch {}
+    try { await clearInbox(targetAgent); } catch {}
     await daemon.stop();
   }
 }
 
 async function runAll() {
-  console.log('================================================================================');
-  console.log('    CHALLENGER 2: EMPIRICAL ADVERSARIAL STRESS-TEST HARNESS (MILESTONE 2)       ');
-  console.log('================================================================================\n');
+  const iso = createIsolatedMeshEnv('intercom-m2-');
+  try {
+    console.log('================================================================================');
+    console.log('    CHALLENGER 2: EMPIRICAL ADVERSARIAL STRESS-TEST HARNESS (MILESTONE 2)       ');
+    console.log('================================================================================\n');
 
-  await testReadInboxDeadlock();
-  await testLiveAgentInterruption();
-  await testDaemonDualTransport();
-  await testPortCollision();
-  await testDaemonInterruptRecursion();
+    await testReadInboxDeadlock();
+    await testLiveAgentInterruption();
+    await testDaemonDualTransport();
+    await testPortCollision();
+    await testDaemonInterruptRecursion();
 
-  console.log('\n================================================================================');
-  console.log('                            EXECUTION SUMMARY REPORT                            ');
-  console.log('================================================================================');
-  const passed = RESULTS.filter(r => r.status === 'PASS').length;
-  const failed = RESULTS.filter(r => r.status === 'FAIL').length;
-  console.log(`TOTAL TESTS: ${RESULTS.length} | PASSED: ${passed} | FAILED: ${failed}`);
-  console.log('================================================================================');
+    console.log('\n================================================================================');
+    console.log('                            EXECUTION SUMMARY REPORT                            ');
+    console.log('================================================================================');
+    const passed = RESULTS.filter(r => r.status === 'PASS').length;
+    const failed = RESULTS.filter(r => r.status === 'FAIL').length;
+    console.log(`TOTAL TESTS: ${RESULTS.length} | PASSED: ${passed} | FAILED: ${failed}`);
+    console.log('================================================================================');
 
-  return { total: RESULTS.length, passed, failed, results: RESULTS };
+    return { total: RESULTS.length, passed, failed, results: RESULTS };
+  } finally {
+    iso.cleanup();
+  }
 }
 
 if (require.main === module) {
