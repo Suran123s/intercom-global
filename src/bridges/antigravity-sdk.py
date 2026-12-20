@@ -1,9 +1,45 @@
 # src/bridges/antigravity-sdk.py - Antigravity Python SDK Bridge
 import os
+import re
 import sys
 import json
 import tempfile
 from pathlib import Path
+
+SAFE_AGENT_REGEX = re.compile(r"^[a-zA-Z0-9_-]+$")
+DOS_DEVICE_REGEX = re.compile(
+    r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$",
+    re.IGNORECASE,
+)
+
+
+def validate_agent_name(agent_name: str) -> str:
+    """Strictly validate an agent identifier, rejecting traversal, separators, null/control bytes, and DOS devices."""
+    if not isinstance(agent_name, str) or not agent_name or agent_name != agent_name.strip():
+        raise ValueError(f"Invalid agent_name: {agent_name!r}")
+    if "\x00" in agent_name or any(ord(ch) < 32 or ord(ch) == 127 for ch in agent_name):
+        raise ValueError(f"Control characters rejected in agent_name: {agent_name!r}")
+    if ".." in agent_name or "/" in agent_name or "\\" in agent_name:
+        raise ValueError(f"Path traversal rejected in agent_name: {agent_name!r}")
+    if DOS_DEVICE_REGEX.match(agent_name):
+        raise ValueError(f"Reserved Windows DOS device name rejected: {agent_name!r}")
+    if not SAFE_AGENT_REGEX.match(agent_name):
+        raise ValueError(
+            f"Invalid agent_name {agent_name!r}: only [a-zA-Z0-9_-]+ characters are allowed"
+        )
+    return agent_name
+
+
+def _is_contained_path(target: Path, base_dir: Path) -> bool:
+    """Verify target is not a symlink and resolves strictly inside base_dir."""
+    try:
+        if target.is_symlink():
+            return False
+        resolved_base = base_dir.resolve()
+        resolved_target = target.resolve()
+        return resolved_target.is_relative_to(resolved_base) and resolved_target != resolved_base
+    except OSError:
+        return False
 
 # Ensure UTF-8 stdout on Windows
 if sys.platform == "win32":
@@ -83,32 +119,38 @@ def check_inbox(agent_name="antigravity"):
     unread = []
     seen_ids = set()
     mesh_dir = get_mesh_dir()
-    clean_agent = str(agent_name or "antigravity").lower()
+    validated_agent = validate_agent_name(agent_name)
+    clean_agent = validated_agent.lower()
 
     # 1. Discrete Inboxes (Configured/Global Mesh & Local Workspace)
-    candidate_inboxes = [
-        mesh_dir / "inbox" / clean_agent,
-        Path.cwd() / ".agents" / "mesh" / "inbox" / clean_agent
+    candidate_roots = [
+        mesh_dir / "inbox",
+        Path.cwd() / ".agents" / "mesh" / "inbox",
     ]
     if not os.environ.get("INTERCOM_MESH_DIR", "").strip():
         home_dir = os.environ.get("USERPROFILE") or os.environ.get("HOME")
         if home_dir:
-            candidate_inboxes.append(Path(home_dir) / ".intercom-global" / "mesh" / "inbox" / clean_agent)
+            candidate_roots.append(Path(home_dir) / ".intercom-global" / "mesh" / "inbox")
 
-    # Deduplicate resolved paths while preserving order
+    # Deduplicate resolved paths while preserving order and enforcing containment
     unique_inboxes = []
     seen_dirs = set()
-    for d in candidate_inboxes:
-        resolved = str(d.resolve())
+    for base_root in candidate_roots:
+        candidate_dir = base_root / clean_agent
+        if not _is_contained_path(candidate_dir, base_root):
+            continue
+        resolved = str(candidate_dir.resolve())
         if resolved not in seen_dirs:
             seen_dirs.add(resolved)
-            unique_inboxes.append(d)
+            unique_inboxes.append(candidate_dir)
 
     for inbox_dir in unique_inboxes:
-        if not inbox_dir.exists():
+        if not inbox_dir.exists() or inbox_dir.is_symlink():
             continue
         for json_file in sorted(inbox_dir.glob("*.json")):
             if json_file.name.startswith(".tmp_") or json_file.name.startswith("."):
+                continue
+            if not _is_contained_path(json_file, inbox_dir):
                 continue
             try:
                 with open(json_file, "r", encoding="utf-8") as f:
@@ -141,7 +183,7 @@ def check_inbox(agent_name="antigravity"):
 
     # 2. Legacy Monolithic Fallback (mesh/<agent_name>.json)
     legacy_file = mesh_dir / f"{clean_agent}.json"
-    if legacy_file.exists():
+    if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
             with open(legacy_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -165,6 +207,8 @@ def check_inbox(agent_name="antigravity"):
                     try:
                         with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
                             json.dump(data, tf, indent=2)
+                        if not _is_contained_path(legacy_file, mesh_dir):
+                            raise ValueError(f"Unsafe legacy_file target rejected: {legacy_file}")
                         os.replace(tmp_path, legacy_file)
                     finally:
                         if os.path.exists(tmp_path):

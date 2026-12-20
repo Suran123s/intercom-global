@@ -7,6 +7,17 @@ const { wakeCliAgent, wakeOpenCodeAgent, wakeHermesAgent, wakeAgent } = require(
 const { readInbox } = require('../src/core/mesh');
 const { withIsolatedMeshEnv, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
+let originalConsoleLog;
+test.before(() => {
+  originalConsoleLog = console.log;
+  console.log = () => {};
+});
+test.after(() => {
+  if (originalConsoleLog) {
+    console.log = originalConsoleLog;
+  }
+});
+
 test('wakeCliAgent writes to mailbox with beep and unread status', (t) => {
   withIsolatedMeshEnv(t, 'intercom-autowake-cli-');
   const agent = 'wake-test-' + Date.now();
@@ -35,16 +46,17 @@ test('wakeOpenCodeAgent connects to OpenCode API server when present', async (t)
   let receivedPrompt = false;
 
   const mockOpenCodeServer = http.createServer((req, res) => {
+    req.resume();
     if (req.url === '/session' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
       return res.end(JSON.stringify([{ id: 'sess-123' }]));
     }
     if (req.url === '/session/sess-123/prompt_async' && req.method === 'POST') {
       receivedPrompt = true;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
       return res.end(JSON.stringify({ status: 'ok' }));
     }
-    res.writeHead(404);
+    res.writeHead(404, { 'Connection': 'close' });
     res.end();
   });
 
@@ -57,14 +69,12 @@ test('wakeOpenCodeAgent connects to OpenCode API server when present', async (t)
     await closeServer(mockOpenCodeServer);
   });
 
-  await new Promise(resolve => {
-    wakeOpenCodeAgent('opencode', 'Test wake task', (result) => {
-      assert.strictEqual(result.delivered, true);
-      assert.strictEqual(result.session, 'sess-123');
-      assert.strictEqual(receivedPrompt, true);
-      resolve();
-    });
+  const result = await new Promise((resolve) => {
+    wakeOpenCodeAgent('opencode', 'Test wake task', resolve);
   });
+  assert.strictEqual(result.delivered, true);
+  assert.strictEqual(result.session, 'sess-123');
+  assert.strictEqual(receivedPrompt, true);
 });
 
 test('wakeHermesAgent connects to Hermes Gateway API when present', async (t) => {
@@ -72,12 +82,13 @@ test('wakeHermesAgent connects to Hermes Gateway API when present', async (t) =>
   let receivedChat = false;
 
   const mockHermesServer = http.createServer((req, res) => {
+    req.resume();
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
       receivedChat = true;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
       return res.end(JSON.stringify({ id: 'chatcmpl-123', choices: [{ message: { content: 'Ack' } }] }));
     }
-    res.writeHead(404);
+    res.writeHead(404, { 'Connection': 'close' });
     res.end();
   });
 
@@ -90,30 +101,33 @@ test('wakeHermesAgent connects to Hermes Gateway API when present', async (t) =>
     await closeServer(mockHermesServer);
   });
 
-  await new Promise(resolve => {
-    wakeHermesAgent('hermes', 'Test hermes task', (result) => {
-      assert.strictEqual(result.delivered, true);
-      assert.strictEqual(receivedChat, true);
-      resolve();
-    });
+  const result = await new Promise((resolve) => {
+    wakeHermesAgent('hermes', 'Test hermes task', resolve);
   });
+  assert.strictEqual(result.delivered, true);
+  assert.strictEqual(receivedChat, true);
 });
 
 test('wakeAgent coordinates channel dispatch and invokes callback with report', async (t) => {
-  withIsolatedMeshEnv(t, 'intercom-autowake-rep-');
+  const { root } = withIsolatedMeshEnv(t, 'intercom-autowake-rep-');
+  const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = path.join(root, 'pi-agent');
+  t.after(() => {
+    if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+  });
+
   const agent = 'wake-report-test-' + Date.now();
 
-  await new Promise((resolve) => {
-    wakeAgent(agent, 'Test full wake report', (report) => {
-      assert.strictEqual(report.target, agent);
-      assert.ok(report.timestamp);
-      assert.ok(report.channels);
-      assert.strictEqual(report.channels.mailbox.delivered, true);
-      assert.ok(report.channels.pi);
-      assert.ok(report.channels.opencode);
-      assert.ok(report.channels.hermes);
-      assert.ok(report.channels.cloud);
-      resolve();
-    });
+  const report = await new Promise((resolve) => {
+    wakeAgent(agent, 'Test full wake report', resolve);
   });
+  assert.strictEqual(report.target, agent);
+  assert.ok(report.timestamp);
+  assert.ok(report.channels);
+  assert.strictEqual(report.channels.mailbox.delivered, true);
+  assert.ok(report.channels.pi);
+  assert.ok(report.channels.opencode);
+  assert.ok(report.channels.hermes);
+  assert.ok(report.channels.cloud);
 });

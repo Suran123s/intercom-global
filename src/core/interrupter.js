@@ -5,7 +5,16 @@ const http = require('http');
 const crypto = require('crypto');
 const { getMeshDir, getPort } = require('../config');
 const { MessageEnvelope } = require('./message');
-const { writeMessage, validateAgentName, retryNtfsOperation, atomicWriteFile } = require('./mesh');
+const {
+  writeMessage,
+  validateAgentName,
+  retryNtfsOperation,
+  atomicWriteFile,
+  safeMkdir,
+  safeReadFile,
+  safeRename,
+  DIR_MODE
+} = require('./mesh');
 
 /**
  * Strips ANSI escape sequences and ASCII control characters from PTY steering text.
@@ -125,7 +134,7 @@ class Interrupter {
 
         // 2. Write atomic interrupt flag file (idempotent write ensures flag exists on disk)
         const dir = this.interruptsDir;
-        await fs.promises.mkdir(dir, { recursive: true });
+        await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
         const flagFile = path.join(dir, `${cleanTarget}.flag`);
         const flagContent = JSON.stringify({
           target: cleanTarget,
@@ -134,7 +143,7 @@ class Interrupter {
           active: true
         }, null, 2);
 
-        await atomicWriteFile(flagFile, flagContent);
+        await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
         if (!details.tiersExecuted.includes('safe_path_flag_file')) {
           details.tiersExecuted.push('safe_path_flag_file');
         }
@@ -214,14 +223,15 @@ class Interrupter {
       `.${cleanTarget}.flag.consuming.${process.pid}.${crypto.randomUUID().slice(0, 8)}`
     );
 
+    const meshDir = this._explicitMeshDir || getMeshDir();
     try {
-      await retryNtfsOperation(() => fs.promises.rename(flagFile, claimingFile));
+      await retryNtfsOperation(() => safeRename(flagFile, claimingFile, { baseDir: meshDir }));
     } catch {
       return null;
     }
 
     try {
-      const content = await retryNtfsOperation(() => fs.promises.readFile(claimingFile, 'utf8'));
+      const content = await retryNtfsOperation(() => safeReadFile(claimingFile, 'utf8', { baseDir: meshDir }));
       return JSON.parse(content);
     } catch {
       return null;

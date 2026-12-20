@@ -1,0 +1,312 @@
+/**
+ * test/dlq-schema-two-phase-retry.test.js
+ *
+ * Regression tests for unified DLQ schema, INTERCOM_DLQ_DIR routing,
+ * full MessageEnvelope preservation during retries, two-phase claim-and-deliver
+ * locking around async I/O, legacy dlq.json retirement, and poison status visibility.
+ */
+
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const {
+  enqueueDlq,
+  getDlq,
+  deleteDlqMessage,
+  migrateLegacyDlqSync,
+  getMessageStatus,
+  getDlqDir,
+  getDlqFile
+} = require('../src/core/dlq');
+const { DlqRetryDaemon, processDlqRetries } = require('../src/core/dlq-retry');
+const { readInbox, safeWriteJson, atomicWriteFileSync } = require('../src/core/mesh');
+const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+
+describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
+  test('dlq_enqueue_retry_compat: enqueueDlq transient EBUSY recovers on first retry sweep without poisoning', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-compat-');
+    const msgId = crypto.randomUUID();
+    const recipient = 'worker_compat_target';
+
+    const enqueued = enqueueDlq({
+      id: msgId,
+      from: 'coordinator_alpha',
+      to: recipient,
+      type: 'task_dispatch',
+      priority: 'HIGH',
+      payload: { task: 'run_probe', ok: true }
+    }, 'EBUSY: resource temporarily locked');
+
+    // Synchronized schema fields written by enqueueDlq
+    assert.equal(enqueued.failureReason, 'EBUSY: resource temporarily locked');
+    assert.equal(enqueued.lastError, 'EBUSY: resource temporarily locked');
+    assert.equal(enqueued.retries, 1);
+    assert.equal(enqueued.retryCount, 1);
+    assert.equal(enqueued.isTransient, true);
+    assert.equal(typeof enqueued.nextRetryAt, 'number');
+
+    const daemon = new DlqRetryDaemon();
+    await daemon.processDlqOnce();
+
+    assert.equal(daemon.stats.retried, 1);
+    assert.equal(daemon.stats.poisoned, 0);
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, `${msgId}.json`)), false);
+    assert.equal(fs.existsSync(path.join(daemon.dlqDir, `${msgId}.json`)), false);
+
+    const inbox = readInbox(recipient);
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].id, msgId);
+    assert.equal(inbox[0].from, 'coordinator_alpha');
+    assert.equal(inbox[0].payload.task, 'run_probe');
+  });
+
+  test('retried envelopes preserve id, correlationId, parentId, metadata, ttl, expiresAt, and from in recipient inbox', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-envelope-');
+    const msgId = crypto.randomUUID();
+    const correlationId = 'corr-trace-42';
+    const parentId = 'parent-span-99';
+    const recipient = 'worker_envelope_target';
+
+    enqueueDlq({
+      id: msgId,
+      from: 'planner_agent',
+      to: recipient,
+      type: 'task_response',
+      priority: 'CRITICAL',
+      payload: { summary: 'preserve all fields' },
+      correlationId,
+      parentId,
+      metadata: { trace: 'abc-123', source: 'regression' },
+      ttl: 60000
+    }, 'ETIMEDOUT: transient socket timeout');
+
+    const stats = await processDlqRetries();
+    assert.equal(stats.retried, 1);
+    assert.equal(stats.poisoned, 0);
+
+    const inbox = readInbox(recipient);
+    assert.equal(inbox.length, 1);
+    const delivered = inbox[0];
+    assert.equal(delivered.id, msgId);
+    assert.equal(delivered.from, 'planner_agent');
+    assert.equal(delivered.sender, 'planner_agent');
+    assert.equal(delivered.to, recipient);
+    assert.equal(delivered.recipient, recipient);
+    assert.equal(delivered.type, 'task_response');
+    assert.equal(delivered.priority, 'CRITICAL');
+    assert.equal(delivered.correlationId, correlationId);
+    assert.equal(delivered.parentId, parentId);
+    assert.deepEqual(delivered.metadata, { trace: 'abc-123', source: 'regression' });
+    assert.equal(delivered.ttl, 60000);
+    assert.equal(typeof delivered.expiresAt, 'number');
+    assert.ok(delivered.expiresAt > Date.now());
+  });
+
+  test('DlqRetryDaemon remains backward-compatible with legacy on-disk records containing only failureReason and retries', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-legacy-fields-');
+    const msgId = crypto.randomUUID();
+    const recipient = 'legacy_field_target';
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(dlqDir, { recursive: true });
+
+    // Write a raw pre-unification record with only failureReason and retries
+    const legacyRecord = {
+      id: msgId,
+      from: 'legacy_sender',
+      to: recipient,
+      message: 'hello from legacy record',
+      failureReason: 'EBUSY: legacy lock contention',
+      retries: 1,
+      enqueuedAt: new Date().toISOString()
+    };
+    atomicWriteFileSync(path.join(dlqDir, `${msgId}.json`), JSON.stringify(legacyRecord, null, 2));
+
+    const daemon = new DlqRetryDaemon();
+    await daemon.processDlqOnce();
+
+    assert.equal(daemon.stats.retried, 1);
+    assert.equal(daemon.stats.poisoned, 0);
+    const inbox = readInbox(recipient);
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].id, msgId);
+    assert.equal(inbox[0].from, 'legacy_sender');
+    assert.equal(inbox[0].payload.message, 'hello from legacy record');
+  });
+
+  test('INTERCOM_DLQ_DIR routes enqueueDlq, DlqRetryDaemon, and poison directory to the custom directory', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-custom-dir-');
+    const customDlqDir = path.join(ctx.root, 'custom-dlq-store');
+    const prevDlqDir = process.env.INTERCOM_DLQ_DIR;
+    process.env.INTERCOM_DLQ_DIR = customDlqDir;
+    t.after(() => {
+      if (prevDlqDir === undefined) {
+        delete process.env.INTERCOM_DLQ_DIR;
+      } else {
+        process.env.INTERCOM_DLQ_DIR = prevDlqDir;
+      }
+    });
+
+    const transientId = crypto.randomUUID();
+    const fatalId = crypto.randomUUID();
+
+    enqueueDlq({
+      id: transientId,
+      from: 'sender_custom',
+      to: 'recipient_custom',
+      payload: { ok: true }
+    }, 'EBUSY: custom dir transient');
+
+    enqueueDlq({
+      id: fatalId,
+      from: 'sender_custom',
+      to: 'recipient_custom',
+      payload: { bad: true }
+    }, 'SECURITY_VIOLATION: custom dir fatal');
+
+    assert.equal(fs.existsSync(path.join(customDlqDir, `${transientId}.json`)), true);
+    assert.equal(fs.existsSync(path.join(customDlqDir, `${fatalId}.json`)), true);
+
+    const daemon = new DlqRetryDaemon();
+    assert.equal(daemon.dlqDir, customDlqDir);
+    assert.equal(daemon.poisonDir, path.join(customDlqDir, 'poison'));
+
+    await daemon.processDlqOnce();
+
+    assert.equal(daemon.stats.retried, 1);
+    assert.equal(daemon.stats.poisoned, 1);
+    assert.equal(fs.existsSync(path.join(customDlqDir, 'poison', `${fatalId}.json`)), true);
+    assert.equal(fs.existsSync(path.join(customDlqDir, `${transientId}.json`)), false);
+  });
+
+  test('two-phase locking: slow async deliveryFn does not block concurrent enqueueDlq or enqueueDeadLetter calls', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-two-phase-lock-');
+    const daemon = new DlqRetryDaemon();
+
+    const slowId = crypto.randomUUID();
+    daemon.enqueueDeadLetter({
+      id: slowId,
+      recipient: 'slow_target',
+      sender: 'orchestrator',
+      lastError: 'EBUSY: initial contention',
+      payload: { slow: true }
+    });
+
+    let deliveryStartedResolve;
+    const deliveryStarted = new Promise((resolve) => { deliveryStartedResolve = resolve; });
+    let releaseDelivery;
+    const deliveryGate = new Promise((resolve) => { releaseDelivery = resolve; });
+
+    const sweepPromise = daemon.processDlqOnce(async () => {
+      deliveryStartedResolve();
+      await deliveryGate;
+    });
+
+    // Wait until async deliveryFn is actively running
+    await deliveryStarted;
+
+    // While deliveryFn is blocked, concurrent enqueueDlq and enqueueDeadLetter must complete immediately
+    const startMs = Date.now();
+    const concurrent1 = enqueueDlq({
+      id: crypto.randomUUID(),
+      from: 'concurrent_a',
+      to: 'target_a',
+      payload: { idx: 1 }
+    }, 'EBUSY: concurrent write 1');
+
+    const concurrent2 = daemon.enqueueDeadLetter({
+      id: crypto.randomUUID(),
+      sender: 'concurrent_b',
+      recipient: 'target_b',
+      lastError: 'EBUSY: concurrent write 2',
+      payload: { idx: 2 }
+    });
+    const elapsedMs = Date.now() - startMs;
+
+    assert.ok(elapsedMs < 1000, `Concurrent enqueues should not wait on slow delivery (took ${elapsedMs}ms)`);
+    assert.equal(concurrent2.failureReason, 'EBUSY: concurrent write 2');
+    assert.equal(concurrent2.retries, 0);
+    assert.equal(concurrent2.retryCount, 0);
+
+    // Let slow delivery finish
+    releaseDelivery();
+    await sweepPromise;
+
+    assert.equal(daemon.stats.retried, 1);
+    const remainingIds = new Set(getDlq().map((m) => m.id));
+    assert.equal(remainingIds.has(slowId), false);
+    assert.equal(remainingIds.has(concurrent1.id), true);
+    assert.equal(remainingIds.has(concurrent2.id), true);
+  });
+
+  test('migrateLegacyDlqSync retires dlq.json so deleted entries are never resurrected', (t) => {
+    withIsolatedMeshEnv(t, 'dlq-migrate-retire-');
+    const dlqFile = getDlqFile();
+    const dlqDir = getDlqDir();
+
+    safeWriteJson(dlqFile, [
+      { id: 'legacy-retire-1', to: 'agent-a', from: 'op', failureReason: 'EBUSY', retries: 1, enqueuedAt: '2026-10-31T01:00:00.000Z' },
+      { id: 'legacy-retire-2', to: 'agent-b', from: 'op', failureReason: 'EBUSY', retries: 1, enqueuedAt: '2026-10-31T02:00:00.000Z' }
+    ]);
+
+    const migratedFirst = migrateLegacyDlqSync();
+    assert.equal(migratedFirst, 2);
+    assert.equal(fs.existsSync(path.join(dlqDir, 'legacy-retire-1.json')), true);
+
+    // Delete one migrated item
+    const deleted = deleteDlqMessage('legacy-retire-1');
+    assert.equal(deleted, true);
+
+    // Subsequent getDlq and migrateLegacyDlqSync must NOT resurrect legacy-retire-1
+    const remaining = getDlq();
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].id, 'legacy-retire-2');
+
+    const migratedSecond = migrateLegacyDlqSync();
+    assert.equal(migratedSecond, 0);
+    assert.equal(fs.existsSync(path.join(dlqDir, 'legacy-retire-1.json')), false);
+    assert.equal(getDlq().length, 1);
+  });
+
+  test('getMessageStatus returns DLQ_POISONED for quarantined messages in dlq/poison/', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-poison-status-');
+    const msgId = crypto.randomUUID();
+    const recipient = 'poison_target_agent';
+
+    enqueueDlq({
+      id: msgId,
+      from: 'sender_poison',
+      to: recipient,
+      payload: { bad: true }
+    }, 'INVALID_SCHEMA: malformed envelope');
+
+    // Before retry sweep, status is DLQ_FAILED
+    const beforeSweep = getMessageStatus(recipient, msgId);
+    assert.ok(beforeSweep);
+    assert.equal(beforeSweep.status, 'DLQ_FAILED');
+
+    // Sweep moves fatal item into dlq/poison/
+    const daemon = new DlqRetryDaemon();
+    await daemon.processDlqOnce();
+    assert.equal(daemon.stats.poisoned, 1);
+
+    // After quarantine, getMessageStatus surfaces DLQ_POISONED with reason and retry count
+    const afterSweep = getMessageStatus(recipient, msgId);
+    assert.ok(afterSweep, 'getMessageStatus must return poisoned item instead of null');
+    assert.equal(afterSweep.status, 'DLQ_POISONED');
+    assert.equal(afterSweep.id, msgId);
+    assert.equal(afterSweep.failureReason, 'INVALID_SCHEMA: malformed envelope');
+    assert.equal(afterSweep.lastError, 'INVALID_SCHEMA: malformed envelope');
+    assert.equal(afterSweep.retries, 1);
+    assert.equal(afterSweep.retryCount, 1);
+  });
+
+  test('normalizeDlqRecord preserves max count when retries=0 and retryCount=2', () => {
+    const { normalizeDlqRecord } = require('../src/core/dlq');
+    const normalized = normalizeDlqRecord({ retries: 0, retryCount: 2, failureReason: 'EBUSY' });
+    assert.equal(normalized.retries, 2);
+    assert.equal(normalized.retryCount, 2);
+  });
+});

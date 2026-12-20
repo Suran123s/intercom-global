@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // bin/intercom.js - Main CLI Executable
 const { run } = require('../src/cli');
-const { scheduleBackgroundSync } = require('../src/live-scraper');
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -31,9 +30,11 @@ const isReadOnlySubcommand = (
 );
 
 const hasHelpFlag = args.includes('--help') || args.includes('-h');
+const liveSyncEnabled = process.env.INTERCOM_ENABLE_LIVE_SYNC === '1' || process.env.INTERCOM_ENABLE_LIVE_SYNC === 'true';
 
-if (command && !command.startsWith('-') && !hasHelpFlag && !SKIP_SYNC_COMMANDS.has(command) && !isReadOnlySubcommand) {
+if (liveSyncEnabled && command && !command.startsWith('-') && !hasHelpFlag && !SKIP_SYNC_COMMANDS.has(command) && !isReadOnlySubcommand) {
   try {
+    const { scheduleBackgroundSync } = require('../src/live-scraper');
     scheduleBackgroundSync({ mode: 'subprocess' });
   } catch {}
 }

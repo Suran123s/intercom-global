@@ -2,7 +2,16 @@
 const fs = require('fs');
 const path = require('path');
 const { getMeshDir } = require('../config');
-const { sanitizeAgentName, resolveSafePath, withLockSync, atomicWriteFileSync } = require('./mesh');
+const {
+  validateAgentName,
+  resolveSafePath,
+  withLockSync,
+  atomicWriteFileSync,
+  safeMkdirSync,
+  safeReadFileSync,
+  DIR_MODE,
+  SecurityError
+} = require('./mesh');
 
 const DEFAULT_EXDELEGATE_DIR = process.env.EXDELEGATE_DIR || path.resolve(
   process.env.USERPROFILE || process.env.HOME || '',
@@ -15,7 +24,7 @@ class SessionLedgerSync {
     this.meshDir = meshDir || getMeshDir();
     this.sessionsDir = path.join(this.meshDir, 'sessions');
     if (!fs.existsSync(this.sessionsDir)) {
-      try { fs.mkdirSync(this.sessionsDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.sessionsDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
   }
 
@@ -24,10 +33,10 @@ class SessionLedgerSync {
       throw new Error('sessionId is required for session ledger');
     }
 
-    const safeId = sanitizeAgentName(String(record.sessionId));
+    const safeId = validateAgentName(String(record.sessionId));
     const filePath = resolveSafePath(this.sessionsDir, `${safeId}.json`);
     if (!fs.existsSync(this.sessionsDir)) {
-      fs.mkdirSync(this.sessionsDir, { recursive: true });
+      safeMkdirSync(this.sessionsDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
     }
 
     return withLockSync(`session_${safeId}`, () => {
@@ -41,7 +50,7 @@ class SessionLedgerSync {
 
       if (fs.existsSync(filePath)) {
         try {
-          const existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          const existing = JSON.parse(safeReadFileSync(filePath, 'utf8', { baseDir: this.meshDir }));
           if (Number.isNaN(newTime)) {
             return existing;
           }
@@ -51,23 +60,26 @@ class SessionLedgerSync {
             return existing;
           }
           toSave = { ...existing, ...toSave };
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       } else if (Number.isNaN(newTime)) {
         toSave.updatedAt = new Date().toISOString();
       }
 
-      atomicWriteFileSync(filePath, JSON.stringify(toSave, null, 2));
+      atomicWriteFileSync(filePath, JSON.stringify(toSave, null, 2), { baseDir: this.meshDir });
       return toSave;
     }, { meshDir: this.meshDir });
   }
 
   getSession(sessionId) {
-    const safeId = sanitizeAgentName(String(sessionId));
+    const safeId = validateAgentName(String(sessionId));
     const filePath = resolveSafePath(this.sessionsDir, `${safeId}.json`);
     if (!fs.existsSync(filePath)) return null;
     try {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    } catch {
+      return JSON.parse(safeReadFileSync(filePath, 'utf8', { baseDir: this.meshDir }));
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
       return null;
     }
   }
@@ -79,12 +91,14 @@ class SessionLedgerSync {
 
     for (const f of files) {
       try {
-        const s = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, f), 'utf8'));
+        const s = JSON.parse(safeReadFileSync(path.join(this.sessionsDir, f), 'utf8', { baseDir: this.meshDir }));
         if (filter.harness && s.harness !== filter.harness) continue;
         if (filter.status && s.status !== filter.status) continue;
         if (filter.agent && s.agent !== filter.agent) continue;
         sessions.push(s);
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
 
     // Sort newest updated first
@@ -146,7 +160,7 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
   } catch {}
 
   for (const [id, session] of discovered.entries()) {
-    const safeId = sanitizeAgentName(String(id));
+    const safeId = validateAgentName(String(id));
     const targetPath = resolveSafePath(ledger.sessionsDir, `${safeId}.json`);
     let existed = false;
     try {

@@ -14,8 +14,96 @@ const {
   getInboxFile,
   withLockSync,
   sanitizeAgentName,
-  sanitizeName
+  validateAgentName,
+  resolveSafePath,
+  sanitizeName,
+  safeMkdirSync,
+  safeReadFileSync,
+  DIR_MODE,
+  SecurityError
 } = require('./mesh');
+
+const TRANSIENT_PATTERNS = [
+  /EBUSY/i,
+  /EPERM/i,
+  /EACCES/i,
+  /ETIMEDOUT/i,
+  /ECONNRESET/i,
+  /ECONNREFUSED/i,
+  /503_OVERLOAD/i,
+  /RATE_LIMITED/i,
+  /429/i,
+  /LockTimeoutError/i,
+  /lock acquisition timed out/i,
+  /target offline/i,
+  /target unreachable/i,
+  /agent busy/i,
+  /handoff confirmation timeout/i
+];
+
+const FATAL_PATTERNS = [
+  /INVALID_SCHEMA/i,
+  /SECURITY_VIOLATION/i,
+  /MALFORMED_JSON/i,
+  /SecurityError/i,
+  /path traversal/i,
+  /reserved Windows DOS/i,
+  /directory jail violation/i,
+  /invalid input/i
+];
+
+function isTransientError(errorStr = '') {
+  const s = String(errorStr);
+  for (const fatal of FATAL_PATTERNS) {
+    if (fatal.test(s)) return false;
+  }
+  for (const trans of TRANSIENT_PATTERNS) {
+    if (trans.test(s)) return true;
+  }
+  return false;
+}
+
+function isTransientFailure(reason = '') {
+  return isTransientError(reason);
+}
+
+/**
+ * Normalizes a dead-letter record so failureReason/lastError and retries/retryCount
+ * are always synchronized alongside isTransient and nextRetryAt.
+ * @param {object} record
+ * @param {object} [options]
+ * @param {string} [options.defaultReason]
+ * @param {boolean} [options.incrementRetries=false]
+ * @returns {object}
+ */
+function normalizeDlqRecord(record = {}, options = {}) {
+  const {
+    defaultReason = 'UNKNOWN_ERROR',
+    incrementRetries = false
+  } = options;
+
+  const reason = record.failureReason || record.lastError || defaultReason;
+  const hasRetries = Number.isFinite(record.retries) && record.retries >= 0;
+  const hasRetryCount = Number.isFinite(record.retryCount) && record.retryCount >= 0;
+  const baseRetries = hasRetries && hasRetryCount
+    ? Math.max(record.retries, record.retryCount)
+    : (hasRetries ? record.retries : (hasRetryCount ? record.retryCount : 0));
+  const retries = incrementRetries ? baseRetries + 1 : baseRetries;
+  const isTransient = record.isTransient !== undefined
+    ? Boolean(record.isTransient)
+    : isTransientError(reason);
+
+  return {
+    ...record,
+    failureReason: reason,
+    lastError: reason,
+    retries,
+    retryCount: retries,
+    isTransient,
+    nextRetryAt: record.nextRetryAt !== undefined ? record.nextRetryAt : Date.now(),
+    enqueuedAt: record.enqueuedAt || new Date().toISOString()
+  };
+}
 
 function getDlqFile() {
   return process.env.INTERCOM_DLQ_FILE || path.join(getMeshDir(), 'dlq.json');
@@ -25,12 +113,18 @@ function getDlqDir() {
   return process.env.INTERCOM_DLQ_DIR || path.join(getMeshDir(), 'dlq');
 }
 
+function getPoisonDir() {
+  return path.join(getDlqDir(), 'poison');
+}
+
 function ensureDlqDir() {
   const dir = getDlqDir();
   if (!fs.existsSync(dir)) {
     try {
-      fs.mkdirSync(dir, { recursive: true });
-    } catch {}
+      safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
   return dir;
 }
@@ -49,27 +143,38 @@ function withDlqLockSync(fn) {
 
 /**
  * Migrates legacy monolithic dlq.json entries into discrete mesh/dlq/<id>.json files
+ * under the 'dlq_storage' CAS lock and retires dlq.json after migration.
  */
 function migrateLegacyDlqSync() {
   const dlqFile = getDlqFile();
   if (!fs.existsSync(dlqFile)) return 0;
-  let count = 0;
-  try {
-    const content = fs.readFileSync(dlqFile, 'utf8');
-    const items = JSON.parse(content);
-    if (Array.isArray(items) && items.length > 0) {
-      const dlqDir = ensureDlqDir();
-      for (const item of items) {
-        const id = sanitizeAgentName(String(item.id || `${Date.now()}_${crypto.randomUUID()}`));
-        const targetFile = path.join(dlqDir, `${id}.json`);
-        if (!fs.existsSync(targetFile)) {
-          atomicWriteFileSync(targetFile, JSON.stringify(item, null, 2));
-          count++;
+  return withDlqLockSync(() => {
+    if (!fs.existsSync(dlqFile)) return 0;
+    let count = 0;
+    try {
+      const content = safeReadFileSync(dlqFile, 'utf8');
+      const items = JSON.parse(content);
+      if (Array.isArray(items) && items.length > 0) {
+        const dlqDir = ensureDlqDir();
+        for (const item of items) {
+          const rawId = item && item.id !== undefined && item.id !== null
+            ? String(item.id)
+            : `${Date.now()}_${crypto.randomUUID()}`;
+          const id = validateAgentName(rawId);
+          const targetFile = resolveSafePath(dlqDir, `${id}.json`);
+          if (!fs.existsSync(targetFile)) {
+            atomicWriteFileSync(targetFile, JSON.stringify(item, null, 2), { baseDir: dlqDir });
+            count++;
+          }
         }
+        // Retire legacy dlq.json so deleted or redelivered items are never resurrected
+        safeWriteJson(dlqFile, []);
       }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
     }
-  } catch {}
-  return count;
+    return count;
+  });
 }
 
 /**
@@ -89,7 +194,7 @@ function getDlq() {
     for (const f of files) {
       if (!f.endsWith('.json') || f.startsWith('.tmp')) continue;
       try {
-        const content = fs.readFileSync(path.join(dlqDir, f), 'utf8');
+        const content = safeReadFileSync(path.join(dlqDir, f), 'utf8', { baseDir: dlqDir });
         const parsed = JSON.parse(content);
         if (parsed && parsed.id) {
           items.push(parsed);
@@ -102,7 +207,7 @@ function getDlq() {
   // 2. Check legacy monolithic file for any un-migrated items
   if (fs.existsSync(dlqFile)) {
     try {
-      const content = fs.readFileSync(dlqFile, 'utf8');
+      const content = safeReadFileSync(dlqFile, 'utf8');
       const legacy = JSON.parse(content);
       if (Array.isArray(legacy)) {
         for (const item of legacy) {
@@ -133,20 +238,27 @@ function getDlq() {
  */
 function enqueueDlq(msgObj, failureReason) {
   const dlqDir = ensureDlqDir();
+  const rawId = msgObj && msgObj.id !== undefined && msgObj.id !== null
+    ? String(msgObj.id)
+    : `${Date.now()}_${crypto.randomUUID()}`;
+  const entryId = validateAgentName(rawId);
+  const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
+
   return withDlqLockSync(() => {
-    const entryId = sanitizeAgentName(String(msgObj.id || `${Date.now()}_${crypto.randomUUID()}`));
-    const entry = {
+    const reason = failureReason || msgObj.failureReason || msgObj.lastError || 'Max delivery attempts exceeded / Target unreachable';
+    const entry = normalizeDlqRecord({
       ...msgObj,
       id: entryId,
-      failureReason: failureReason || 'Max delivery attempts exceeded / Target unreachable',
-      enqueuedAt: msgObj.enqueuedAt || new Date().toISOString(),
-      retries: (msgObj.retries || 0) + 1
-    };
+      failureReason: reason,
+      lastError: reason
+    }, {
+      defaultReason: 'Max delivery attempts exceeded / Target unreachable',
+      incrementRetries: true
+    });
 
-    const targetFile = path.join(dlqDir, `${entryId}.json`);
-    atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2));
+    atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2), { baseDir: dlqDir });
 
-    console.error(`[DLQ ENQUEUED] Message #${entry.id} to "${entry.to}" added to Dead Letter Queue (${entry.failureReason})`);
+    console.error(`[DLQ ENQUEUED] Message #${entry.id} to "${entry.to || entry.recipient}" added to Dead Letter Queue (${entry.failureReason})`);
     return entry;
   });
 }
@@ -184,22 +296,26 @@ function clearDlq() {
 function getDlqMessage(id) {
   if (!id) return null;
   const dlqDir = getDlqDir();
-  const safeId = sanitizeAgentName(String(id));
-  const file = path.join(dlqDir, `${safeId}.json`);
+  const safeId = validateAgentName(String(id));
+  const file = resolveSafePath(dlqDir, `${safeId}.json`);
   if (fs.existsSync(file)) {
     try {
-      return JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {}
+      return JSON.parse(safeReadFileSync(file, 'utf8', { baseDir: dlqDir }));
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
   // Check monolithic fallback
   const dlqFile = getDlqFile();
   if (fs.existsSync(dlqFile)) {
     try {
-      const legacy = JSON.parse(fs.readFileSync(dlqFile, 'utf8'));
+      const legacy = JSON.parse(safeReadFileSync(dlqFile, 'utf8'));
       if (Array.isArray(legacy)) {
         return legacy.find(m => String(m.id) === String(id)) || null;
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
   return null;
 }
@@ -213,9 +329,9 @@ function deleteDlqMessage(id) {
   if (!id) return false;
   const dlqDir = getDlqDir();
   const dlqFile = getDlqFile();
+  const safeId = validateAgentName(String(id));
+  const file = resolveSafePath(dlqDir, `${safeId}.json`);
   return withDlqLockSync(() => {
-    const safeId = sanitizeAgentName(String(id));
-    const file = path.join(dlqDir, `${safeId}.json`);
     let removed = false;
     if (fs.existsSync(file)) {
       try {
@@ -226,13 +342,15 @@ function deleteDlqMessage(id) {
     // Remove from legacy dlq.json only if it exists and actually contains the item
     if (fs.existsSync(dlqFile)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(dlqFile, 'utf8'));
+        const parsed = JSON.parse(safeReadFileSync(dlqFile, 'utf8'));
         if (Array.isArray(parsed) && parsed.some(m => String(m.id) === String(id))) {
           const filtered = parsed.filter(m => String(m.id) !== String(id));
           safeWriteJson(dlqFile, filtered);
           removed = true;
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
     return removed;
   });
@@ -302,6 +420,35 @@ function updateMessageStatus(agentName, msgId, status, result = null) {
   });
 }
 
+function getPoisonedDlqMessage(msgId) {
+  if (!msgId) return null;
+  const poisonDir = getPoisonDir();
+  if (!fs.existsSync(poisonDir)) return null;
+
+  const safeId = sanitizeAgentName(String(msgId));
+  const directFile = path.join(poisonDir, `${safeId}.json`);
+  if (fs.existsSync(directFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(directFile, 'utf8'));
+    } catch {}
+  }
+
+  try {
+    const files = retryNtfsOperationSync(() => fs.readdirSync(poisonDir));
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.startsWith('.')) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(poisonDir, f), 'utf8'));
+        if (parsed && String(parsed.id) === String(msgId)) {
+          return parsed;
+        }
+      } catch {}
+    }
+  } catch {}
+
+  return null;
+}
+
 function getMessageStatus(agentName, msgId) {
   const inbox = readInbox(agentName);
   const found = inbox.find(m => String(m.id) === String(msgId));
@@ -310,6 +457,9 @@ function getMessageStatus(agentName, msgId) {
   const dlq = getDlq();
   const inDlq = dlq.find(m => String(m.id) === String(msgId));
   if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
+
+  const poisonItem = getPoisonedDlqMessage(msgId);
+  if (poisonItem) return { ...poisonItem, status: 'DLQ_POISONED' };
 
   return null;
 }
@@ -349,6 +499,10 @@ module.exports = {
   retryWithBackoff,
   getDlqFile,
   getDlqDir,
+  getPoisonDir,
+  isTransientError,
+  isTransientFailure,
+  normalizeDlqRecord,
   get DLQ_FILE() {
     return getDlqFile();
   },

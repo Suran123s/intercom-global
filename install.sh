@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo -e "\n\033[1;33m📦 Installing dependencies...\033[0m"
-npm install
+npm ci
 
 echo -e "\n\033[1;33m🔗 Linking global CLI commands...\033[0m"
 npm link
