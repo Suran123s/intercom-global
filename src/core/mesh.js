@@ -1264,6 +1264,8 @@ async function compactMailboxes(options = {}) {
             } catch (err) {
               if (err instanceof LockTimeoutError) {
                 report.skippedLocked.push(`#${clean}`);
+              } else {
+                throw err;
               }
             }
           }
@@ -1477,6 +1479,8 @@ async function compactMailboxes(options = {}) {
           } catch (err) {
             if (err instanceof LockTimeoutError) {
               report.skippedLocked.push('dlq');
+            } else {
+              throw err;
             }
           }
         }
