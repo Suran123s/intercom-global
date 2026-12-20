@@ -4,6 +4,7 @@ const { writeMessage, writeMessageSync, migrateLegacyMailboxSync, migrateLegacyM
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
 const { initServerAuthToken, cleanupServerAuthToken } = require('./auth');
+const { metrics } = require('./metrics');
 
 const AUTO_REPLY_ENABLED = process.argv.includes('--auto-reply') || process.env.INTERCOM_AUTO_REPLY === 'true';
 
@@ -24,20 +25,29 @@ function parsePositiveIntOption(optionValue, envName, fallback) {
 function broadcastEvent(type, payload) {
   const data = JSON.stringify({ type, timestamp: new Date().toISOString(), payload });
   const packet = `event: ${type}\ndata: ${data}\n\n`;
+  let removed = false;
   for (const client of sseClients) {
     if (client.destroyed || client.writableEnded) {
       sseClients.delete(client);
+      removed = true;
       continue;
     }
     try {
       const ok = client.write(packet);
       if (!ok && client.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         sseClients.delete(client);
+        removed = true;
+        try { metrics.recordSseEviction('backpressure'); } catch {}
         try { client.destroy(); } catch {}
       }
     } catch {
       sseClients.delete(client);
+      removed = true;
+      try { metrics.recordSseEviction('write_error'); } catch {}
     }
+  }
+  if (removed) {
+    try { metrics.recordSseClientCount(sseClients.size); } catch {}
   }
 }
 
@@ -46,6 +56,7 @@ function notifySystem(from, to, message) {
 }
 
 function dispatchMessage(from, to, message, isAutoReply = false) {
+  const startMs = performance.now();
   // Migrate any existing legacy monolithic mailbox
   migrateLegacyMailboxSync(to);
 
@@ -71,10 +82,20 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
   // Broadcast to all live SSE consumers
   broadcastEvent('message', msgObj);
 
+  try {
+    metrics.recordMessageDelivered(
+      envelope.type,
+      envelope.recipient,
+      'delivered',
+      Math.max(0.01, performance.now() - startMs)
+    );
+  } catch {}
+
   return msgObj;
 }
 
 async function dispatchMessageAsync(from, to, message, isAutoReply = false) {
+  const startMs = performance.now();
   await migrateLegacyMailboxAsync(to);
 
   const envelope = MessageEnvelope.create({
@@ -98,6 +119,15 @@ async function dispatchMessageAsync(from, to, message, isAutoReply = false) {
 
   broadcastEvent('message', msgObj);
 
+  try {
+    metrics.recordMessageDelivered(
+      envelope.type,
+      envelope.recipient,
+      'delivered',
+      Math.max(0.01, performance.now() - startMs)
+    );
+  } catch {}
+
   return msgObj;
 }
 
@@ -106,20 +136,29 @@ function createServer(options = {}) {
   const maxSseClients = parsePositiveIntOption(options.maxSseClients, 'INTERCOM_MAX_SSE_CLIENTS', DEFAULT_MAX_SSE_CLIENTS);
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
+    let removed = false;
     for (const client of sseClients) {
       if (client.destroyed || client.writableEnded) {
         sseClients.delete(client);
+        removed = true;
         continue;
       }
       try {
         const ok = client.write(ping);
         if (!ok && client.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
           sseClients.delete(client);
+          removed = true;
+          try { metrics.recordSseEviction('backpressure'); } catch {}
           try { client.destroy(); } catch {}
         }
       } catch {
         sseClients.delete(client);
+        removed = true;
+        try { metrics.recordSseEviction('write_error'); } catch {}
       }
+    }
+    if (removed) {
+      try { metrics.recordSseClientCount(sseClients.size); } catch {}
     }
   }, 15000);
   if (typeof heartbeatTimer.unref === 'function') {
@@ -147,6 +186,7 @@ function createServer(options = {}) {
       try { client.destroy(); } catch {}
     }
     sseClients.clear();
+    try { metrics.recordSseClientCount(0); } catch {}
   });
 
   return server;

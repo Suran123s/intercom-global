@@ -32,7 +32,7 @@ test('Improvement #22: session-bridge routes discrete inbox messages to child st
     '--session', session,
     '--',
     'node', helperScript
-  ], { env });
+  ], { env: { ...env, INTERCOM_ALLOWED_BRIDGE_COMMANDS: 'node' } });
 
   let stdout = '';
   let injected = false;

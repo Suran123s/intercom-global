@@ -1588,6 +1588,8 @@ module.exports = {
   runDoctor,
   parseArgs,
   showHelp,
+  probeBrokerIpc,
+  startFileMeshWatcher,
   CLI_COMMANDS
 };
 

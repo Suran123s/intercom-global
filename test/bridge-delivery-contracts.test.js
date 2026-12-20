@@ -259,7 +259,11 @@ test('SessionBridge delivers session-scoped discrete messages without SecurityEr
   delete require.cache[require.resolve('../src/bridges/session-bridge')];
   const { startSessionBridge } = require('../src/bridges/session-bridge');
 
-  const bridge = startSessionBridge(agent, session, 'node', ['-v'], { meshDir, pollIntervalMs: 60000 });
+  const bridge = startSessionBridge(agent, session, 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
   t.after(() => bridge.stop());
 
   // Poll 1: stdin NOT writable -> nothing written, nothing acked, legacy remains unread

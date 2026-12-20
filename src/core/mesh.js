@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { getMeshDir } = require('../config');
+const { getMeshDir, getFsyncMode } = require('../config');
 const { MessageEnvelope } = require('./message');
 const {
   DIR_MODE,
@@ -262,6 +262,33 @@ function getInboxDir(agentName, meshDir = getMeshDir()) {
   return target;
 }
 
+/**
+ * Asynchronously returns and prepares the inbox directory for a given agent
+ * without calling fs.existsSync or assertNoSymlinkPathSync on the event loop.
+ * @param {string} agentName
+ * @param {string} [meshDir]
+ * @returns {Promise<string>}
+ */
+async function getInboxDirAsync(agentName, meshDir = getMeshDir()) {
+  const clean = validateAgentName(agentName);
+  const inboxBase = path.join(meshDir, 'inbox');
+  const target = resolveSafePath(inboxBase, clean);
+  try {
+    const st = await fs.promises.lstat(target);
+    if (st.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected in mesh path: "${target}"`);
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && err.code === 'ENOENT') {
+      await safeMkdir(target, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+    } else {
+      throw err;
+    }
+  }
+  return target;
+}
+
 function shouldMirrorAntigravityWorkspace(options = {}) {
   if (options && options.mirrorAntigravityWorkspace === true) return true;
   const flag = String(process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE || '').trim().toLowerCase();
@@ -275,7 +302,10 @@ async function mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized,
     const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
     if (workspaceInbox !== primaryInboxDir) {
       const targetPath = resolveSafePath(workspaceInbox, finalFileName);
-      await atomicWriteFile(targetPath, serialized, { baseDir: workspaceInbox });
+      const shouldFsync = (options && typeof options.fsync === 'boolean')
+        ? options.fsync
+        : getFsyncMode() === 'strict';
+      await atomicWriteFile(targetPath, serialized, { baseDir: workspaceInbox, fsync: shouldFsync });
     }
   } catch {}
 }
@@ -498,13 +528,16 @@ async function writeMessage(recipient, envelopeData, options = {}) {
   const meshDir = (options && options.meshDir) || getMeshDir();
   const envelope = normalizeEnvelope(cleanRecipient, envelopeData);
 
-  const inboxDir = getInboxDir(cleanRecipient, meshDir);
+  const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
   const finalFilePath = resolveSafePath(inboxDir, finalFileName);
   const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
 
-  await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir });
-  await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, options);
+  await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir, fsync: shouldFsync });
+  await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, { ...options, fsync: shouldFsync });
 
   invalidateInboxCache(inboxDir, finalFilePath);
   metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
@@ -2310,7 +2343,8 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
         await safeAtomicWriteFile(metaFile, createLockMetadata(cleanName, ttlMs, token), {
           encoding: 'utf8',
           mode: FILE_MODE,
-          baseDir: meshDir
+          baseDir: meshDir,
+          fsync: true
         });
       } catch (writeErr) {
         await cleanupLockDirAsync(lockDir);
@@ -3070,6 +3104,7 @@ function sendChannelMessage(channelName, from, message, options = {}) {
 
     const line = JSON.stringify(msgObj) + '\n';
     retryNtfsOperationSync(() => safeAppendFileSync(file, line, { encoding: 'utf8', mode: FILE_MODE, baseDir: meshDir }));
+    try { metrics.recordChannelMessage(normChannel); } catch {}
 
     // Enforce bounded retention if file exceeds configured byte or message cap
     const maxBytes = parsePositiveIntConfig(options.maxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES);
@@ -3088,6 +3123,7 @@ function sendChannelMessage(channelName, from, message, options = {}) {
         });
         if (trimmedCount > 0) {
           atomicWriteFileSync(file, serialized, { baseDir: meshDir });
+          try { metrics.recordChannelTrim(normChannel, trimmedCount); } catch {}
         }
       }
     } catch {}
@@ -3133,6 +3169,7 @@ async function sendChannelMessageAsync(channelName, from, message, options = {})
 
     const line = JSON.stringify(msgObj) + '\n';
     await retryNtfsOperation(() => safeAppendFile(file, line, { encoding: 'utf8', mode: FILE_MODE, baseDir: meshDir }));
+    try { metrics.recordChannelMessage(normChannel); } catch {}
 
     // Enforce bounded retention if file exceeds configured byte or message cap
     const maxBytes = parsePositiveIntConfig(options.maxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES);
@@ -3151,6 +3188,7 @@ async function sendChannelMessageAsync(channelName, from, message, options = {})
         });
         if (trimmedCount > 0) {
           await atomicWriteFile(file, serialized, { baseDir: meshDir });
+          try { metrics.recordChannelTrim(normChannel, trimmedCount); } catch {}
         }
       }
     } catch {}
@@ -3327,7 +3365,9 @@ async function listChannelsAsync(options = {}) {
   );
 }
 
-async function broadcastToAgents(from, targets, message, customDispatcher) {
+const DEFAULT_BROADCAST_CONCURRENCY = 16;
+
+async function broadcastToAgents(from, targets, message, customDispatcher, options = {}) {
   let targetList = [];
   if (targets === 'all') {
     const mailboxes = await listActiveMailboxes();
@@ -3338,20 +3378,42 @@ async function broadcastToAgents(from, targets, message, customDispatcher) {
     targetList = targets;
   }
 
-  const results = [];
-  for (const t of targetList) {
-    if (typeof customDispatcher === 'function') {
-      results.push(await customDispatcher(from, t, message));
-    } else {
-      const env = MessageEnvelope.create({
-        sender: from,
-        recipient: t,
-        type: 'task_dispatch',
-        payload: { message }
-      });
-      results.push(await writeMessage(t, env));
-    }
+  if (targetList.length === 0) {
+    return [];
   }
+
+  const rawConcurrency = options && options.concurrency !== undefined
+    ? options.concurrency
+    : process.env.INTERCOM_BROADCAST_CONCURRENCY;
+  const parsedConcurrency = Number(rawConcurrency);
+  const concurrency = (Number.isInteger(parsedConcurrency) && parsedConcurrency > 0)
+    ? parsedConcurrency
+    : DEFAULT_BROADCAST_CONCURRENCY;
+
+  const results = new Array(targetList.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, targetList.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= targetList.length) break;
+      const t = targetList[idx];
+      if (typeof customDispatcher === 'function') {
+        results[idx] = await customDispatcher(from, t, message);
+      } else {
+        const env = MessageEnvelope.create({
+          sender: from,
+          recipient: t,
+          type: 'task_dispatch',
+          payload: { message }
+        });
+        results[idx] = await writeMessage(t, env);
+      }
+    }
+  });
+
+  await Promise.all(workers);
   return results;
 }
 

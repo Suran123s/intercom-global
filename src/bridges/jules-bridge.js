@@ -483,5 +483,7 @@ module.exports = {
   pullSession,
   teleportSession,
   validateSessionId,
+  resolveCommandInvocation,
+  execFileAsync,
   SESSION_ID_REGEX
 };

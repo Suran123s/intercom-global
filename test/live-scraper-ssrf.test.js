@@ -1,9 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const dns = require('dns');
+const http = require('http');
+const net = require('net');
 
 const {
   DEFAULT_MAX_REDIRECTS,
   isBlockedIpAddress,
+  resolveSafePublicUrl,
   assertSafePublicUrl,
   fetchWithTimeout
 } = require('../src/live-scraper');
@@ -283,4 +287,282 @@ test('fetchWithTimeout follows valid public redirects (including relative Locati
   assert.equal(loopRes.ok, false);
   assert.match(loopRes.error, /Too many redirects/i);
   assert.equal(loopCalls, DEFAULT_MAX_REDIRECTS + 1);
+});
+
+test('resolveSafePublicUrl returns normalized { url, addresses } records for DNS hostnames and IP literals while assertSafePublicUrl returns URL', async () => {
+  const dnsLookup = async () => [
+    { address: '93.184.216.34', family: 4 },
+    { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    '1.1.1.1',
+    { address: '93.184.216.34', family: 4 }
+  ];
+
+  const resolved = await resolveSafePublicUrl('https://public.example.com/models', { dnsLookup });
+  assert.ok(resolved.url instanceof URL);
+  assert.equal(resolved.url.href, 'https://public.example.com/models');
+  assert.deepEqual(resolved.addresses, [
+    { address: '93.184.216.34', family: 4 },
+    { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    { address: '1.1.1.1', family: 4 }
+  ]);
+
+  const v4Literal = await resolveSafePublicUrl('http://93.184.216.34:8080/api');
+  assert.equal(v4Literal.url.href, 'http://93.184.216.34:8080/api');
+  assert.deepEqual(v4Literal.addresses, [{ address: '93.184.216.34', family: 4 }]);
+
+  const v6Literal = await resolveSafePublicUrl('http://[2606:2800:220:1:248:1893:25c8:1946]/api');
+  assert.equal(v6Literal.url.href, 'http://[2606:2800:220:1:248:1893:25c8:1946]/api');
+  assert.deepEqual(v6Literal.addresses, [{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }]);
+
+  const legacyUrl = await assertSafePublicUrl('https://public.example.com/models', { dnsLookup });
+  assert.ok(legacyUrl instanceof URL);
+  assert.equal(legacyUrl.href, 'https://public.example.com/models');
+});
+
+/**
+ * Helper that intercepts `net.Socket.prototype.connect` to observe the real `lookup`
+ * callback passed by `http.request` (verifying both `{ all: true }` and single-record
+ * invocations) and routes the underlying TCP socket to a local test HTTP server.
+ */
+function installPinnedConnectInterceptor(t, targetPort) {
+  const observedLookups = [];
+  const origConnect = net.Socket.prototype.connect;
+  const origDnsLookup = dns.lookup;
+  let systemDnsLookupCalls = 0;
+
+  dns.lookup = function (...args) {
+    systemDnsLookupCalls += 1;
+    return origDnsLookup.apply(this, args);
+  };
+
+  net.Socket.prototype.connect = function (...args) {
+    const isNormalizedArray = Array.isArray(args[0]) && args[0][0] && typeof args[0][0] === 'object';
+    const opts = isNormalizedArray
+      ? args[0][0]
+      : (args[0] && typeof args[0] === 'object' ? args[0] : null);
+
+    if (opts && typeof opts.lookup === 'function') {
+      const realLookup = opts.lookup;
+      const interceptedOpts = {
+        ...opts,
+        port: targetPort,
+        lookup(hostname, lookupOpts, cb) {
+          realLookup(hostname, lookupOpts, (err, resultOrAddr, family) => {
+            if (err) {
+              cb(err);
+              return;
+            }
+            const returnedAddresses = Array.isArray(resultOrAddr)
+              ? resultOrAddr.map(r => ({ address: r.address, family: r.family }))
+              : [{ address: resultOrAddr, family }];
+
+            // Also verify single-record invocation compatibility on the same pinned lookup
+            realLookup(hostname, { all: false }, (singleErr, singleAddr, singleFamily) => {
+              observedLookups.push({
+                hostname,
+                allRequested: Boolean(lookupOpts && lookupOpts.all),
+                returnedAddresses,
+                singleRecord: singleErr ? null : { address: singleAddr, family: singleFamily }
+              });
+              // Route the test TCP socket to our ephemeral local HTTP server
+              if (lookupOpts && lookupOpts.all) {
+                cb(null, [{ address: '127.0.0.1', family: 4 }]);
+              } else {
+                cb(null, '127.0.0.1', 4);
+              }
+            });
+          });
+        }
+      };
+
+      if (isNormalizedArray) {
+        const cb = args[0][1];
+        return typeof cb === 'function'
+          ? origConnect.call(this, interceptedOpts, cb)
+          : origConnect.call(this, interceptedOpts);
+      }
+      return origConnect.apply(this, [interceptedOpts, ...args.slice(1)]);
+    }
+
+    return origConnect.apply(this, args);
+  };
+
+  t.after(() => {
+    net.Socket.prototype.connect = origConnect;
+    dns.lookup = origDnsLookup;
+  });
+
+  return {
+    observedLookups,
+    getSystemDnsLookupCalls: () => systemDnsLookupCalls
+  };
+}
+
+test('fetchWithTimeout pins validated DNS IPs against DNS rebinding on initial and redirect hops (default http transport)', async (t) => {
+  const seenRequests = [];
+  const server = http.createServer((req, res) => {
+    seenRequests.push({ host: req.headers.host, url: req.url });
+    if (req.url === '/start') {
+      const port = server.address().port;
+      res.writeHead(302, { Location: `http://hop2.rebind.example:${port}/final` });
+      res.end();
+      return;
+    }
+    if (req.url === '/to-private') {
+      const port = server.address().port;
+      res.writeHead(302, { Location: `http://evil-rebind.example:${port}/secret` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, host: req.headers.host, path: req.url }));
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const port = server.address().port;
+  const interceptor = installPinnedConnectInterceptor(t, port);
+
+  // Stateful DNS mock: 1st lookup returns a public IP, 2nd+ lookup rebinds to loopback/metadata
+  const lookupCounts = new Map();
+  const statefulDnsLookup = async (host) => {
+    const count = (lookupCounts.get(host) || 0) + 1;
+    lookupCounts.set(host, count);
+    if (host === 'initial.rebind.example') {
+      return count === 1
+        ? [{ address: '93.184.216.34', family: 4 }]
+        : [{ address: '127.0.0.1', family: 4 }];
+    }
+    if (host === 'hop1.rebind.example') {
+      return count === 1
+        ? [{ address: '93.184.216.35', family: 4 }]
+        : [{ address: '127.0.0.1', family: 4 }];
+    }
+    if (host === 'hop2.rebind.example') {
+      return count === 1
+        ? [{ address: '1.1.1.1', family: 4 }]
+        : [{ address: '169.254.169.254', family: 4 }];
+    }
+    if (host === 'evil-rebind.example') {
+      return [{ address: '127.0.0.1', family: 4 }];
+    }
+    return [{ address: '8.8.8.8', family: 4 }];
+  };
+
+  // 1) Initial hop DNS rebinding: socket must connect ONLY to 93.184.216.34, never 127.0.0.1
+  const initialRes = await fetchWithTimeout(`http://initial.rebind.example:${port}/data`, {
+    dnsLookup: statefulDnsLookup,
+    timeoutMs: 2000
+  });
+  assert.equal(initialRes.ok, true, `Expected initial pinned fetch to succeed, got: ${initialRes.error}`);
+  assert.equal(initialRes.status, 200);
+  assert.deepEqual(initialRes.json, {
+    ok: true,
+    host: `initial.rebind.example:${port}`,
+    path: '/data'
+  });
+  assert.equal(lookupCounts.get('initial.rebind.example'), 1, 'DNS lookup must only run once per hop');
+  assert.equal(interceptor.observedLookups.length, 1);
+  assert.equal(interceptor.observedLookups[0].hostname, 'initial.rebind.example');
+  assert.deepEqual(interceptor.observedLookups[0].returnedAddresses, [{ address: '93.184.216.34', family: 4 }]);
+  assert.deepEqual(interceptor.observedLookups[0].singleRecord, { address: '93.184.216.34', family: 4 });
+
+  // Confirm the stateful mock truly rebinds on a subsequent lookup
+  const reboundCheck = await statefulDnsLookup('initial.rebind.example');
+  assert.deepEqual(reboundCheck, [{ address: '127.0.0.1', family: 4 }]);
+
+  // 2) Redirect hop DNS rebinding: each hop pins its own validated public IP
+  interceptor.observedLookups.length = 0;
+  const redirectRes = await fetchWithTimeout(`http://hop1.rebind.example:${port}/start`, {
+    dnsLookup: statefulDnsLookup,
+    timeoutMs: 2000
+  });
+  assert.equal(redirectRes.ok, true, `Expected redirected pinned fetch to succeed, got: ${redirectRes.error}`);
+  assert.equal(redirectRes.status, 200);
+  assert.deepEqual(redirectRes.json, {
+    ok: true,
+    host: `hop2.rebind.example:${port}`,
+    path: '/final'
+  });
+  assert.equal(lookupCounts.get('hop1.rebind.example'), 1);
+  assert.equal(lookupCounts.get('hop2.rebind.example'), 1);
+  assert.equal(interceptor.observedLookups.length, 2);
+  assert.equal(interceptor.observedLookups[0].hostname, 'hop1.rebind.example');
+  assert.deepEqual(interceptor.observedLookups[0].returnedAddresses, [{ address: '93.184.216.35', family: 4 }]);
+  assert.equal(interceptor.observedLookups[1].hostname, 'hop2.rebind.example');
+  assert.deepEqual(interceptor.observedLookups[1].returnedAddresses, [{ address: '1.1.1.1', family: 4 }]);
+
+  // 3) Redirect to a hostname resolving to loopback is blocked before opening a second socket
+  interceptor.observedLookups.length = 0;
+  const blockedRedirectRes = await fetchWithTimeout(`http://safe-hop.example:${port}/to-private`, {
+    dnsLookup: statefulDnsLookup,
+    timeoutMs: 2000
+  });
+  assert.equal(blockedRedirectRes.ok, false);
+  assert.match(blockedRedirectRes.error, /SSRF blocked/i);
+  assert.equal(interceptor.observedLookups.length, 1, 'Second hop socket must never be opened for blocked redirect');
+  assert.equal(interceptor.getSystemDnsLookupCalls(), 0, 'System dns.lookup must never be called for pinned requests');
+});
+
+test('fetchWithTimeout pinned http transport enforces content-length cap, streaming maxResponseBytes, and AbortController timeout', async (t) => {
+  let slowTimer = null;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/large-header') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '10000' });
+      res.write('x'.repeat(200));
+      return;
+    }
+    if (req.url === '/large-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.write('a'.repeat(64));
+      res.write('b'.repeat(64));
+      res.end('c'.repeat(64));
+      return;
+    }
+    if (req.url === '/slow') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.write('partial');
+      slowTimer = setTimeout(() => {
+        if (!res.destroyed) res.end('done');
+      }, 2000);
+      slowTimer.unref();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    if (slowTimer) clearTimeout(slowTimer);
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  const port = server.address().port;
+  installPinnedConnectInterceptor(t, port);
+  const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const headerCapRes = await fetchWithTimeout(`http://caps.example:${port}/large-header`, {
+    dnsLookup,
+    maxResponseBytes: 100,
+    timeoutMs: 2000
+  });
+  assert.equal(headerCapRes.ok, false);
+  assert.match(headerCapRes.error, /Response too large: content-length 10000 exceeds 100 byte cap/i);
+
+  const streamCapRes = await fetchWithTimeout(`http://caps.example:${port}/large-stream`, {
+    dnsLookup,
+    maxResponseBytes: 100,
+    timeoutMs: 2000
+  });
+  assert.equal(streamCapRes.ok, false);
+  assert.match(streamCapRes.error, /Response too large: body exceeded 100 byte cap/i);
+
+  const timeoutRes = await fetchWithTimeout(`http://caps.example:${port}/slow`, {
+    dnsLookup,
+    timeoutMs: 80
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.match(timeoutRes.error, /Timeout after 80ms/i);
 });

@@ -15,11 +15,13 @@ const path = require('path');
 const http = require('http');
 
 const { IntercomDaemon } = require('../src/core/daemon');
+const { createServer } = require('../src/core/server');
+const { FastQueue } = require('../src/core/fast-queue');
 const { MetricsRegistry, metrics, DEFAULT_LATENCY_BUCKETS } = require('../src/core/metrics');
-const { compactMailboxes } = require('../src/core/mesh');
+const { compactMailboxes, sendChannelMessage } = require('../src/core/mesh');
 const { enqueueDlq } = require('../src/core/dlq');
 const { DlqRetryDaemon } = require('../src/core/dlq-retry');
-const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
+const { createIsolatedMeshEnv, closeServer } = require('./helpers/isolated-env');
 
 function httpRequest(port, method, urlPath, body = null, token = null) {
   return new Promise((resolve, reject) => {
@@ -222,5 +224,170 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
     const rendered = await reg.formatPrometheusAsync();
     assert.ok(rendered.includes('intercom_dlq_poison_messages 2'));
     assert.ok(rendered.includes('intercom_delivery_latency_ms_bucket{le="+Inf"} 0'));
+  });
+
+  test('Compaction reclaimed bytes metric is emitted with # HELP and # TYPE when compactionRuns > 0', async () => {
+    const reg = new MetricsRegistry(iso.meshDir);
+    reg.recordCompactionRun(2, 4096);
+
+    const rendered = await reg.formatPrometheusAsync();
+    assert.ok(rendered.includes('# HELP intercom_compaction_reclaimed_bytes_total'));
+    assert.ok(rendered.includes('# TYPE intercom_compaction_reclaimed_bytes_total counter'));
+    assert.ok(rendered.includes('intercom_compaction_reclaimed_bytes_total 4096'));
+  });
+
+  test('Legacy HTTP server POST /api/intercom/send emits delivered counter and latency histogram on /metrics', async () => {
+    const legacyServer = createServer({ maxSseClients: 1 });
+    await new Promise((resolve) => legacyServer.listen(0, '127.0.0.1', resolve));
+    const port = legacyServer.address().port;
+
+    try {
+      const sendRes = await httpRequest(port, 'POST', '/api/intercom/send', {
+        from: 'legacy-sender',
+        to: 'legacy-metric-peer',
+        message: 'Legacy HTTP server metric probe'
+      }, legacyServer.authToken);
+      assert.equal(sendRes.statusCode, 200);
+
+      const scrape = await httpRequest(port, 'GET', '/metrics', null, legacyServer.authToken);
+      assert.equal(scrape.statusCode, 200);
+      assert.match(
+        scrape.body,
+        /intercom_messages_total\{recipient="legacy-metric-peer",status="delivered",type="task_dispatch"\} [1-9]\d*/
+      );
+      const countMatch = scrape.body.match(/intercom_delivery_latency_ms_count\{transport="atomic_discrete"\} (\d+)/);
+      assert.ok(countMatch && Number(countMatch[1]) >= 1, 'Expected legacy send to record latency observation');
+    } finally {
+      await closeServer(legacyServer);
+    }
+  });
+
+  test('FastQueue.dispatch emits intercom_fast_queue_delivered_total for local deliveries and delivered_safe_path on fallback', async () => {
+    const fq = new FastQueue();
+    let receivedByWorker = 0;
+    let receivedBySub = 0;
+
+    fq.registerWorker('fq-worker-metrics', async () => {
+      receivedByWorker++;
+    });
+    fq.registerLocalAgent('fq-sub-metrics');
+    fq.subscribe('fq-sub-metrics', {}, () => {
+      receivedBySub++;
+    });
+    fq.registerLocalAgent('fq-buf-metrics');
+
+    const r1 = await fq.dispatch('fq-worker-metrics', { type: 'task_dispatch', payload: { message: 'w1' } });
+    const r2 = await fq.dispatch('fq-sub-metrics', { type: 'task_dispatch', payload: { message: 's1' } });
+    const r3 = await fq.dispatch('fq-buf-metrics', { type: 'task_dispatch', payload: { message: 'b1' } });
+    const r4 = await fq.dispatch('fq-disk-fallback-agent', { type: 'task_dispatch', payload: { message: 'd1' } });
+
+    assert.equal(r1.mode, 'fast-path-memory');
+    assert.equal(r2.mode, 'fast-path-memory');
+    assert.equal(r3.mode, 'fast-path-memory');
+    assert.equal(r4.mode, 'safe-path-file-mesh');
+    assert.equal(receivedByWorker, 1);
+    assert.equal(receivedBySub, 1);
+
+    const scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
+    assert.equal(scrape.statusCode, 200);
+    assert.match(scrape.body, /intercom_fast_queue_delivered_total\{mode="fast-path-memory"\} [3-9]\d*/);
+    assert.match(
+      scrape.body,
+      /intercom_messages_total\{recipient="fq-disk-fallback-agent",status="delivered_safe_path",type="task_dispatch"\} [1-9]\d*/
+    );
+  });
+
+  test('SSE active gauge, HTTP 429 rejections (global and per-agent), and 1 MB backpressure evictions are exposed on /metrics', async () => {
+    await daemon.stop();
+    daemon = new IntercomDaemon({ port: 0, maxSseClients: 2, maxSseClientsPerAgent: 1 });
+    await daemon.start();
+
+    const c1 = await openSseClient(daemon.port, 'sse-limit-a', daemon.authToken);
+    let c2 = null;
+    try {
+      // Active gauge reflects 1 connected client
+      let scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
+      assert.equal(scrape.statusCode, 200);
+      assert.match(scrape.body, /intercom_sse_clients_active 1\b/);
+
+      // Exceed per-agent limit (1) for sse-limit-a -> HTTP 429
+      const perAgent429 = await httpRequest(daemon.port, 'GET', '/api/intercom/events?agent=sse-limit-a', null, daemon.authToken);
+      assert.equal(perAgent429.statusCode, 429);
+
+      // Connect second client on another agent -> fills global limit (2)
+      c2 = await openSseClient(daemon.port, 'sse-limit-b', daemon.authToken);
+      scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
+      assert.match(scrape.body, /intercom_sse_clients_active 2\b/);
+
+      // Exceed global limit (2) -> HTTP 429
+      const global429 = await httpRequest(daemon.port, 'GET', '/api/intercom/events?agent=sse-limit-c', null, daemon.authToken);
+      assert.equal(global429.statusCode, 429);
+
+      // Trigger deterministic 1 MB backpressure eviction on a simulated slow SSE response
+      let destroyed = false;
+      const slowClient = {
+        destroyed: false,
+        writableEnded: false,
+        writableLength: 1024 * 1024 + 512,
+        write: () => false,
+        destroy: () => { destroyed = true; }
+      };
+      daemon.sseClients.set('sse-slow-peer', new Set([slowClient]));
+      const ok = daemon._writeSsePacket('sse-slow-peer', slowClient, 'event: message\ndata: {}\n\n');
+      assert.equal(ok, false);
+      assert.equal(destroyed, true);
+
+      scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
+      assert.equal(scrape.statusCode, 200);
+      assert.ok(scrape.body.includes('# HELP intercom_sse_rejections_total'));
+      assert.ok(scrape.body.includes('# TYPE intercom_sse_rejections_total counter'));
+      assert.match(scrape.body, /intercom_sse_rejections_total\{reason="per_agent_limit"\} [1-9]\d*/);
+      assert.match(scrape.body, /intercom_sse_rejections_total\{reason="global_limit"\} [1-9]\d*/);
+      assert.ok(scrape.body.includes('# HELP intercom_sse_evictions_total'));
+      assert.ok(scrape.body.includes('# TYPE intercom_sse_evictions_total counter'));
+      assert.match(scrape.body, /intercom_sse_evictions_total\{reason="backpressure"\} [1-9]\d*/);
+    } finally {
+      c1.close();
+      if (c2) c2.close();
+    }
+  });
+
+  test('Pub/sub channel writes, retention trims, and channel label cardinality cap are exposed on /metrics', async () => {
+    // 1. Send via HTTP POST /api/intercom/channels/send
+    const chRes = await httpRequest(daemon.port, 'POST', '/api/intercom/channels/send', {
+      channel: '#ops-metrics',
+      from: 'metrics-tester',
+      message: 'Channel HTTP probe'
+    }, daemon.authToken);
+    assert.equal(chRes.statusCode, 200);
+
+    // 2. Trigger retention trim via direct sendChannelMessage with maxMessages cap
+    for (let i = 0; i < 6; i++) {
+      sendChannelMessage('#trim-metrics', 'metrics-tester', `msg-${i}-${'x'.repeat(40)}`, {
+        meshDir: iso.meshDir,
+        maxMessages: 2
+      });
+    }
+
+    const scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
+    assert.equal(scrape.statusCode, 200);
+    assert.ok(scrape.body.includes('# HELP intercom_channel_messages_total'));
+    assert.ok(scrape.body.includes('# TYPE intercom_channel_messages_total counter'));
+    assert.match(scrape.body, /intercom_channel_messages_total\{channel="#ops-metrics"\} [1-9]\d*/);
+    assert.match(scrape.body, /intercom_channel_messages_total\{channel="#trim-metrics"\} [6-9]\d*/);
+    assert.ok(scrape.body.includes('# HELP intercom_channel_trimmed_messages_total'));
+    assert.ok(scrape.body.includes('# TYPE intercom_channel_trimmed_messages_total counter'));
+    assert.match(scrape.body, /intercom_channel_trimmed_messages_total\{channel="#trim-metrics"\} [1-9]\d*/);
+
+    // 3. Verify channel label cardinality is bounded to 200 with _other overflow
+    const boundedReg = new MetricsRegistry(iso.meshDir);
+    for (let i = 0; i < 205; i++) {
+      boundedReg.recordChannelMessage(`#chan-${i}`);
+    }
+    const boundedText = boundedReg.render();
+    assert.ok(boundedText.includes('intercom_channel_messages_total{channel="#chan-0"} 1'));
+    assert.ok(boundedText.includes('intercom_channel_messages_total{channel="#chan-199"} 1'));
+    assert.ok(boundedText.includes('intercom_channel_messages_total{channel="_other"} 5'));
+    assert.ok(!boundedText.includes('channel="#chan-200"'));
   });
 });

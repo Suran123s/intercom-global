@@ -589,8 +589,115 @@ function safeRenameSync(srcPath, destPath, options = {}) {
 }
 
 /**
+ * Internal single-pass async containment check and parent directory preparation for safeAtomicWriteFile.
+ * Verifies jail containment and absence of symlinks across all components of targetPath (including its parent dir)
+ * in a single pass, then creates or tightens dir only when needed.
+ * @param {string} dir
+ * @param {string} targetPath
+ * @param {string|null} baseDir
+ * @param {number} dirMode
+ */
+async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode) {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedDir = path.resolve(dir);
+  const jailBase = resolveJailBase(resolvedTarget, baseDir);
+
+  let dirStat = null;
+
+  if (jailBase) {
+    if (!isPathInsideOrEqual(resolvedTarget, jailBase)) {
+      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${jailBase}"`);
+    }
+
+    const rel = path.relative(jailBase, resolvedTarget);
+    const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+    const pathsToCheck = [jailBase];
+    let current = jailBase;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      pathsToCheck.push(current);
+    }
+
+    const statResults = await Promise.all(
+      pathsToCheck.map((p) =>
+        fs.promises.lstat(p).then(
+          (stat) => ({ stat, err: null }),
+          (err) => ({ stat: null, err })
+        )
+      )
+    );
+
+    const baseRes = statResults[0];
+    let baseExists = false;
+    if (baseRes.err) {
+      if (baseRes.err.code !== 'ENOENT') throw baseRes.err;
+    } else {
+      if (baseRes.stat.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected at base directory: "${jailBase}"`);
+      }
+      baseExists = true;
+      if (jailBase === resolvedDir) {
+        dirStat = baseRes.stat;
+      }
+    }
+
+    for (let i = 1; i < pathsToCheck.length; i++) {
+      const p = pathsToCheck[i];
+      const res = statResults[i];
+      if (res.err) {
+        if (res.err.code === 'ENOENT') {
+          break;
+        }
+        throw res.err;
+      }
+      if (res.stat.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected in mesh path: "${p}"`);
+      }
+      if (p === resolvedDir) {
+        dirStat = res.stat;
+      }
+    }
+  } else {
+    const [dirRes, targetRes] = await Promise.all([
+      fs.promises.lstat(resolvedDir).then((stat) => ({ stat, err: null }), (err) => ({ stat: null, err })),
+      fs.promises.lstat(resolvedTarget).then((stat) => ({ stat, err: null }), (err) => ({ stat: null, err }))
+    ]);
+    if (dirRes.err) {
+      if (dirRes.err.code !== 'ENOENT') throw dirRes.err;
+    } else {
+      if (dirRes.stat.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected: "${resolvedDir}"`);
+      }
+      dirStat = dirRes.stat;
+    }
+    if (targetRes.err) {
+      if (targetRes.err.code !== 'ENOENT') throw targetRes.err;
+    } else if (targetRes.stat.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected: "${resolvedTarget}"`);
+    }
+  }
+
+  if (!dirStat) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await fs.promises.mkdir(resolvedDir, { recursive: true, mode: dirMode });
+        await tightenDirMode(resolvedDir, dirMode);
+        break;
+      } catch (err) {
+        if (err && err.code === 'ENOENT' && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+    }
+  } else if (!IS_WIN && dirStat.isDirectory() && (dirStat.mode & 0o777) !== dirMode) {
+    await fs.promises.chmod(resolvedDir, dirMode);
+  }
+}
+
+/**
  * Atomically writes data to targetPath via an exclusive 0o600 temp file + rename
- * with symlink verification, 0o700 parent directory creation, and NTFS retry.
+ * with symlink verification, 0o700 parent directory creation, optional fsync, and NTFS retry.
  * @param {string} targetPath
  * @param {string|Buffer} data
  * @param {string|object} [encodingOrOpts='utf8']
@@ -600,16 +707,17 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
   const encoding = opts.encoding || 'utf8';
   const mode = opts.mode !== undefined ? opts.mode : FILE_MODE;
   const baseDir = opts.baseDir || null;
+  const shouldFsync = opts.fsync !== undefined ? Boolean(opts.fsync) : true;
 
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
   const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
   const resolvedTmpPath = path.resolve(tmpPath);
 
-  await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir });
-  await assertNoSymlinkPath(targetPath, baseDir);
+  await _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, DIR_MODE);
 
   activeTempFiles.add(resolvedTmpPath);
+  let renamed = false;
   try {
     await retryNtfsOperation(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -622,8 +730,10 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
             try {
               handle = await fs.promises.open(tmpPath, flags, mode);
               await handle.writeFile(data, encoding);
-              await handle.sync();
-              if (!IS_WIN) {
+              if (shouldFsync) {
+                await handle.sync();
+              }
+              if (!IS_WIN && mode !== FILE_MODE) {
                 await handle.chmod(mode);
               }
             } catch (err) {
@@ -647,20 +757,21 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
         }
       }
     });
-    await retryNtfsOperation(() => safeRename(tmpPath, targetPath, { baseDir }));
+    await retryNtfsOperation(() => fs.promises.rename(tmpPath, targetPath));
+    renamed = true;
   } finally {
     activeTempFiles.delete(resolvedTmpPath);
-    try {
-      if (fs.existsSync(tmpPath)) {
+    if (!renamed) {
+      try {
         await retryNtfsOperation(() => fs.promises.unlink(tmpPath));
-      }
-    } catch {}
+      } catch {}
+    }
   }
 }
 
 /**
  * Synchronous atomic write via an exclusive 0o600 temp file + rename
- * with symlink verification, 0o700 parent directory creation, and NTFS retry.
+ * with symlink verification, 0o700 parent directory creation, optional fsync, and NTFS retry.
  * @param {string} targetPath
  * @param {string|Buffer} data
  * @param {string|object} [encodingOrOpts='utf8']
@@ -670,6 +781,7 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
   const encoding = opts.encoding || 'utf8';
   const mode = opts.mode !== undefined ? opts.mode : FILE_MODE;
   const baseDir = opts.baseDir || null;
+  const shouldFsync = opts.fsync !== undefined ? Boolean(opts.fsync) : true;
 
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
@@ -680,6 +792,7 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
   assertNoSymlinkPathSync(targetPath, baseDir);
 
   activeTempFiles.add(resolvedTmpPath);
+  let renamed = false;
   try {
     retryNtfsOperationSync(() => {
       if (IS_WIN || !O_NOFOLLOW) {
@@ -690,7 +803,9 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
         try {
           fd = fs.openSync(tmpPath, flags, mode);
           fs.writeFileSync(fd, data, encoding);
-          fs.fsyncSync(fd);
+          if (shouldFsync) {
+            fs.fsyncSync(fd);
+          }
           if (!IS_WIN) {
             fs.fchmodSync(fd, mode);
           }
@@ -706,14 +821,15 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
         }
       }
     });
-    retryNtfsOperationSync(() => safeRenameSync(tmpPath, targetPath, { baseDir }));
+    retryNtfsOperationSync(() => fs.renameSync(tmpPath, targetPath));
+    renamed = true;
   } finally {
     activeTempFiles.delete(resolvedTmpPath);
-    try {
-      if (fs.existsSync(tmpPath)) {
+    if (!renamed) {
+      try {
         retryNtfsOperationSync(() => fs.unlinkSync(tmpPath));
-      }
-    } catch {}
+      } catch {}
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
 const { readInboxAsync, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { metrics } = require('../core/metrics');
 const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const {
@@ -270,10 +271,15 @@ async function handleEventsStream(req, res, ctx) {
 
   // Prune dead or already-ended sockets before checking connection limit
   if (ctx.sseClients) {
+    let pruned = false;
     for (const client of Array.from(ctx.sseClients)) {
       if (!client || client.destroyed || client.writableEnded || (client.socket && client.socket.destroyed)) {
         ctx.sseClients.delete(client);
+        pruned = true;
       }
+    }
+    if (pruned) {
+      try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
     }
   }
 
@@ -284,6 +290,7 @@ async function handleEventsStream(req, res, ctx) {
   const maxSseClients = (Number.isFinite(parsedMax) && parsedMax > 0 && Number.isInteger(parsedMax)) ? parsedMax : 100;
 
   if (ctx.sseClients && ctx.sseClients.size >= maxSseClients) {
+    try { metrics.recordSseRejection('global_limit'); } catch {}
     res.writeHead(429, getSecurityHeaders({
       'Content-Type': 'application/json',
       'Retry-After': '5'
@@ -306,12 +313,15 @@ async function handleEventsStream(req, res, ctx) {
     return;
   }
   ctx.sseClients.add(res);
+  try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    ctx.sseClients.delete(res);
+    if (ctx.sseClients.delete(res)) {
+      try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
+    }
     req.removeListener('close', cleanup);
     req.removeListener('error', cleanup);
     req.removeListener('timeout', cleanup);

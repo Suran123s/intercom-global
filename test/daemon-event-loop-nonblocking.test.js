@@ -102,10 +102,19 @@ function connectSseAndWaitForMessage(port, agentName, token = null) {
 describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', () => {
   let iso;
   let daemon;
+  let lastWriteCompletedAt;
 
   beforeEach(async () => {
     iso = createIsolatedMeshEnv('intercom-nonblocking-');
-    daemon = new IntercomDaemon({ port: 0 });
+    lastWriteCompletedAt = null;
+    daemon = new IntercomDaemon({
+      port: 0,
+      writeMessage: async (...args) => {
+        const result = await writeMessage(...args);
+        lastWriteCompletedAt = performance.now();
+        return result;
+      }
+    });
     await daemon.start();
   });
 
@@ -138,20 +147,24 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
     const channelLock = await acquireLock('channel_contended', 5000);
     const dlqLock = await acquireLock('dlq_storage', 5000);
 
+    let contendedAck = null;
+    let contendedChannel = null;
+    let contendedDlqClear = null;
+
     try {
       // Fire concurrent HTTP requests that will contend on all 3 held CAS locks
-      const contendedAck = httpRequest(daemon.port, 'POST', '/api/intercom/ack', {
+      contendedAck = httpRequest(daemon.port, 'POST', '/api/intercom/ack', {
         agent: 'locked-worker',
         messageId: seeded.messageId,
         status: 'COMPLETED',
         result: { ok: true }
       }, daemon.authToken);
-      const contendedChannel = httpRequest(daemon.port, 'POST', '/api/intercom/channels/send', {
+      contendedChannel = httpRequest(daemon.port, 'POST', '/api/intercom/channels/send', {
         channel: '#contended',
         from: 'tester',
         message: 'Channel write under lock contention'
       }, daemon.authToken);
-      const contendedDlqClear = httpRequest(daemon.port, 'POST', '/api/intercom/dlq/clear', null, daemon.authToken);
+      contendedDlqClear = httpRequest(daemon.port, 'POST', '/api/intercom/dlq/clear', null, daemon.authToken);
 
       // Give contended requests a moment to enter their async lock retry loops
       await new Promise((r) => setTimeout(r, 30));
@@ -164,14 +177,16 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
         healthProbes.push(res.durationMs);
       }
 
-      const fanoutStart = performance.now();
+      lastWriteCompletedAt = null;
       const sendRes = await httpRequest(daemon.port, 'POST', '/api/intercom/send', {
         from: 'coordinator',
         to: 'sse-fast-agent',
         message: 'Real-time SSE fanout during lock contention'
       }, daemon.authToken);
       const sseDeliveredAt = await sse.messagePromise;
-      const sseFanoutMs = sseDeliveredAt - fanoutStart;
+      assert.ok(lastWriteCompletedAt !== null, 'Expected writeMessage to complete before SSE fanout');
+      assert.ok(sseDeliveredAt >= lastWriteCompletedAt, 'Expected SSE delivery after durable persistence');
+      const sseFanoutMs = sseDeliveredAt - lastWriteCompletedAt;
 
       assert.equal(sendRes.statusCode, 200);
       assert.equal(JSON.parse(sendRes.body).status, 'DELIVERED_FAST_PATH');
@@ -216,6 +231,10 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       await releaseLock(mailboxLock);
       await releaseLock(channelLock);
       await releaseLock(dlqLock);
+      const pendingContended = [contendedAck, contendedChannel, contendedDlqClear].filter(Boolean);
+      if (pendingContended.length > 0) {
+        await Promise.allSettled(pendingContended);
+      }
     }
   });
 });

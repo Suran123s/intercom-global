@@ -2,6 +2,8 @@
 const fs = require('fs');
 const path = require('path');
 const dns = require('dns');
+const http = require('http');
+const https = require('https');
 const net = require('net');
 const { spawn } = require('child_process');
 const { PORT, MESH_DIR, ROOT_DIR, getMeshDir } = require('./config');
@@ -1004,12 +1006,13 @@ function isBlockedIpAddress(rawIp) {
 
 /**
  * Validates that a URL uses http:/https:, is not a restricted hostname or non-public IP literal,
- * and resolves via DNS exclusively to safe public IP addresses.
+ * and resolves via DNS exclusively to safe public IP addresses, returning both the parsed URL
+ * and the normalized `{ address, family }` records for socket-level IP pinning.
  * @param {string} rawUrl
  * @param {object} [options] { dnsLookup?: Function, allowUnresolved?: boolean }
- * @returns {Promise<URL>}
+ * @returns {Promise<{ url: URL, addresses: Array<{ address: string, family: 4 | 6 }> }>}
  */
-async function assertSafePublicUrl(rawUrl, options = {}) {
+async function resolveSafePublicUrl(rawUrl, options = {}) {
   let parsedUrl;
   try {
     parsedUrl = new URL(rawUrl);
@@ -1038,7 +1041,10 @@ async function assertSafePublicUrl(rawUrl, options = {}) {
     if (isBlockedIpAddress(normalizedHost)) {
       throw new Error(`SSRF blocked: restricted IP address ${normalizedHost}`);
     }
-    return parsedUrl;
+    return {
+      url: parsedUrl,
+      addresses: [{ address: normalizedHost, family: ipFamily }]
+    };
   }
 
   if (
@@ -1056,7 +1062,7 @@ async function assertSafePublicUrl(rawUrl, options = {}) {
   } catch (err) {
     const code = err && err.code;
     if (options.allowUnresolved && (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ENODATA')) {
-      return parsedUrl;
+      return { url: parsedUrl, addresses: [] };
     }
     throw new Error(`SSRF blocked: DNS lookup failed for ${normalizedHost}: ${err?.message || 'unknown error'}`);
   }
@@ -1065,19 +1071,267 @@ async function assertSafePublicUrl(rawUrl, options = {}) {
     throw new Error(`SSRF blocked: DNS lookup returned no addresses for ${normalizedHost}`);
   }
 
+  const addresses = [];
+  const seen = new Set();
   for (const rec of records) {
-    const addr = typeof rec === 'string' ? rec : rec?.address;
-    if (!addr || isBlockedIpAddress(addr)) {
-      throw new Error(`SSRF blocked: ${normalizedHost} resolved to restricted IP ${addr || 'unknown'}`);
+    const rawAddr = typeof rec === 'string' ? rec : rec?.address;
+    if (!rawAddr || isBlockedIpAddress(rawAddr)) {
+      throw new Error(`SSRF blocked: ${normalizedHost} resolved to restricted IP ${rawAddr || 'unknown'}`);
+    }
+    let cleanedAddr = rawAddr.trim();
+    if (cleanedAddr.startsWith('[') && cleanedAddr.endsWith(']')) {
+      cleanedAddr = cleanedAddr.slice(1, -1);
+    }
+    const zoneIdx = cleanedAddr.indexOf('%');
+    const bareAddr = zoneIdx !== -1 ? cleanedAddr.slice(0, zoneIdx) : cleanedAddr;
+    const family = net.isIP(bareAddr);
+    if (family !== 4 && family !== 6) {
+      throw new Error(`SSRF blocked: ${normalizedHost} resolved to invalid IP ${rawAddr}`);
+    }
+    const key = `${family}:${bareAddr}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      addresses.push({ address: bareAddr, family });
     }
   }
 
-  return parsedUrl;
+  return { url: parsedUrl, addresses };
+}
+
+/**
+ * Validates that a URL uses http:/https:, is not a restricted hostname or non-public IP literal,
+ * and resolves via DNS exclusively to safe public IP addresses.
+ * @param {string} rawUrl
+ * @param {object} [options] { dnsLookup?: Function, allowUnresolved?: boolean }
+ * @returns {Promise<URL>}
+ */
+async function assertSafePublicUrl(rawUrl, options = {}) {
+  const { url } = await resolveSafePublicUrl(rawUrl, options);
+  return url;
+}
+
+/**
+ * Creates a Node `net.connect` / `http.request` compatible `lookup` callback pinned
+ * exclusively to pre-validated `{ address, family }` records (supporting both single-record
+ * and `{ all: true }` invocations for Node 20+ `autoSelectFamily`).
+ * @param {Array<{ address: string, family: 4 | 6 }>} addresses
+ * @returns {Function}
+ */
+function createPinnedLookup(addresses) {
+  const pinned = Array.isArray(addresses)
+    ? addresses
+      .filter(rec => rec && typeof rec.address === 'string' && (rec.family === 4 || rec.family === 6))
+      .map(rec => ({ address: rec.address, family: rec.family }))
+    : [];
+
+  return function pinnedLookup(hostname, opts, cb) {
+    let lookupOpts = opts;
+    let callback = cb;
+    if (typeof lookupOpts === 'function') {
+      callback = lookupOpts;
+      lookupOpts = {};
+    } else if (typeof lookupOpts === 'number') {
+      lookupOpts = { family: lookupOpts };
+    } else if (!lookupOpts || typeof lookupOpts !== 'object') {
+      lookupOpts = {};
+    }
+
+    let candidates = pinned;
+    if (lookupOpts.family === 4 || lookupOpts.family === 6) {
+      candidates = pinned.filter(rec => rec.family === lookupOpts.family);
+    }
+
+    if (candidates.length === 0) {
+      const err = new Error(`SSRF blocked: no pinned IP address available for ${hostname}`);
+      err.code = 'ENOTFOUND';
+      process.nextTick(() => callback(err));
+      return;
+    }
+
+    if (lookupOpts.all) {
+      const allRecords = candidates.map(rec => ({ address: rec.address, family: rec.family }));
+      process.nextTick(() => callback(null, allRecords));
+      return;
+    }
+
+    const first = candidates[0];
+    process.nextTick(() => callback(null, first.address, first.family));
+  };
+}
+
+function makeAbortError() {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+/**
+ * Performs a single HTTP(S) GET request via Node's built-in `http`/`https` modules
+ * with a custom `lookup` pinned strictly to the validated IP records.
+ * Original hostname is preserved for `Host` header, TLS SNI, and certificate verification.
+ * @param {URL} targetUrl
+ * @param {Array<{ address: string, family: 4 | 6 }>} addresses
+ * @param {object} opts { headers: object, signal?: AbortSignal }
+ * @returns {Promise<{ ok: boolean, status: number, headers: { get: Function }, incomingMessage: import('http').IncomingMessage, cancelBody: Function }>}
+ */
+function fetchWithPinnedHttp(targetUrl, addresses, opts = {}) {
+  const { headers = {}, signal } = opts;
+
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    let settled = false;
+
+    const req = transport.request(targetUrl, {
+      method: 'GET',
+      headers,
+      agent: false,
+      lookup: createPinnedLookup(addresses),
+      signal
+    });
+
+    const onResponse = (incoming) => {
+      if (settled) {
+        incoming.destroy();
+        return;
+      }
+      settled = true;
+      const status = incoming.statusCode || 0;
+      const headerMap = incoming.headers || {};
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: {
+          get(name) {
+            const key = String(name || '').toLowerCase();
+            const val = headerMap[key];
+            if (Array.isArray(val)) return val.join(', ');
+            return val !== undefined ? String(val) : null;
+          }
+        },
+        incomingMessage: incoming,
+        cancelBody() {
+          if (!incoming.destroyed) {
+            incoming.on('error', () => {});
+            incoming.destroy();
+          }
+        }
+      });
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.once('response', onResponse);
+    req.once('error', onError);
+    req.end();
+  });
+}
+
+/**
+ * Reads a Node IncomingMessage stream as UTF-8 text while enforcing `maxResponseBytes`
+ * and `signal` abort, destroying the stream immediately on overflow or abort.
+ * @param {import('http').IncomingMessage} incoming
+ * @param {number} maxResponseBytes
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{ tooLarge: boolean, bodyText: string }>}
+ */
+function readIncomingMessageWithLimit(incoming, maxResponseBytes, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      incoming.on('error', () => {});
+      incoming.destroy();
+      reject(makeAbortError());
+      return;
+    }
+
+    const chunks = [];
+    let received = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      incoming.removeListener('data', onData);
+      incoming.removeListener('end', onEnd);
+      incoming.removeListener('error', onError);
+      incoming.removeListener('close', onClose);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      incoming.on('error', () => {});
+      incoming.destroy();
+      reject(makeAbortError());
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      received += buf.byteLength;
+      if (maxResponseBytes > 0 && received > maxResponseBytes) {
+        settled = true;
+        cleanup();
+        incoming.on('error', () => {});
+        incoming.destroy();
+        resolve({ tooLarge: true, bodyText: '' });
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ tooLarge: false, bodyText: Buffer.concat(chunks).toString('utf8') });
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal && signal.aborted) {
+        reject(makeAbortError());
+        return;
+      }
+      if (incoming.complete) {
+        resolve({ tooLarge: false, bodyText: Buffer.concat(chunks).toString('utf8') });
+        return;
+      }
+      reject(new Error('Response stream closed prematurely'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    incoming.on('data', onData);
+    incoming.once('end', onEnd);
+    incoming.once('error', onError);
+    incoming.once('close', onClose);
+  });
 }
 
 /**
  * Fetches a URL with strict HTTP(S) scheme validation, DNS-resolved SSRF IP blocking,
- * validated manual redirect handling, and fast timeout (no timer leaks).
+ * pinned socket-level IP lookup on default requests, validated manual redirect handling,
+ * and fast timeout (no timer leaks).
  * @param {string} url
  * @param {object} [options]
  * @returns {Promise<{ ok: boolean, status: number, contentType: string, bodyText: string, json?: any, error?: string }>}
@@ -1099,44 +1353,54 @@ async function fetchWithTimeout(url, options = {}) {
     ? maxRedirectsCandidate
     : DEFAULT_MAX_REDIRECTS;
   const hasCustomFetch = typeof options.fetchImpl === 'function';
-  const fetchImpl = hasCustomFetch ? options.fetchImpl : globalThis.fetch;
+  const fetchImpl = hasCustomFetch ? options.fetchImpl : null;
   const allowUnresolved = hasCustomFetch && typeof options.dnsLookup !== 'function';
   const ssrfOpts = { dnsLookup: options.dnsLookup, allowUnresolved };
 
-  let currentUrl;
+  let currentResolved;
   try {
-    currentUrl = await assertSafePublicUrl(url, ssrfOpts);
+    currentResolved = await resolveSafePublicUrl(url, ssrfOpts);
   } catch (err) {
     return { ok: false, status: 0, contentType: '', bodyText: '', error: err?.message || 'Blocked URL' };
   }
 
-  if (typeof fetchImpl !== 'function') {
-    return { ok: false, status: 0, contentType: '', bodyText: '', error: 'fetch API unavailable' };
-  }
+  let currentUrl = currentResolved.url;
+  let currentAddresses = currentResolved.addresses;
 
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
   if (timer && typeof timer.unref === 'function') timer.unref();
 
+  const requestHeaders = {
+    'Accept': 'application/json, text/html, text/plain;q=0.9',
+    'User-Agent': 'intercom-global-live-scraper/2.0.0'
+  };
+
   try {
     let res;
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      res = await fetchImpl(currentUrl.toString(), {
-        method: 'GET',
-        redirect: 'manual',
-        headers: {
-          'Accept': 'application/json, text/html, text/plain;q=0.9',
-          'User-Agent': 'intercom-global-live-scraper/2.0.0'
-        },
-        signal: controller.signal
-      });
+      if (hasCustomFetch) {
+        res = await fetchImpl(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: requestHeaders,
+          signal: controller.signal
+        });
+      } else {
+        res = await fetchWithPinnedHttp(currentUrl, currentAddresses, {
+          headers: requestHeaders,
+          signal: controller.signal
+        });
+      }
 
       const location = (res && res.headers && typeof res.headers.get === 'function')
         ? res.headers.get('location')
         : null;
 
       if (REDIRECT_STATUS_CODES.has(res.status)) {
-        if (res.body && typeof res.body.cancel === 'function') {
+        if (typeof res.cancelBody === 'function') {
+          try { res.cancelBody(); } catch {}
+        } else if (res.body && typeof res.body.cancel === 'function') {
           try { await res.body.cancel(); } catch {}
         }
         if (options.redirect === 'error') {
@@ -1172,7 +1436,9 @@ async function fetchWithTimeout(url, options = {}) {
         } catch (err) {
           return { ok: false, status: 0, contentType: '', bodyText: '', error: `Invalid redirect URL: ${err.message}` };
         }
-        currentUrl = await assertSafePublicUrl(nextUrl.toString(), ssrfOpts);
+        currentResolved = await resolveSafePublicUrl(nextUrl.toString(), ssrfOpts);
+        currentUrl = currentResolved.url;
+        currentAddresses = currentResolved.addresses;
         continue;
       }
 
@@ -1186,6 +1452,11 @@ async function fetchWithTimeout(url, options = {}) {
     if (maxResponseBytes > 0 && res.headers && typeof res.headers.get === 'function') {
       const declaredLength = Number(res.headers.get('content-length'));
       if (Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength > maxResponseBytes) {
+        if (typeof res.cancelBody === 'function') {
+          try { res.cancelBody(); } catch {}
+        } else if (res.body && typeof res.body.cancel === 'function') {
+          try { await res.body.cancel(); } catch {}
+        }
         return {
           ok: false,
           status: res.status || 0,
@@ -1197,7 +1468,19 @@ async function fetchWithTimeout(url, options = {}) {
     }
 
     let bodyText = '';
-    if (maxResponseBytes > 0 && res.body && typeof res.body.getReader === 'function') {
+    if (res.incomingMessage) {
+      const streamed = await readIncomingMessageWithLimit(res.incomingMessage, maxResponseBytes, controller.signal);
+      if (streamed.tooLarge) {
+        return {
+          ok: false,
+          status: res.status || 0,
+          contentType,
+          bodyText: '',
+          error: `Response too large: body exceeded ${maxResponseBytes} byte cap`
+        };
+      }
+      bodyText = streamed.bodyText;
+    } else if (maxResponseBytes > 0 && res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       const chunks = [];
@@ -1250,12 +1533,13 @@ async function fetchWithTimeout(url, options = {}) {
 
     return { ok: true, status: res.status, contentType, bodyText, json };
   } catch (err) {
+    const isAbort = (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) || controller.signal.aborted;
     return {
       ok: false,
       status: 0,
       contentType: '',
       bodyText: '',
-      error: err && err.name === 'AbortError' ? `Timeout after ${timeoutMs}ms` : (err?.message || 'Network error')
+      error: isAbort ? `Timeout after ${timeoutMs}ms` : (err?.message || 'Network error')
     };
   } finally {
     if (timer) clearTimeout(timer);
@@ -2033,6 +2317,7 @@ module.exports = {
   normalizeModelRecord,
   purifyScrapedData,
   isBlockedIpAddress,
+  resolveSafePublicUrl,
   assertSafePublicUrl,
   fetchWithTimeout,
   scrapeUrl,
