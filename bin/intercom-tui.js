@@ -273,6 +273,11 @@ function getCanvasBg() {
 //  Terminal Escape Sanitization, Grapheme Width & ANSI-safe Clipping
 // ─────────────────────────────────────────────────────────────────
 const ANSI_TOKEN_REGEX = /(\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*(?:\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x9b[0-?]*[ -/]*[@-~])/g;
+const BIDI_CONTROL_REGEX = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const ZERO_WIDTH_CHAR_RE = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+const EMOJI_PRESENTATION_RE = /^\p{Emoji_Presentation}$/u;
+const EXTENDED_PICTOGRAPHIC_OR_EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}]/u;
+const KEYCAP_SEQ_RE = /^[0-9#*]\ufe0f?\u20e3$/;
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 function sanitizeTerminalText(str, options = {}) {
@@ -289,6 +294,8 @@ function sanitizeTerminalText(str, options = {}) {
   s = s.replace(/\x9b[0-?]*[ -/]*[@-~]?/g, "");
   // Strip remaining 2-byte ESC sequences or lone ESC
   s = s.replace(/\x1b[\s\S]?/g, "");
+  // Strip Unicode BiDi override/isolate/directional mark controls (Trojan Source / spoofing protection)
+  s = s.replace(BIDI_CONTROL_REGEX, "");
   // Normalize line breaks before control stripping
   s = s.replace(/\r\n?/g, "\n");
   if (allowNewlines) {
@@ -309,23 +316,21 @@ function stripAnsi(str) {
 }
 
 function charDisplayWidth(code) {
+  if (code >= 0x20 && code <= 0x7e) return 1;
   if (
     code <= 0x1f ||
     (code >= 0x7f && code <= 0x9f) ||
     code === 0x00ad ||
-    (code >= 0x0300 && code <= 0x036f) ||
-    (code >= 0x1ab0 && code <= 0x1aff) ||
-    (code >= 0x1dc0 && code <= 0x1dff) ||
-    (code >= 0x200b && code <= 0x200f) ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2060 && code <= 0x206f) ||
-    (code >= 0x20d0 && code <= 0x20ff) ||
+    (code >= 0x1160 && code <= 0x11ff) ||
+    (code >= 0xd7b0 && code <= 0xd7ff) ||
     (code >= 0xfe00 && code <= 0xfe0f) ||
-    (code >= 0xfe20 && code <= 0xfe2f) ||
-    code === 0xfeff ||
     (code >= 0x1f3fb && code <= 0x1f3ff) ||
     (code >= 0xe0100 && code <= 0xe01ef)
   ) {
+    return 0;
+  }
+  const ch = String.fromCodePoint(code);
+  if (ZERO_WIDTH_CHAR_RE.test(ch)) {
     return 0;
   }
   if (
@@ -339,7 +344,8 @@ function charDisplayWidth(code) {
     (code >= 0xff00 && code <= 0xff60) ||
     (code >= 0xffe0 && code <= 0xffe6) ||
     (code >= 0x1f000 && code <= 0x1fbff) ||
-    (code >= 0x20000 && code <= 0x3fffd)
+    (code >= 0x20000 && code <= 0x3fffd) ||
+    EMOJI_PRESENTATION_RE.test(ch)
   ) {
     return 2;
   }
@@ -348,7 +354,8 @@ function charDisplayWidth(code) {
 
 function graphemeDisplayWidth(seg) {
   if (!seg) return 0;
-  if (seg.includes("\u200d")) return 2;
+  if (KEYCAP_SEQ_RE.test(seg)) return 2;
+  if (seg.includes("\u200d") && EXTENDED_PICTOGRAPHIC_OR_EMOJI_RE.test(seg)) return 2;
   let baseW = 0;
   let firstCp = 0;
   for (const ch of seg) {
@@ -361,7 +368,7 @@ function graphemeDisplayWidth(seg) {
       }
     }
   }
-  if (baseW === 1 && seg.includes("\ufe0f") && firstCp >= 0x2300) {
+  if (baseW === 1 && seg.includes("\ufe0f") && (firstCp >= 0x2300 || EXTENDED_PICTOGRAPHIC_OR_EMOJI_RE.test(seg))) {
     return 2;
   }
   return baseW;
@@ -688,7 +695,10 @@ function renderCursorText(text, cursorPos, maxLen, isActive, placeholder = "") {
     return `${theme.fgPrimary}...${tail}${A.reset}`;
   }
 
-  const pos = Math.max(0, Math.min(cursorPos ?? val.length, val.length));
+  const rawText = String(text ?? "");
+  const rawCursor = Math.max(0, Math.min(cursorPos ?? rawText.length, rawText.length));
+  const sanitizedPrefix = sanitizeTerminalText(rawText.slice(0, rawCursor));
+  const pos = Math.max(0, Math.min(sanitizedPrefix.length, val.length));
   let gCursor = gs.length;
   for (let i = 0; i < gs.length; i++) {
     if (gs[i].index >= pos) {
@@ -697,7 +707,10 @@ function renderCursorText(text, cursorPos, maxLen, isActive, placeholder = "") {
     }
   }
 
-  const cursorG = gCursor < gs.length ? gs[gCursor] : { segment: " ", width: 1 };
+  let cursorG = gCursor < gs.length ? gs[gCursor] : { segment: " ", width: 1 };
+  if (cursorG.width > safeMax) {
+    cursorG = { segment: " ", width: 1 };
+  }
   const cursorW = Math.max(1, cursorG.width);
 
   // Scroll left bound so cursor cell + preceding context fit within safeMax display columns
@@ -792,6 +805,65 @@ function enableMouseTracking() {
 const ANSI_TEARDOWN_RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h";
 let teardownDone = false;
 let signalHandlersRegistered = false;
+let resizeDebounceTimer = null;
+let resizeHandlersRegistered = false;
+
+function scheduleResizeRefresh(delayMs = 30) {
+  if (resizeDebounceTimer) {
+    try { clearTimeout(resizeDebounceTimer); } catch {}
+  }
+  resizeDebounceTimer = setTimeout(() => {
+    resizeDebounceTimer = null;
+    refresh().catch((err) => reportUiError("resize", err));
+  }, delayMs);
+  if (typeof resizeDebounceTimer.unref === "function") {
+    resizeDebounceTimer.unref();
+  }
+}
+
+const onTerminalResize = () => {
+  scheduleResizeRefresh();
+};
+
+function registerResizeListeners() {
+  if (resizeHandlersRegistered) return;
+  resizeHandlersRegistered = true;
+  if (screen && typeof screen.on === "function") {
+    screen.on("resize", onTerminalResize);
+  }
+  if (process.stdout && typeof process.stdout.on === "function") {
+    process.stdout.on("resize", onTerminalResize);
+  }
+  try {
+    if (typeof process.on === "function") {
+      process.on("SIGWINCH", onTerminalResize);
+    }
+  } catch {}
+}
+
+function unregisterResizeListeners() {
+  if (resizeDebounceTimer) {
+    try { clearTimeout(resizeDebounceTimer); } catch {}
+    resizeDebounceTimer = null;
+  }
+  if (!resizeHandlersRegistered) return;
+  resizeHandlersRegistered = false;
+  try {
+    if (screen && typeof screen.removeListener === "function") {
+      screen.removeListener("resize", onTerminalResize);
+    }
+  } catch {}
+  try {
+    if (process.stdout && typeof process.stdout.removeListener === "function") {
+      process.stdout.removeListener("resize", onTerminalResize);
+    }
+  } catch {}
+  try {
+    if (typeof process.removeListener === "function") {
+      process.removeListener("SIGWINCH", onTerminalResize);
+    }
+  } catch {}
+}
 
 function disableMouseTracking() {
   if (isHeadlessTest) return;
@@ -807,6 +879,7 @@ function reportUiError(context, err) {
 }
 
 function destroyScreen() {
+  unregisterResizeListeners();
   if (pollInterval) {
     try { clearInterval(pollInterval); } catch {}
     pollInterval = null;
@@ -1251,7 +1324,7 @@ function renderTopBar(cols) {
   const menuEndCol = menuStartCol + menuW - 1;
 
   // Build sub-tab descriptors with unread count badges for @peer tabs
-  const maxLeftCols = Math.max(12, menuStartCol - 2);
+  const maxLeftCols = Math.max(0, menuStartCol - 1);
   const newText = compact ? "[+]" : "[ + New ]";
   const newW = stringWidth(newText);
 
@@ -1392,7 +1465,11 @@ function renderTopBar(cols) {
 
   // Gap between left sub-tabs and right [ ☰ Menu ]
   const gapW = Math.max(1, menuStartCol - leftPlainCol);
-  registerHitbox(row, menuStartCol, menuEndCol, "toggle_sidebar", {});
+  const actualMenuStartCol = leftPlainCol + gapW;
+  const actualMenuEndCol = Math.min(cols, actualMenuStartCol + menuW - 1);
+  if (actualMenuStartCol <= cols) {
+    registerHitbox(row, actualMenuStartCol, actualMenuEndCol, "toggle_sidebar", {});
+  }
   const menuBg = rightSidebarOpen ? theme.bgActiveNav : theme.bgSelected;
   const menuFg = rightSidebarOpen ? `${A.bold}${theme.fgOnActive}` : theme.fgAccent;
   const menuStyled = `${menuBg}${menuFg}${menuText}${A.reset}`;
@@ -1408,8 +1485,8 @@ function renderSidebar(widthOpt, heightOpt, startRow = 2, colsOpt) {
   const theme = getTheme();
   const screenCols = (screen.cols && screen.cols > 1) ? screen.cols : ((screen.width && screen.width > 1) ? screen.width : 80);
   const screenRows = (screen.rows && screen.rows > 1) ? screen.rows : 24;
-  const cols = colsOpt ? Math.max(36, colsOpt) : Math.max(80, screenCols);
-  const rows = heightOpt ? Math.max(12, heightOpt + 2) : Math.max(24, screenRows);
+  const cols = colsOpt ? Math.max(1, colsOpt) : Math.max(80, screenCols);
+  const rows = heightOpt ? Math.max(1, heightOpt + 2) : Math.max(24, screenRows);
   const sW = widthOpt || Math.min(28, Math.max(22, Math.floor(cols * 0.26)));
   const sH = heightOpt || Math.max(18, rows - 2);
 
@@ -1419,7 +1496,8 @@ function renderSidebar(widthOpt, heightOpt, startRow = 2, colsOpt) {
 
   const sidebarStartCol = cols - sW + 1;
   const sidebarEndCol = cols;
-  const inner = Math.max(10, sW - 2);
+  const inner = Math.max(4, sW - 2);
+  const compactSidebar = inner < 16;
   const isLight = settings.darkTheme === false;
   const borderFg = isLight ? theme.fgDimBorder : `${A.dim}${theme.fgAccent}`;
   const lines = [];
@@ -1436,10 +1514,11 @@ function renderSidebar(widthOpt, heightOpt, startRow = 2, colsOpt) {
 
     const indicator = isActive ? `${theme.fgAccent}›${A.reset}` : " ";
     const bg = isActive ? theme.bgActiveNav : theme.bgSidebar;
+    const pillText = compactSidebar ? `[${label}]` : `[ ${label} ]`;
     const pill = isActive
-      ? `${A.bold}${theme.fgOnActive}[ ${label} ]${A.reset}`
-      : `${theme.fgSubtle}[ ${label} ]${A.reset}`;
-    const rawContent = ` ${indicator} ${pill}`;
+      ? `${A.bold}${theme.fgOnActive}${pillText}${A.reset}`
+      : `${theme.fgSubtle}${pillText}${A.reset}`;
+    const rawContent = compactSidebar ? `${indicator} ${pill}` : ` ${indicator} ${pill}`;
     lines.push(
       `${theme.bgSidebar}${borderFg}${B.v}${A.reset}${bg}` +
       fitToWidth(rawContent, inner, bg) +
@@ -1454,24 +1533,27 @@ function renderSidebar(widthOpt, heightOpt, startRow = 2, colsOpt) {
     registerHitbox(screenRow, sidebarStartCol, sidebarEndCol, "open_activity", {});
     const indicator = isAct ? `${theme.fgAccent}›${A.reset}` : " ";
     const bg = isAct ? theme.bgActiveNav : theme.bgSidebar;
+    const actText = compactSidebar ? "[Activity]" : "[ Activity ]";
     const pill = isAct
-      ? `${A.bold}${theme.fgOnActive}[ Activity ]${A.reset}`
-      : `${theme.fgAccent}[ Activity ]${A.reset}`;
+      ? `${A.bold}${theme.fgOnActive}${actText}${A.reset}`
+      : `${theme.fgAccent}${actText}${A.reset}`;
     lines.push(
       `${theme.bgSidebar}${borderFg}${B.v}${A.reset}${bg}` +
-      fitToWidth(` ${indicator} ${pill}`, inner, bg) +
+      fitToWidth(compactSidebar ? `${indicator} ${pill}` : ` ${indicator} ${pill}`, inner, bg) +
       `${theme.bgSidebar}${borderFg}${B.v}${A.reset}`
     );
   }
 
-  // Peers section
-  if (lines.length < sH - 3) {
+  // Peers section (keep PEERS visible on short panes such as 80x14 where sH === 12)
+  if (lines.length < sH - 2) {
     lines.push(
       `${theme.bgSidebar}${borderFg}${B.vl}${B.h} ${A.bold}${theme.fgPrimary}PEERS${A.reset}${theme.bgSidebar}${borderFg} ${B.h.repeat(Math.max(0, inner - 8))}${B.vr}${A.reset}`
     );
   }
 
-  for (let i = 0; i < agentList.length && lines.length < sH - 3; i++) {
+  const reserveForChannels = (channelList.length > 0 && sH >= 15) ? 2 : 0;
+  const peerRowLimit = sH - 1 - reserveForChannels;
+  for (let i = 0; i < agentList.length && lines.length < peerRowLimit; i++) {
     const name = agentList[i];
     const safeName = sanitizeTerminalText(name);
     const isSelected = name === selectedAgent && (activeNav === 1 || selectedType === "peer");
@@ -1539,7 +1621,7 @@ function buildSlashDropdownBox(boxW) {
   const theme = getTheme();
   const matches = getFilteredSlashCommands(composerBuffer);
   if (matches.length === 0) return [];
-  const inner = Math.max(20, boxW - 2);
+  const inner = Math.max(4, boxW - 2);
   const maxVisible = Math.min(matches.length, 8);
   const clampedIdx = Math.max(0, Math.min(slashSelectedIndex, matches.length - 1));
   slashSelectedIndex = clampedIdx;
@@ -1552,7 +1634,7 @@ function buildSlashDropdownBox(boxW) {
   const visible = matches.slice(startIdx, startIdx + maxVisible);
 
   const lines = [];
-  const title = ` / Commands (${matches.length}) `;
+  const title = clipAnsi(` / Commands (${matches.length}) `, Math.max(1, inner - 1));
   lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.tl}${B.h}${A.bold}${theme.fgPrimary}${title}${A.reset}${theme.bgDropdown}${theme.fgAccent}${B.h.repeat(Math.max(0, inner - stringWidth(title) - 1))}${B.tr}${A.reset}`);
 
   for (let i = 0; i < visible.length; i++) {
@@ -1578,7 +1660,7 @@ function buildSlashDropdownBox(boxW) {
 function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
   const theme = getTheme();
   const items = getTargetDropdownItems();
-  const inner = Math.max(20, dropW - 2);
+  const inner = Math.max(4, dropW - 2);
   const clampedIdx = Math.max(0, Math.min(targetDropdownIndex, items.length - 1));
   targetDropdownIndex = clampedIdx;
 
@@ -1609,7 +1691,7 @@ function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
   ];
 
   const lines = [];
-  const title = " Select Target ";
+  const title = clipAnsi(" Select Target ", Math.max(1, inner - 1));
   lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.tl}${B.h}${A.bold}${theme.fgPrimary}${title}${A.reset}${theme.bgDropdown}${theme.fgAccent}${B.h.repeat(Math.max(0, inner - stringWidth(title) - 1))}${B.tr}${A.reset}`);
 
   let addedPeersHeader = false;
@@ -1667,18 +1749,17 @@ function overlayBoxOntoLines(canvasLines, startRowIdx, screenStartRow, leftCol0,
     const existingW = stringWidth(canvasLines[r]);
     canvasLines[r] = fitToWidth(`${bg}${padL}${lineStr}`, existingW, bg);
 
-    if (typeof entry === "object" && entry.action) {
-      const endCol = Math.min(existingW, leftCol0 + lineW);
-      registerHitbox(
-        screenStartRow + r,
-        leftCol0 + 1,
-        endCol,
-        entry.action,
-        entry.payload || {},
-        screenStartRow + r,
-        10
-      );
-    }
+    const endCol = Math.min(existingW, leftCol0 + lineW);
+    const hasAction = typeof entry === "object" && entry && entry.action;
+    registerHitbox(
+      screenStartRow + r,
+      leftCol0 + 1,
+      endCol,
+      hasAction ? entry.action : "overlay_noop",
+      hasAction ? (entry.payload || {}) : {},
+      screenStartRow + r,
+      10
+    );
   }
 }
 
@@ -1694,10 +1775,11 @@ function renderComposerPanel(mainWidth, availableHeight, screenStartRow, options
   const bg = theme.bgCanvas;
   const compact = mainWidth < 55;
 
-  const minBoxW = Math.min(38, Math.max(20, mainWidth - 2));
-  const boxW = Math.max(20, Math.min(74, mainWidth - 2, Math.max(minBoxW, Math.floor(mainWidth * 0.72))));
+  const maxBoxW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const minBoxW = Math.min(38, maxBoxW);
+  const boxW = Math.max(4, Math.min(74, maxBoxW, Math.max(minBoxW, Math.floor(mainWidth * 0.72))));
   const leftPad0 = Math.max(0, Math.floor((mainWidth - boxW) / 2));
-  const boxInnerW = Math.max(10, boxW - 2);
+  const boxInnerW = Math.max(2, boxW - 2);
 
   const safeTargetName = sanitizeTerminalText(selectedType === "channel" ? selectedChannel : selectedAgent);
   const targetLabel = selectedType === "channel" ? `#${safeTargetName}` : `@${safeTargetName}`;
@@ -1739,7 +1821,7 @@ function renderComposerPanel(mainWidth, availableHeight, screenStartRow, options
   // Check active dropdowns with available height above/below composer
   const showSlash = isSlashMenuVisible();
   const showTargetDrop = !showSlash && targetDropdownOpen;
-  const dropW = Math.min(boxW, Math.max(22, Math.min(38, mainWidth - 2)));
+  const dropW = Math.min(boxW, Math.max(4, Math.min(38, mainWidth - 2)));
   const maxAbove = Math.max(6, composerStartRow + (showHeading ? 2 : 0) - minOverlayRow);
   const maxBelow = Math.max(6, availableHeight - (composerStartRow + baseBlockRows - (showHeading ? 1 : 0)));
   const dropMaxRows = Math.max(maxAbove, maxBelow);
@@ -2135,10 +2217,10 @@ function renderPeersView(mainWidth, bodyHeight, screenStartRow) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
   const compact = mainWidth < 55;
-  const maxCardW = Math.max(24, mainWidth - 2);
-  const cardW = Math.min(76, maxCardW, Math.max(Math.min(42, maxCardW), Math.floor(mainWidth * 0.80)));
+  const maxCardW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const cardW = Math.max(4, Math.min(76, maxCardW, Math.max(Math.min(42, maxCardW), Math.floor(mainWidth * 0.80))));
   const padL0 = Math.max(0, Math.floor((mainWidth - cardW) / 2));
-  const inner = Math.max(12, cardW - 2);
+  const inner = Math.max(2, cardW - 2);
   const lines = Array.from({ length: bodyHeight }, () => bg + " ".repeat(mainWidth) + A.reset);
 
   const filterBtn = compact || cardW < 44
@@ -2268,10 +2350,10 @@ function renderInfoView(mainWidth, bodyHeight, screenStartRow) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
   const compact = mainWidth < 55;
-  const maxCardW = Math.max(24, mainWidth - 2);
-  const cardW = Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80)));
+  const maxCardW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const cardW = Math.max(4, Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80))));
   const padL0 = Math.max(0, Math.floor((mainWidth - cardW) / 2));
-  const inner = Math.max(12, cardW - 2);
+  const inner = Math.max(2, cardW - 2);
   const lines = Array.from({ length: bodyHeight }, () => bg + " ".repeat(mainWidth) + A.reset);
 
   const refreshBtn = compact || cardW < 46 ? "[↻]" : "[ ↻ Refresh ]";
@@ -2346,10 +2428,10 @@ function renderActivityView(mainWidth, bodyHeight, screenStartRow) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
   const compact = mainWidth < 55;
-  const maxCardW = Math.max(24, mainWidth - 2);
-  const cardW = Math.min(82, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.82)));
+  const maxCardW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const cardW = Math.max(4, Math.min(82, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.82))));
   const padL0 = Math.max(0, Math.floor((mainWidth - cardW) / 2));
-  const inner = Math.max(12, cardW - 2);
+  const inner = Math.max(2, cardW - 2);
   const lines = Array.from({ length: bodyHeight }, () => bg + " ".repeat(mainWidth) + A.reset);
 
   const clearBtn = compact || cardW < 46 ? "[Clear]" : "[ Clear Log ]";
@@ -2418,10 +2500,10 @@ function renderActivityView(mainWidth, bodyHeight, screenStartRow) {
 function renderSettingsView(mainWidth, bodyHeight, screenStartRow) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
-  const maxCardW = Math.max(24, mainWidth - 2);
-  const cardW = Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80)));
+  const maxCardW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const cardW = Math.max(4, Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80))));
   const padL0 = Math.max(0, Math.floor((mainWidth - cardW) / 2));
-  const inner = Math.max(12, cardW - 2);
+  const inner = Math.max(2, cardW - 2);
   const lines = Array.from({ length: bodyHeight }, () => bg + " ".repeat(mainWidth) + A.reset);
 
   let r = 1;
@@ -2445,7 +2527,9 @@ function renderSettingsView(mainWidth, bodyHeight, screenStartRow) {
       ? `${theme.bgActiveNav}${A.bold}${theme.fgOnActive} ON  ${A.reset}`
       : `${theme.bgSelected}${theme.fgMuted} OFF ${A.reset}`;
 
-    const labelPart = ` ${cursor} ${A.bold}${theme.fgPrimary}${padEnd(opt.label, 17)}${A.reset} ${togglePill}  ${theme.fgMuted}${opt.desc}${A.reset}`;
+    const labelW = Math.max(6, Math.min(17, inner - 9));
+    const displayLabel = padEnd(clipAnsi(opt.label, labelW), labelW);
+    const labelPart = ` ${cursor} ${A.bold}${theme.fgPrimary}${displayLabel}${A.reset} ${togglePill}  ${theme.fgMuted}${opt.desc}${A.reset}`;
     const content = fitToWidth(labelPart, inner, rowBg);
 
     registerHitbox(screenStartRow + r, padL0 + 1, Math.min(mainWidth, padL0 + cardW), "toggle_setting", { key: opt.key, index: i });
@@ -2462,10 +2546,10 @@ function renderHelpView(mainWidth, bodyHeight, screenStartRow = 2) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
   const compact = mainWidth < 55;
-  const maxCardW = Math.max(24, mainWidth - 2);
-  const cardW = Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80)));
+  const maxCardW = Math.min(mainWidth, Math.max(4, mainWidth - 2));
+  const cardW = Math.max(4, Math.min(78, maxCardW, Math.max(Math.min(44, maxCardW), Math.floor(mainWidth * 0.80))));
   const padL0 = Math.max(0, Math.floor((mainWidth - cardW) / 2));
-  const inner = Math.max(12, cardW - 2);
+  const inner = Math.max(2, cardW - 2);
   const lines = Array.from({ length: bodyHeight }, () => bg + " ".repeat(mainWidth) + A.reset);
 
   const closeBtn = compact || cardW < 44 ? "[×]" : "[ × Close ]";
@@ -2588,9 +2672,28 @@ function renderFrame(colsArg, rowsArg) {
   const theme = getTheme();
   const fallbackCols = (screen.cols && screen.cols > 1) ? screen.cols : ((screen.width && screen.width > 1) ? screen.width : 80);
   const fallbackRows = (screen.rows && screen.rows > 1) ? screen.rows : ((screen.height && screen.height > 1) ? screen.height : 24);
-  const cols = Math.max(36, colsArg || fallbackCols);
-  const rows = Math.max(12, rowsArg || fallbackRows);
+  const cols = Math.max(1, Math.floor(colsArg || fallbackCols));
+  const rows = Math.max(1, Math.floor(rowsArg || fallbackRows));
   hitboxes = [];
+
+  if (cols < 36 || rows < 12) {
+    const out = Array.from({ length: rows }, () => fitToWidth("", cols, theme.bgCanvas));
+    const msg1 = "Terminal too small";
+    const msg2 = `Min 36x12 (now ${cols}x${rows})`;
+    const mid = Math.floor(rows / 2);
+    const centerLine = (text, style) => {
+      const clipped = clipAnsi(text, cols);
+      const pad = Math.max(0, Math.floor((cols - stringWidth(clipped)) / 2));
+      return fitToWidth(`${theme.bgCanvas}${" ".repeat(pad)}${style}${clipped}${A.reset}`, cols, theme.bgCanvas);
+    };
+    if (rows >= 2) {
+      out[Math.max(0, mid - 1)] = centerLine(msg1, `${A.bold}${theme.fgWarn}`);
+      out[Math.min(rows - 1, mid)] = centerLine(msg2, theme.fgMuted);
+    } else if (rows === 1) {
+      out[0] = centerLine(`Min 36x12 (${cols}x${rows})`, theme.fgWarn);
+    }
+    return out;
+  }
 
   if (zenMode) {
     const zenLines = renderViewLines(cols, rows, 1);
@@ -2604,17 +2707,18 @@ function renderFrame(colsArg, rowsArg) {
   const topLine = renderTopBar(cols);
   const bodyHeight = Math.max(8, rows - 2);
   const startRow = 2;
+  const showSidebar = rightSidebarOpen && cols >= 44;
   const maxSidebarW = Math.max(16, cols - 24);
-  const sidebarW = rightSidebarOpen ? Math.min(28, maxSidebarW, Math.max(18, Math.floor(cols * 0.26))) : 0;
+  const sidebarW = showSidebar ? Math.min(28, maxSidebarW, Math.max(18, Math.floor(cols * 0.26))) : 0;
   const mainWidth = cols - sidebarW;
 
   const mainLines = renderViewLines(mainWidth, bodyHeight, startRow);
-  const sidebarLines = rightSidebarOpen ? renderSidebar(sidebarW, bodyHeight, startRow, cols) : [];
+  const sidebarLines = showSidebar ? renderSidebar(sidebarW, bodyHeight, startRow, cols) : [];
 
   const frame = [topLine];
   for (let r = 0; r < bodyHeight; r++) {
     const leftPart = mainLines[r] || fitToWidth("", mainWidth, theme.bgCanvas);
-    if (rightSidebarOpen) {
+    if (showSidebar) {
       const rightPart = sidebarLines[r] || fitToWidth("", sidebarW, theme.bgSidebar);
       frame.push(leftPart + rightPart);
     } else {
@@ -3708,6 +3812,9 @@ async function executeHitAction(hit) {
       composerFocusZone = "input";
       await refresh();
       break;
+
+    case "overlay_noop":
+      break;
   }
 }
 
@@ -3721,14 +3828,19 @@ function handleHit(row, col) {
   lastHitKey = key;
 
   const hit = hitTest(row, col);
+  const overlayOpen = targetDropdownOpen || isSlashMenuVisible();
+  if (overlayOpen && (!hit || (hit.z || 0) < 10)) {
+    if (targetDropdownOpen) targetDropdownOpen = false;
+    if (isSlashMenuVisible()) slashMenuDismissed = true;
+    refresh().catch((err) => reportUiError("refresh", err));
+    return;
+  }
+
   if (hit) {
     Promise.resolve(executeHitAction(hit)).catch((err) => {
       reportUiError("mouse action", err);
       refresh().catch(() => {});
     });
-  } else if (targetDropdownOpen) {
-    targetDropdownOpen = false;
-    refresh().catch((err) => reportUiError("refresh", err));
   }
 }
 
@@ -4156,9 +4268,14 @@ async function handleKey(str, key = {}) {
 }
 
 // ─────────────────────────────────────────────────────────────────
-//  MOUSE EVENT DISPATCH (Single SGR 1006 Stream Decoder)
+//  MOUSE EVENT DISPATCH (Stateful SGR 1006 Stream Decoder)
 // ─────────────────────────────────────────────────────────────────
 const sgrRegex = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
+const SGR_PARTIAL_TAIL_RE = /(\x1b(?:\[(?:<(?:\d+(?:;(?:\d+(?:;(?:\d+)?)?)?)?)?)?)?)$/;
+const SGR_MAX_PENDING_LEN = 32;
+const SGR_MODIFIER_MASK = 4 | 8 | 16; // Shift (4) | Meta/Alt (8) | Ctrl (16)
+const SGR_MOTION_BIT = 32;
+let sgrPendingBuffer = "";
 
 function parseSgrSequence(str) {
   const matches = String(str || "").matchAll(sgrRegex);
@@ -4174,38 +4291,96 @@ function parseSgrSequence(str) {
   return results;
 }
 
+function resetSgrBuffer() {
+  sgrPendingBuffer = "";
+}
+
+function decodeSgrChunk(chunk) {
+  const combined = sgrPendingBuffer + String(chunk || "");
+  sgrPendingBuffer = "";
+  const results = [];
+  let lastEnd = 0;
+  sgrRegex.lastIndex = 0;
+  let m;
+  while ((m = sgrRegex.exec(combined)) !== null) {
+    results.push({
+      rawBtn: parseInt(m[1], 10),
+      col: parseInt(m[2], 10),
+      row: parseInt(m[3], 10),
+      isRelease: m[4] === "m"
+    });
+    lastEnd = m.index + m[0].length;
+  }
+  const tail = combined.slice(lastEnd);
+  if (tail) {
+    const partialMatch = SGR_PARTIAL_TAIL_RE.exec(tail);
+    if (partialMatch && partialMatch[1].length <= SGR_MAX_PENDING_LEN) {
+      sgrPendingBuffer = partialMatch[1];
+    }
+  }
+  return results;
+}
+
 function handleMouseWheel(rawBtn) {
+  const baseBtn = rawBtn & ~SGR_MODIFIER_MASK;
+  if (baseBtn !== 64 && baseBtn !== 65) {
+    return Promise.resolve();
+  }
+  if (targetDropdownOpen) {
+    const items = getTargetDropdownItems();
+    if (items.length > 0) {
+      targetDropdownIndex = baseBtn === 64
+        ? Math.max(0, targetDropdownIndex - 1)
+        : Math.min(items.length - 1, targetDropdownIndex + 1);
+    }
+    return refresh();
+  }
+  if (isSlashMenuVisible()) {
+    const matches = getFilteredSlashCommands(composerBuffer);
+    if (matches.length > 0) {
+      slashSelectedIndex = baseBtn === 64
+        ? Math.max(0, slashSelectedIndex - 1)
+        : Math.min(matches.length - 1, slashSelectedIndex + 1);
+    }
+    return refresh();
+  }
   const isListView = activeNav === 3 || activeNav === 7;
-  if (rawBtn === 64) {
+  if (baseBtn === 64) {
     scrollOffset = isListView ? Math.max(0, scrollOffset - 3) : scrollOffset + 3;
     return refresh();
   }
-  if (rawBtn === 65) {
-    scrollOffset = isListView ? scrollOffset + 3 : Math.max(0, scrollOffset - 3);
-    return refresh();
+  scrollOffset = isListView ? scrollOffset + 3 : Math.max(0, scrollOffset - 3);
+  return refresh();
+}
+
+function dispatchSgrEvent(ev) {
+  if (!ev || ev.isRelease) return false;
+  const baseBtn = ev.rawBtn & ~SGR_MODIFIER_MASK;
+  const isMotion = (ev.rawBtn & SGR_MOTION_BIT) !== 0;
+  if (!isMotion && baseBtn === 0) {
+    handleHit(ev.row, ev.col);
+    return true;
   }
-  return Promise.resolve();
+  if (baseBtn === 64 || baseBtn === 65) {
+    Promise.resolve(handleMouseWheel(baseBtn)).catch((err) => reportUiError("mouse wheel", err));
+    return true;
+  }
+  return false;
 }
 
 if (screen.program && !isHeadlessTest) {
   screen.program.on("data", (data) => {
     const str = typeof data === "string" ? data : data.toString("utf8");
-    const events = parseSgrSequence(str);
+    const events = decodeSgrChunk(str);
     for (const ev of events) {
-      if (!ev.isRelease && ev.rawBtn === 0) {
-        handleHit(ev.row, ev.col);
-      } else if (!ev.isRelease && (ev.rawBtn === 64 || ev.rawBtn === 65)) {
-        Promise.resolve(handleMouseWheel(ev.rawBtn)).catch((err) => reportUiError("mouse wheel", err));
-      }
+      dispatchSgrEvent(ev);
     }
   });
 }
 
-screen.on("resize", () => {
-  if (!isHeadlessTest) {
-    refresh().catch((err) => reportUiError("resize", err));
-  }
-});
+if (!isHeadlessTest) {
+  registerResizeListeners();
+}
 
 screen.on("keypress", (str, key) => {
   if (!isHeadlessTest) {
@@ -4432,6 +4607,12 @@ module.exports = {
   },
   sgrRegex,
   parseSgrSequence,
+  decodeSgrChunk,
+  dispatchSgrEvent,
+  resetSgrBuffer,
+  registerResizeListeners,
+  unregisterResizeListeners,
+  scheduleResizeRefresh,
   ANSI_TEARDOWN_RESET,
   isTextOrComposerActive,
   safeTeardown,
