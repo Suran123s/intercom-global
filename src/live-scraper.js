@@ -8,6 +8,7 @@ const net = require('net');
 const { spawn } = require('child_process');
 const { PORT, MESH_DIR, ROOT_DIR, getMeshDir } = require('./config');
 const { isEphemeralMailboxName, retryNtfsOperationSync } = require('./core/mesh');
+const { safeAtomicWriteFileSync, FILE_MODE } = require('./core/safe-fs');
 const { getLedgerPath } = require('./core/jules-delegator');
 
 const DEFAULT_TIMEOUT_MS = 2500;
@@ -1885,24 +1886,12 @@ function loadCache(cachePath = DEFAULT_CACHE_PATH) {
 
 function saveCacheAtomic(cachePath, snapshot) {
   if (!cachePath || !snapshot) return false;
-  const dir = path.dirname(cachePath);
-  const tmp = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   try {
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
     const serialized = JSON.stringify(snapshot, null, 2);
-    retryNtfsOperationSync(() => fs.writeFileSync(tmp, serialized, 'utf8'));
-    retryNtfsOperationSync(() => fs.renameSync(tmp, cachePath));
+    safeAtomicWriteFileSync(cachePath, serialized, { encoding: 'utf8', mode: FILE_MODE });
     return true;
   } catch {
     return false;
-  } finally {
-    try {
-      if (fs.existsSync(tmp)) {
-        retryNtfsOperationSync(() => fs.unlinkSync(tmp));
-      }
-    } catch {}
   }
 }
 

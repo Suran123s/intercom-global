@@ -28,6 +28,8 @@ const {
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
 const { getAuthHeaders } = require('../core/auth');
+const { assertSafeConfigFile } = require('../core/policy');
+const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
 const { getPort, getMeshDir } = require('../config');
 
 const MCP_TOOLS = [
@@ -215,14 +217,8 @@ function getDefaultAclPath(meshDir = getMeshDir()) {
 
 function writeMcpAclFile(filePath, aclData) {
   const targetPath = filePath || getDefaultAclPath();
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: DIR_MODE });
   const content = JSON.stringify(aclData, null, 2);
-  fs.writeFileSync(targetPath, content, { encoding: 'utf8', mode: FILE_MODE });
-  try {
-    fs.chmodSync(targetPath, FILE_MODE);
-  } catch {
-    // Best-effort on platforms where POSIX chmod is unsupported
-  }
+  safeAtomicWriteFileSync(targetPath, content, { encoding: 'utf8', mode: FILE_MODE });
   return targetPath;
 }
 
@@ -306,12 +302,24 @@ function loadMcpAcl(options = {}) {
     : (process.env.INTERCOM_MCP_ACL_FILE && process.env.INTERCOM_MCP_ACL_FILE.trim());
   const aclPath = explicitAclFile || getDefaultAclPath(options.meshDir || getMeshDir());
 
-  if (!fs.existsSync(aclPath)) {
+  try {
+    fs.lstatSync(aclPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { rules: [] };
+    }
+    auditLogger(`[MCP AUDIT ERROR] Failed to stat MCP ACL file "${aclPath}": ${err.message}`);
+    return { rules: [] };
+  }
+
+  const safety = assertSafeConfigFile(aclPath);
+  if (!safety.ok) {
+    auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": ${safety.reason}`);
     return { rules: [] };
   }
 
   try {
-    const raw = fs.readFileSync(aclPath, 'utf8');
+    const raw = safeReadFileSync(aclPath, 'utf8');
     return normalizeAclConfig(JSON.parse(raw));
   } catch (err) {
     auditLogger(`[MCP AUDIT ERROR] Failed to load MCP ACL file "${aclPath}": ${err.message}`);

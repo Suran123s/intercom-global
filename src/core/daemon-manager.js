@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { getMeshDir } = require('../config');
 const { loadAuthToken } = require('./auth');
+const { safeMkdirSync, DIR_MODE } = require('./safe-fs');
 
 const BIN_FILE = path.join(__dirname, '../../bin/intercom.js');
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -117,7 +118,8 @@ function startDaemon(port = 4150) {
     return { status: 'already_running', pid: existing.pid, port: existing.port || port };
   }
 
-  fs.mkdirSync(getMeshDir(), { recursive: true });
+  const meshDir = getMeshDir();
+  safeMkdirSync(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
 
   const child = spawn(process.execPath, [BIN_FILE, '__daemon_run', `--port=${port}`], {
     detached: true,
