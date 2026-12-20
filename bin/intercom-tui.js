@@ -759,6 +759,16 @@ const isHeadlessTest = Boolean(
   (!process.stdout.isTTY && require.main !== module && !process.argv.includes("tui"))
 );
 
+if (
+  require.main === module &&
+  !isHeadlessTest &&
+  process.env.INTERCOM_TUI_ALLOW_NON_TTY !== "1" &&
+  (!process.stdout.isTTY || !process.stdin.isTTY)
+) {
+  process.stderr.write("Error: intercom tui requires an interactive TTY (stdin and stdout must be a terminal).\n");
+  process.exit(1);
+}
+
 const screen = blessed.screen({
   smartCSR:    true,
   title:       "Intercom Global · Pure Mesh Messaging",
@@ -773,20 +783,26 @@ function enableMouseTracking() {
   process.stdout.write("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
   if (screen.program && typeof screen.program.setMouse === "function") {
     try {
-      screen.program.setMouse({ sgrMouse: true, vt200Mouse: true, cellMotion: true, allMotion: true }, true);
+      screen.program.setMouse({ sgrMouse: true, vt200Mouse: true, cellMotion: true }, true);
     } catch {}
   }
 }
 
-const ANSI_TEARDOWN_RESET = "\x1b[?1000l\x1b[?1006l\x1b[?25h";
+const ANSI_TEARDOWN_RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h";
 let teardownDone = false;
 let signalHandlersRegistered = false;
 
 function disableMouseTracking() {
   if (isHeadlessTest) return;
   try {
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   } catch {}
+}
+
+function reportUiError(context, err) {
+  const msg = sanitizeTerminalText((err && err.message) || String(err || "Unknown error")).slice(0, 120);
+  lastStatusNotice = `⚠ ${context}: ${msg}`;
+  try { logActivity(`Error (${context}): ${msg}`); } catch {}
 }
 
 function destroyScreen() {
@@ -3044,29 +3060,34 @@ async function dispatchMessage(isChannel, target, body) {
   const port = getPort() || 4150;
 
   if (isChannel) {
-    let fastSent = false;
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
-        signal: AbortSignal.timeout(500)
-      });
-      if (res.ok) fastSent = true;
-    } catch {}
+      let fastSent = false;
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
+          signal: AbortSignal.timeout(500)
+        });
+        if (res.ok) fastSent = true;
+      } catch {}
 
-    if (!fastSent) {
-      sendChannelMessage(cleanTarget, sender, cleanBody);
+      if (!fastSent) {
+        sendChannelMessage(cleanTarget, sender, cleanBody);
+      }
+
+      selectedType = "channel";
+      selectedChannel = cleanTarget;
+      ensureTargetSubTab("channel", cleanTarget, true);
+      threadCache.delete(getThreadCacheKey(true, cleanTarget));
+      await loadThreadMessages(true, cleanTarget, { force: true });
+      logActivity(`Broadcast → #${cleanTarget}: ${cleanBody.slice(0, 50)}`);
+      lastStatusNotice = `✔ Broadcasted to #${cleanTarget}${fastSent ? " (Fast-Path)" : ""}`;
+      return { ok: true, target: `#${cleanTarget}`, message: cleanBody, fastPath: fastSent };
+    } catch (err) {
+      reportUiError(`channel #${cleanTarget}`, err);
+      return { ok: false, target: `#${cleanTarget}`, error: (err && err.message) || String(err) };
     }
-
-    selectedType = "channel";
-    selectedChannel = cleanTarget;
-    ensureTargetSubTab("channel", cleanTarget, true);
-    threadCache.delete(getThreadCacheKey(true, cleanTarget));
-    await loadThreadMessages(true, cleanTarget, { force: true });
-    logActivity(`Broadcast → #${cleanTarget}: ${cleanBody.slice(0, 50)}`);
-    lastStatusNotice = `✔ Broadcasted to #${cleanTarget}${fastSent ? " (Fast-Path)" : ""}`;
-    return { ok: true, target: `#${cleanTarget}`, message: cleanBody, fastPath: fastSent };
   }
 
   try {
@@ -3308,11 +3329,15 @@ async function executeSlashCommand(rawInput) {
     await refreshMeshInfo();
   } else if (cmd === "/clear") {
     if (activeNav === 1 && selectedAgent) {
-      await clearInbox(selectedAgent);
-      threadCache.delete(getThreadCacheKey(false, selectedAgent));
-      await loadLists();
-      await loadThreadMessages(false, selectedAgent, { force: true });
-      lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+      try {
+        await clearInbox(selectedAgent);
+        threadCache.delete(getThreadCacheKey(false, selectedAgent));
+        await loadLists();
+        await loadThreadMessages(false, selectedAgent, { force: true });
+        lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+      } catch (err) {
+        reportUiError("clear inbox", err);
+      }
     } else {
       lastStatusNotice = "Cleared prompt";
     }
@@ -3647,12 +3672,16 @@ async function executeHitAction(hit) {
         composerFocused = true;
         lastStatusNotice = "Prompt cleared";
       } else if (activeNav === 1 && selectedAgent) {
-        await clearInbox(selectedAgent);
-        threadCache.delete(getThreadCacheKey(false, selectedAgent));
-        await loadLists();
-        await loadThreadMessages(false, selectedAgent, { force: true });
-        logActivity(`Cleared inbox for @${selectedAgent}`);
-        lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+        try {
+          await clearInbox(selectedAgent);
+          threadCache.delete(getThreadCacheKey(false, selectedAgent));
+          await loadLists();
+          await loadThreadMessages(false, selectedAgent, { force: true });
+          logActivity(`Cleared inbox for @${selectedAgent}`);
+          lastStatusNotice = `Cleared inbox for @${selectedAgent}`;
+        } catch (err) {
+          reportUiError("clear inbox", err);
+        }
       }
       await refresh();
       break;
@@ -3686,10 +3715,13 @@ function handleHit(row, col) {
 
   const hit = hitTest(row, col);
   if (hit) {
-    executeHitAction(hit);
+    Promise.resolve(executeHitAction(hit)).catch((err) => {
+      reportUiError("mouse action", err);
+      refresh().catch(() => {});
+    });
   } else if (targetDropdownOpen) {
     targetDropdownOpen = false;
-    refresh();
+    refresh().catch((err) => reportUiError("refresh", err));
   }
 }
 
@@ -4156,15 +4188,24 @@ if (screen.program && !isHeadlessTest) {
       if (!ev.isRelease && ev.rawBtn === 0) {
         handleHit(ev.row, ev.col);
       } else if (!ev.isRelease && (ev.rawBtn === 64 || ev.rawBtn === 65)) {
-        handleMouseWheel(ev.rawBtn);
+        Promise.resolve(handleMouseWheel(ev.rawBtn)).catch((err) => reportUiError("mouse wheel", err));
       }
     }
   });
 }
 
+screen.on("resize", () => {
+  if (!isHeadlessTest) {
+    refresh().catch((err) => reportUiError("resize", err));
+  }
+});
+
 screen.on("keypress", (str, key) => {
   if (!isHeadlessTest) {
-    handleKey(str, key).catch(() => {});
+    handleKey(str, key).catch((err) => {
+      reportUiError("keypress", err);
+      refresh().catch(() => {});
+    });
   }
 });
 
@@ -4179,7 +4220,9 @@ function scheduleWatcherRefresh() {
       await loadLists();
       await loadActiveThread({ force: true });
       await refresh();
-    } catch {}
+    } catch (err) {
+      reportUiError("watcher refresh", err);
+    }
   }, 150);
 }
 
@@ -4206,11 +4249,22 @@ if (!isHeadlessTest) {
       ignored:       /(^|[\/\\])(\.tmp|locks|ledger|read-state)|\.tmp$/i
     });
     watcher.on("all", scheduleWatcherRefresh);
-  } catch {}
+    watcher.on("error", (err) => {
+      reportUiError("watcher", err);
+      refresh().catch(() => {});
+    });
+  } catch (err) {
+    reportUiError("watcher init", err);
+  }
 
   (async () => {
-    await refreshMeshInfo();
-    await refresh();
+    try {
+      await refreshMeshInfo();
+      await refresh();
+    } catch (err) {
+      reportUiError("startup refresh", err);
+      try { await refresh(); } catch {}
+    }
   })();
 }
 

@@ -18,7 +18,7 @@ const TUI_BIN = path.resolve(__dirname, "..", "bin", "intercom-tui.js");
 
 function spawnTuiAndSendSignal(signal, meshDir) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, INTERCOM_MESH_DIR: meshDir };
+    const env = { ...process.env, INTERCOM_MESH_DIR: meshDir, INTERCOM_TUI_ALLOW_NON_TTY: "1" };
     delete env.NODE_TEST_CONTEXT;
 
     const child = spawn(process.execPath, [TUI_BIN], {
@@ -158,7 +158,7 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
 
       assert.equal(first.skipped, false);
       assert.equal(second.skipped, true);
-      assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1006l\x1b[?25h");
+      assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
     });
 
     it("restores stdin raw mode and does not throw when screen.destroy or setRawMode throws", () => {
@@ -183,7 +183,7 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
           tui.safeTeardown("uncaughtException", 1, { output: mockOut, skipExit: true });
         });
         assert.equal(rawModeArg, false, "Must attempt to disable stdin raw mode");
-        assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1006l\x1b[?25h");
+        assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
       } finally {
         tui.screen.destroy = origDestroy;
         process.stdin.setRawMode = origSetRawMode;
