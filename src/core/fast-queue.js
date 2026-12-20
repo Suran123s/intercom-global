@@ -286,6 +286,8 @@ class FastQueue extends EventEmitter {
   }
 
   async dispatch(recipient, envelopeData) {
+    const { metrics } = require('./metrics');
+    const startMs = performance.now();
     let cleanRecipient;
     try {
       cleanRecipient = validateAgent(recipient);
@@ -313,18 +315,28 @@ class FastQueue extends EventEmitter {
           const { writeMessage } = require('./mesh');
           await writeMessage(cleanRecipient, envelopeData);
           this.stats.fallbackDelivered++;
+          try {
+            metrics.recordMessageDelivered(
+              (envelopeData && envelopeData.type) || 'task_dispatch',
+              cleanRecipient,
+              'delivered_safe_path',
+              Math.max(0.01, performance.now() - startMs)
+            );
+          } catch {}
           return { mode: 'safe-path-file-mesh', delivered: true, fallback: true, error: err.message };
         }
         // Delivered to worker; also notify any active subscribers without retaining in agentQueues
         if (hasSubscribers) {
           this.emit(eventName, envelopeData);
         }
+        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
       if (hasSubscribers) {
         // Active subscriber(s) receive the message immediately; dequeue/do not retain in agentQueues
         this.emit(eventName, envelopeData);
+        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
@@ -334,6 +346,7 @@ class FastQueue extends EventEmitter {
       }
       q.push(envelopeData);
       this.agentQueues.set(cleanRecipient, q);
+      try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
       return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
     }
 
@@ -350,6 +363,14 @@ class FastQueue extends EventEmitter {
 
     await writeMessage(cleanRecipient, envelope);
     this.stats.fallbackDelivered++;
+    try {
+      metrics.recordMessageDelivered(
+        envelope.type || 'task_dispatch',
+        cleanRecipient,
+        'delivered_safe_path',
+        Math.max(0.01, performance.now() - startMs)
+      );
+    } catch {}
     return { mode: 'safe-path-file-mesh', delivered: true, inMemory: false };
   }
 

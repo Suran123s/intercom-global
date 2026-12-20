@@ -203,6 +203,7 @@ class IntercomDaemon {
       try { res.destroy(); } catch {}
     }
     this.observerClients.clear();
+    this._syncSseClientMetric();
 
     if (this.server) {
       try {
@@ -226,10 +227,12 @@ class IntercomDaemon {
   }
 
   _pruneDeadSseClients() {
+    let removed = false;
     for (const [agent, clientSet] of Array.from(this.sseClients.entries())) {
       for (const res of Array.from(clientSet)) {
         if (this._isDeadSseSocket(res)) {
           clientSet.delete(res);
+          removed = true;
         }
       }
       if (clientSet.size === 0) {
@@ -239,7 +242,11 @@ class IntercomDaemon {
     for (const res of Array.from(this.observerClients)) {
       if (this._isDeadSseSocket(res)) {
         this.observerClients.delete(res);
+        removed = true;
       }
+    }
+    if (removed) {
+      this._syncSseClientMetric();
     }
   }
 
@@ -251,7 +258,14 @@ class IntercomDaemon {
     return total;
   }
 
-  _sendSseLimitExceeded(res, message) {
+  _syncSseClientMetric() {
+    try {
+      metrics.recordSseClientCount(this._getTotalSseClientCount());
+    } catch {}
+  }
+
+  _sendSseLimitExceeded(res, message, reason = 'global_limit') {
+    try { metrics.recordSseRejection(reason); } catch {}
     if (res.writableEnded || res.destroyed) return;
     res.writeHead(429, getSecurityHeaders({
       'Content-Type': 'application/json',
@@ -263,9 +277,12 @@ class IntercomDaemon {
   _removeSseClient(agentName, clientRes) {
     const clientSet = this.sseClients.get(agentName);
     if (!clientSet) return;
-    clientSet.delete(clientRes);
+    const deleted = clientSet.delete(clientRes);
     if (clientSet.size === 0) {
       this.sseClients.delete(agentName);
+    }
+    if (deleted) {
+      this._syncSseClientMetric();
     }
   }
 
@@ -278,12 +295,14 @@ class IntercomDaemon {
       const ok = clientRes.write(packet);
       if (!ok && clientRes.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         this._removeSseClient(agentName, clientRes);
+        try { metrics.recordSseEviction('backpressure'); } catch {}
         try { clientRes.destroy(); } catch {}
         return false;
       }
       return true;
     } catch {
       this._removeSseClient(agentName, clientRes);
+      try { metrics.recordSseEviction('write_error'); } catch {}
       try { clientRes.destroy(); } catch {}
       return false;
     }
@@ -291,19 +310,27 @@ class IntercomDaemon {
 
   _writeObserverPacket(clientRes, packet) {
     if (!clientRes || clientRes.destroyed || clientRes.writableEnded) {
-      this.observerClients.delete(clientRes);
+      if (this.observerClients.delete(clientRes)) {
+        this._syncSseClientMetric();
+      }
       return false;
     }
     try {
       const ok = clientRes.write(packet);
       if (!ok && clientRes.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
-        this.observerClients.delete(clientRes);
+        if (this.observerClients.delete(clientRes)) {
+          this._syncSseClientMetric();
+        }
+        try { metrics.recordSseEviction('backpressure'); } catch {}
         try { clientRes.destroy(); } catch {}
         return false;
       }
       return true;
     } catch {
-      this.observerClients.delete(clientRes);
+      if (this.observerClients.delete(clientRes)) {
+        this._syncSseClientMetric();
+      }
+      try { metrics.recordSseEviction('write_error'); } catch {}
       try { clientRes.destroy(); } catch {}
       return false;
     }
@@ -477,7 +504,7 @@ class IntercomDaemon {
   handleObserverSseConnect(req, res) {
     this._pruneDeadSseClients();
     if (this._getTotalSseClientCount() >= this.maxSseClients) {
-      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`);
+      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`, 'global_limit');
       return;
     }
 
@@ -489,12 +516,15 @@ class IntercomDaemon {
     }));
 
     this.observerClients.add(res);
+    this._syncSseClientMetric();
 
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      this.observerClients.delete(res);
+      if (this.observerClients.delete(res)) {
+        this._syncSseClientMetric();
+      }
       req.removeListener('close', cleanup);
       req.removeListener('error', cleanup);
       req.removeListener('timeout', cleanup);
@@ -539,7 +569,7 @@ class IntercomDaemon {
     this._pruneDeadSseClients();
 
     if (this._getTotalSseClientCount() >= this.maxSseClients) {
-      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`);
+      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`, 'global_limit');
       return;
     }
 
@@ -547,7 +577,8 @@ class IntercomDaemon {
     if (existingAgentSet && existingAgentSet.size >= this.maxSseClientsPerAgent) {
       this._sendSseLimitExceeded(
         res,
-        `Too Many Requests: per-agent SSE connection limit (${this.maxSseClientsPerAgent}) reached for "${agentName}"`
+        `Too Many Requests: per-agent SSE connection limit (${this.maxSseClientsPerAgent}) reached for "${agentName}"`,
+        'per_agent_limit'
       );
       return;
     }
@@ -566,6 +597,7 @@ class IntercomDaemon {
     }
     const clientSet = this.sseClients.get(agentName);
     clientSet.add(res);
+    this._syncSseClientMetric();
 
     let cleaned = false;
     const cleanup = () => {
