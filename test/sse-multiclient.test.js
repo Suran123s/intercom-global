@@ -226,3 +226,170 @@ describe('Milestone 4 — #92: Multi-Client Fast-Path SSE Real-Time Integration'
     }
   });
 });
+
+describe('Bounded SSE Connection Limits & Slot Cleanup', () => {
+  const { IntercomDaemon } = require('../src/core/daemon');
+  const { writeMessage } = require('../src/core/mesh');
+
+  function openRawSse(port, pathStr, token) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: pathStr,
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${token}`
+          }
+        },
+        (res) => {
+          resolve({ req, res });
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  test('IntercomDaemon enforces per-agent and global SSE limits with HTTP 429 + Retry-After and recovers slots on disconnect', async (t) => {
+    const iso = createIsolatedMeshEnv('intercom-sse-bounds-daemon-');
+    const daemon = new IntercomDaemon({
+      port: 0,
+      maxSseClients: 3,
+      maxSseClientsPerAgent: 2,
+      maxSseBacklog: 5,
+      compactIntervalMs: 0
+    });
+    const openHandles = [];
+    t.after(async () => {
+      for (const h of openHandles) {
+        try { h.req.destroy(); } catch {}
+        try { h.res.destroy(); } catch {}
+      }
+      await daemon.stop();
+      iso.cleanup();
+    });
+
+    await daemon.start();
+
+    // Connect 2 clients for agent-alpha (reaches per-agent limit of 2)
+    const a1 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-alpha', daemon.authToken);
+    openHandles.push(a1);
+    assert.equal(a1.res.statusCode, 200);
+
+    const a2 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-alpha', daemon.authToken);
+    openHandles.push(a2);
+    assert.equal(a2.res.statusCode, 200);
+
+    // 3rd client for agent-alpha must be rejected with 429 + Retry-After
+    const a3 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-alpha', daemon.authToken);
+    openHandles.push(a3);
+    assert.equal(a3.res.statusCode, 429);
+    assert.ok(a3.res.headers['retry-after'], '429 response must include Retry-After header');
+    a3.res.resume();
+
+    // Connect 1 client for agent-beta (reaches global limit of 3)
+    const b1 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-beta', daemon.authToken);
+    openHandles.push(b1);
+    assert.equal(b1.res.statusCode, 200);
+
+    // 4th client (agent-gamma) must be rejected with 429 + Retry-After (global limit)
+    const g1 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-gamma', daemon.authToken);
+    openHandles.push(g1);
+    assert.equal(g1.res.statusCode, 429);
+    assert.ok(g1.res.headers['retry-after'], 'Global 429 response must include Retry-After header');
+    g1.res.resume();
+
+    // Disconnect a1 and verify slot is immediately freed for a new connection
+    a1.req.destroy();
+    a1.res.destroy();
+    await waitForCondition(() => {
+      const set = daemon.sseClients.get('agent-alpha');
+      return !set || set.size === 1;
+    }, { timeoutMs: 2000, intervalMs: 15, label: 'SSE slot freed after disconnect' });
+
+    const g2 = await openRawSse(daemon.port, '/api/intercom/events?agent=agent-gamma', daemon.authToken);
+    openHandles.push(g2);
+    assert.equal(g2.res.statusCode, 200, 'New client must succeed after disconnected client frees slot');
+  });
+
+  test('IntercomDaemon bounds initial inbox backlog replay to maxSseBacklog', async (t) => {
+    const iso = createIsolatedMeshEnv('intercom-sse-backlog-');
+    const daemon = new IntercomDaemon({
+      port: 0,
+      maxSseBacklog: 3,
+      compactIntervalMs: 0
+    });
+    let handle = null;
+    t.after(async () => {
+      if (handle) {
+        try { handle.req.destroy(); } catch {}
+        try { handle.res.destroy(); } catch {}
+      }
+      await daemon.stop();
+      iso.cleanup();
+    });
+
+    await daemon.start();
+
+    for (let i = 0; i < 8; i++) {
+      await writeMessage('backlog-agent', {
+        sender: 'tester',
+        recipient: 'backlog-agent',
+        payload: { index: i }
+      });
+    }
+
+    handle = await openRawSse(daemon.port, '/api/intercom/events?agent=backlog-agent', daemon.authToken);
+    assert.equal(handle.res.statusCode, 200);
+
+    let raw = '';
+    handle.res.on('data', (chunk) => { raw += chunk.toString(); });
+    await new Promise(r => setTimeout(r, 200));
+
+    const messageFrames = raw.split('\n\n').filter(f => f.includes('event: message'));
+    assert.equal(messageFrames.length, 3, `Expected at most 3 replayed backlog messages, got ${messageFrames.length}`);
+  });
+
+  test('createServer enforces global maxSseClients with HTTP 429 + Retry-After and frees slots on disconnect', async (t) => {
+    const iso = createIsolatedMeshEnv('intercom-sse-bounds-server-');
+    const boundedServer = createServer({ maxSseClients: 2 });
+    const port = await new Promise((resolve) => {
+      boundedServer.listen(0, '127.0.0.1', () => resolve(boundedServer.address().port));
+    });
+    const openHandles = [];
+    t.after(async () => {
+      for (const h of openHandles) {
+        try { h.req.destroy(); } catch {}
+        try { h.res.destroy(); } catch {}
+      }
+      await closeServer(boundedServer);
+      iso.cleanup();
+    });
+
+    const c1 = await openRawSse(port, '/api/intercom/events', boundedServer.authToken);
+    openHandles.push(c1);
+    assert.equal(c1.res.statusCode, 200);
+
+    const c2 = await openRawSse(port, '/api/intercom/events', boundedServer.authToken);
+    openHandles.push(c2);
+    assert.equal(c2.res.statusCode, 200);
+
+    const c3 = await openRawSse(port, '/api/intercom/events', boundedServer.authToken);
+    openHandles.push(c3);
+    assert.equal(c3.res.statusCode, 429);
+    assert.ok(c3.res.headers['retry-after'], 'createServer 429 response must include Retry-After header');
+    c3.res.resume();
+
+    // Close c1 and verify c4 succeeds
+    c1.req.destroy();
+    c1.res.destroy();
+    await new Promise(r => setTimeout(r, 100));
+
+    const c4 = await openRawSse(port, '/api/intercom/events', boundedServer.authToken);
+    openHandles.push(c4);
+    assert.equal(c4.res.statusCode, 200, 'Slot must be recovered on createServer after client disconnect');
+  });
+});

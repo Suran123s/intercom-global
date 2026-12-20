@@ -6,10 +6,9 @@ const { getPort, getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
 const {
   writeMessage,
-  writeMessageSync,
-  readInbox,
   readInboxAsync,
   listActiveMailboxes,
+  compactMailboxes,
   validateAgentName,
   safeMkdirSync,
   safeWriteFileSync,
@@ -32,6 +31,33 @@ const {
 } = require('./auth');
 
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_SSE_CLIENTS = 100;
+const DEFAULT_MAX_SSE_CLIENTS_PER_AGENT = 10;
+const DEFAULT_MAX_SSE_BACKLOG = 100;
+const DEFAULT_SSE_RETRY_AFTER_SECONDS = 5;
+const DEFAULT_COMPACT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
+function parsePositiveIntOption(optionValue, envName, fallback) {
+  const raw = optionValue !== undefined && optionValue !== null
+    ? optionValue
+    : (envName ? process.env[envName] : undefined);
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) return fallback;
+  return num;
+}
+
+function parseCompactIntervalOption(optionValue, envName, fallback) {
+  if (optionValue === false || optionValue === 0) return 0;
+  const raw = optionValue !== undefined && optionValue !== null
+    ? optionValue
+    : (envName ? process.env[envName] : undefined);
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (raw === '0' || raw === 'false') return 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
 
 function getPortPidPath(port, meshDir = getMeshDir()) {
   return path.join(meshDir, `daemon.${port}.pid`);
@@ -58,6 +84,25 @@ class IntercomDaemon {
     this.observerClients = new Set(); // Observer-only SSE streams (do not drain inboxes or appear in connectedPeers)
     this.pidFile = getDefaultPidPath();
     this.heartbeatTimer = null;
+    this.compactionTimer = null;
+    this._compactionRunning = false;
+    this.maxSseClients = parsePositiveIntOption(options.maxSseClients, 'INTERCOM_MAX_SSE_CLIENTS', DEFAULT_MAX_SSE_CLIENTS);
+    this.maxSseClientsPerAgent = parsePositiveIntOption(
+      options.maxSseClientsPerAgent,
+      'INTERCOM_MAX_SSE_CLIENTS_PER_AGENT',
+      DEFAULT_MAX_SSE_CLIENTS_PER_AGENT
+    );
+    this.maxSseBacklog = parsePositiveIntOption(options.maxSseBacklog, 'INTERCOM_MAX_SSE_BACKLOG', DEFAULT_MAX_SSE_BACKLOG);
+    this.sseRetryAfterSeconds = parsePositiveIntOption(options.sseRetryAfterSeconds, null, DEFAULT_SSE_RETRY_AFTER_SECONDS);
+    this.compactIntervalMs = parseCompactIntervalOption(
+      options.compactIntervalMs,
+      'INTERCOM_COMPACT_INTERVAL_MS',
+      DEFAULT_COMPACT_INTERVAL_MS
+    );
+    this.compactOptions = (options.compactOptions && typeof options.compactOptions === 'object')
+      ? { ...options.compactOptions }
+      : {};
+    this._compactFn = typeof options.compactMailboxes === 'function' ? options.compactMailboxes : compactMailboxes;
     this._explicitAuthToken = options.authToken || null;
     this.authToken = null;
     this._ownedTokenFiles = [];
@@ -115,6 +160,7 @@ class IntercomDaemon {
         }
         this.writePidFile();
         this.startHeartbeatBroadcast();
+        this.startPeriodicCompaction();
         resolve(this.server);
       });
     });
@@ -127,6 +173,10 @@ class IntercomDaemon {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.compactionTimer) {
+      clearInterval(this.compactionTimer);
+      this.compactionTimer = null;
     }
 
     // Close all active SSE streams
@@ -169,6 +219,45 @@ class IntercomDaemon {
     this.removePidFile();
     cleanupServerAuthToken(this.authToken, this._ownedTokenFiles);
     this._ownedTokenFiles = [];
+  }
+
+  _isDeadSseSocket(clientRes) {
+    return !clientRes || clientRes.destroyed || clientRes.writableEnded || Boolean(clientRes.socket && clientRes.socket.destroyed);
+  }
+
+  _pruneDeadSseClients() {
+    for (const [agent, clientSet] of Array.from(this.sseClients.entries())) {
+      for (const res of Array.from(clientSet)) {
+        if (this._isDeadSseSocket(res)) {
+          clientSet.delete(res);
+        }
+      }
+      if (clientSet.size === 0) {
+        this.sseClients.delete(agent);
+      }
+    }
+    for (const res of Array.from(this.observerClients)) {
+      if (this._isDeadSseSocket(res)) {
+        this.observerClients.delete(res);
+      }
+    }
+  }
+
+  _getTotalSseClientCount() {
+    let total = this.observerClients.size;
+    for (const clientSet of this.sseClients.values()) {
+      total += clientSet.size;
+    }
+    return total;
+  }
+
+  _sendSseLimitExceeded(res, message) {
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(429, getSecurityHeaders({
+      'Content-Type': 'application/json',
+      'Retry-After': String(this.sseRetryAfterSeconds)
+    }));
+    res.end(JSON.stringify({ error: message }));
   }
 
   _removeSseClient(agentName, clientRes) {
@@ -386,12 +475,18 @@ class IntercomDaemon {
    * Handles observer SSE connection (no agent inbox draining; receives live mesh traffic)
    */
   handleObserverSseConnect(req, res) {
-    res.writeHead(200, {
+    this._pruneDeadSseClients();
+    if (this._getTotalSseClientCount() >= this.maxSseClients) {
+      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`);
+      return;
+    }
+
+    res.writeHead(200, getSecurityHeaders({
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
+      'Cache-Control': 'no-cache, no-store, no-transform',
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no'
-    });
+    }));
 
     this.observerClients.add(res);
 
@@ -402,17 +497,26 @@ class IntercomDaemon {
       this.observerClients.delete(res);
       req.removeListener('close', cleanup);
       req.removeListener('error', cleanup);
+      req.removeListener('timeout', cleanup);
       res.removeListener('close', cleanup);
       res.removeListener('error', cleanup);
+      res.removeListener('timeout', cleanup);
+      res.removeListener('finish', cleanup);
       try { if (!res.writableEnded) res.end(); } catch {}
     };
 
     req.on('close', cleanup);
     req.on('error', cleanup);
+    req.on('timeout', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
+    res.on('timeout', cleanup);
+    res.on('finish', cleanup);
 
-    this._writeObserverPacket(res, `: connected observer at ${new Date().toISOString()}\n\n`);
+    const ok = this._writeObserverPacket(res, `: connected observer at ${new Date().toISOString()}\n\n`);
+    if (!ok) {
+      cleanup();
+    }
   }
 
   /**
@@ -429,6 +533,22 @@ class IntercomDaemon {
       agentName = validateAgentName(rawAgentName);
     } catch (e) {
       this.sendJson(res, 400, { error: e.message });
+      return;
+    }
+
+    this._pruneDeadSseClients();
+
+    if (this._getTotalSseClientCount() >= this.maxSseClients) {
+      this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`);
+      return;
+    }
+
+    const existingAgentSet = this.sseClients.get(agentName);
+    if (existingAgentSet && existingAgentSet.size >= this.maxSseClientsPerAgent) {
+      this._sendSseLimitExceeded(
+        res,
+        `Too Many Requests: per-agent SSE connection limit (${this.maxSseClientsPerAgent}) reached for "${agentName}"`
+      );
       return;
     }
 
@@ -454,21 +574,31 @@ class IntercomDaemon {
       this._removeSseClient(agentName, res);
       req.removeListener('close', cleanup);
       req.removeListener('error', cleanup);
+      req.removeListener('timeout', cleanup);
       res.removeListener('close', cleanup);
       res.removeListener('error', cleanup);
+      res.removeListener('timeout', cleanup);
+      res.removeListener('finish', cleanup);
       try { if (!res.writableEnded) res.end(); } catch {}
     };
 
     req.on('close', cleanup);
     req.on('error', cleanup);
+    req.on('timeout', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
+    res.on('timeout', cleanup);
+    res.on('finish', cleanup);
 
-    this._writeSsePacket(agentName, res, `: connected at ${new Date().toISOString()}\n\n`);
+    const handshakeOk = this._writeSsePacket(agentName, res, `: connected at ${new Date().toISOString()}\n\n`);
+    if (!handshakeOk) {
+      cleanup();
+      return;
+    }
 
-    // Drain existing pending discrete inbox messages
+    // Drain bounded pending discrete inbox messages
     try {
-      const pending = await readInboxAsync(agentName);
+      const pending = await readInboxAsync(agentName, { limit: this.maxSseBacklog });
       for (const env of pending) {
         if (cleaned) break;
         const ok = this._writeSsePacket(
@@ -476,7 +606,10 @@ class IntercomDaemon {
           res,
           `event: message\ndata: ${JSON.stringify(env.toJSON ? env.toJSON() : env)}\n\n`
         );
-        if (!ok) break;
+        if (!ok) {
+          cleanup();
+          break;
+        }
       }
     } catch {}
   }
@@ -532,6 +665,34 @@ class IntercomDaemon {
     }, 15000);
     if (typeof this.heartbeatTimer.unref === 'function') {
       this.heartbeatTimer.unref();
+    }
+  }
+
+  startPeriodicCompaction() {
+    if (!this.compactIntervalMs || this.compactIntervalMs <= 0) return;
+    if (this.compactionTimer) {
+      clearInterval(this.compactionTimer);
+      this.compactionTimer = null;
+    }
+    this.compactionTimer = setInterval(() => {
+      this.runCompactionTick().catch(() => {});
+    }, this.compactIntervalMs);
+    if (typeof this.compactionTimer.unref === 'function') {
+      this.compactionTimer.unref();
+    }
+  }
+
+  async runCompactionTick() {
+    if (this._compactionRunning) {
+      return { skipped: true };
+    }
+    this._compactionRunning = true;
+    try {
+      return await this._compactFn({ ...this.compactOptions });
+    } catch {
+      return null;
+    } finally {
+      this._compactionRunning = false;
     }
   }
 

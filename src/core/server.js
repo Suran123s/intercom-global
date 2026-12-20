@@ -1,6 +1,6 @@
 // src/core/server.js - HTTP Intercom Daemon (Silent, No Audio, No Unsolicited Prompts)
 const http = require('http');
-const { writeMessageSync, migrateLegacyMailboxSync } = require('./mesh');
+const { writeMessage, writeMessageSync, migrateLegacyMailboxSync, migrateLegacyMailboxAsync } = require('./mesh');
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
 const { initServerAuthToken, cleanupServerAuthToken } = require('./auth');
@@ -9,6 +9,17 @@ const AUTO_REPLY_ENABLED = process.argv.includes('--auto-reply') || process.env.
 
 const sseClients = new Set();
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_SSE_CLIENTS = 100;
+
+function parsePositiveIntOption(optionValue, envName, fallback) {
+  const raw = optionValue !== undefined && optionValue !== null
+    ? optionValue
+    : (envName ? process.env[envName] : undefined);
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) return fallback;
+  return num;
+}
 
 function broadcastEvent(type, payload) {
   const data = JSON.stringify({ type, timestamp: new Date().toISOString(), payload });
@@ -63,8 +74,36 @@ function dispatchMessage(from, to, message, isAutoReply = false) {
   return msgObj;
 }
 
+async function dispatchMessageAsync(from, to, message, isAutoReply = false) {
+  await migrateLegacyMailboxAsync(to);
+
+  const envelope = MessageEnvelope.create({
+    sender: from,
+    recipient: to,
+    type: 'task_dispatch',
+    payload: { message }
+  });
+
+  await writeMessage(to, envelope);
+
+  const msgObj = {
+    id: envelope.id,
+    from,
+    to,
+    message,
+    timestamp: envelope.timestamp,
+    read: false,
+    envelope: envelope.toJSON()
+  };
+
+  broadcastEvent('message', msgObj);
+
+  return msgObj;
+}
+
 function createServer(options = {}) {
   const authInit = initServerAuthToken({ token: options.authToken });
+  const maxSseClients = parsePositiveIntOption(options.maxSseClients, 'INTERCOM_MAX_SSE_CLIENTS', DEFAULT_MAX_SSE_CLIENTS);
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
     for (const client of sseClients) {
@@ -89,9 +128,10 @@ function createServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res, {
-      dispatchMessage,
+      dispatchMessage: dispatchMessageAsync,
       broadcastEvent,
       sseClients,
+      maxSseClients,
       AUTO_REPLY_ENABLED,
       authToken: authInit.token
     });

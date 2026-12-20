@@ -60,8 +60,12 @@ test('#42: Channel name normalization (#prefix vs plain) and JSON integrity', (t
 
   const file = getChannelFile(baseName);
   assert.ok(fs.existsSync(file));
-  const raw = fs.readFileSync(file, 'utf8');
-  assert.doesNotThrow(() => JSON.parse(raw));
+  const raw = fs.readFileSync(file, 'utf8').trim();
+  const lines = raw.split('\n').filter(Boolean);
+  assert.strictEqual(lines.length, 2);
+  for (const line of lines) {
+    assert.doesNotThrow(() => JSON.parse(line));
+  }
 
   clearChannel(baseName);
   assert.strictEqual(fs.existsSync(file), false);

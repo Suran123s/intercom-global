@@ -546,6 +546,10 @@ async function run(rawArgv = process.argv.slice(2)) {
         console.log(`  Mailboxes Examined     : ${report.examined}`);
         console.log(`  Empty Mailboxes Pruned : ${report.prunedDirs}${report.prunedEmptyMailboxes.length > 0 ? ` (${report.prunedEmptyMailboxes.join(', ')})` : ''}`);
         console.log(`  Orphaned Temp Files    : ${report.prunedTempFiles}`);
+        console.log(`  Channels Compacted     : ${report.compactedChannels || 0} (${report.trimmedChannelMessages || 0} messages trimmed)`);
+        console.log(`  Archives Pruned        : ${report.prunedArchiveDirs || 0} dirs (${report.prunedArchiveFiles || 0} files)`);
+        console.log(`  Handoffs Pruned        : ${report.prunedHandoffs || 0}`);
+        console.log(`  DLQ Files Pruned       : ${report.prunedDlqFiles || 0}`);
         console.log(`  Space Reclaimed        : ${(report.reclaimedBytes / 1024).toFixed(2)} KB`);
         if (report.skippedLocked.length > 0) {
           console.log(`  Skipped (Locked)       : ${report.skippedLocked.join(', ')}`);
@@ -1109,16 +1113,19 @@ async function run(rawArgv = process.argv.slice(2)) {
             break;
           }
 
-          const msgs = readChannel(chanArg);
-          const limit = flags.limit ? parseInt(flags.limit, 10) : null;
-          const displayMsgs = limit ? msgs.slice(-limit) : msgs;
+          const limit = flags.limit ? parseInt(flags.limit, 10) : undefined;
+          const displayMsgs = readChannel(chanArg, {
+            limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+            before: flags.before,
+            since: flags.since
+          });
 
           if (flags.json) {
             console.log(JSON.stringify(displayMsgs, null, 2));
             break;
           }
 
-          console.log(`\n=== CHANNEL ${chanArg.toUpperCase()} (${msgs.length} messages) ===`);
+          console.log(`\n=== CHANNEL ${chanArg.toUpperCase()} (${displayMsgs.length} messages) ===`);
           if (displayMsgs.length === 0) {
             console.log('  (Empty channel)\n');
             break;
