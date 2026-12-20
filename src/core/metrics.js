@@ -80,6 +80,21 @@ class MetricsRegistry {
     this._explicitBaseMeshDir = val || null;
   }
 
+  _normalizeLabels(labels = {}) {
+    if (!labels || typeof labels !== 'object') return {};
+    const sorted = {};
+    for (const key of Object.keys(labels).sort()) {
+      if (labels[key] !== undefined) {
+        sorted[key] = labels[key];
+      }
+    }
+    return sorted;
+  }
+
+  _seriesKey(name, normalizedLabels) {
+    return `${name}:${JSON.stringify(normalizedLabels)}`;
+  }
+
   /**
    * Increments a counter metric.
    * @param {string} name
@@ -87,8 +102,10 @@ class MetricsRegistry {
    * @param {number} [value=1]
    */
   increment(name, labels = {}, value = 1) {
-    const key = `${name}:${JSON.stringify(labels)}`;
-    const current = this.counters.get(key) || { name, labels, value: 0 };
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
+    const current = this.counters.get(key) || { name, labels: normalizedLabels, value: 0 };
     current.value += value;
     this.counters.set(key, current);
   }
@@ -100,8 +117,10 @@ class MetricsRegistry {
    * @param {number} [value=0]
    */
   setGauge(name, labels = {}, value = 0) {
-    const key = `${name}:${JSON.stringify(labels)}`;
-    this.gauges.set(key, { name, labels, value });
+    if (typeof value !== 'number' || !Number.isFinite(value)) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
+    this.gauges.set(key, { name, labels: normalizedLabels, value });
   }
 
   /**
@@ -111,19 +130,20 @@ class MetricsRegistry {
    * @param {number} [value=0]
    */
   observe(name, labels = {}, value = 0) {
-    const numValue = Number.isFinite(value) ? value : 0;
-    const key = `${name}:${JSON.stringify(labels)}`;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+    const normalizedLabels = this._normalizeLabels(labels);
+    const key = this._seriesKey(name, normalizedLabels);
     const current = this.histograms.get(key) || {
       name,
-      labels,
+      labels: normalizedLabels,
       count: 0,
       sum: 0,
       buckets: DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }))
     };
     current.count++;
-    current.sum += numValue;
+    current.sum += value;
     for (const bucket of current.buckets) {
-      if (numValue <= bucket.le) {
+      if (value <= bucket.le) {
         bucket.count++;
       }
     }
