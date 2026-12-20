@@ -272,6 +272,7 @@ class PiIntercomClient {
       this.syncInterval = null;
     }
     this._destroySocket();
+    this.activeSessions = [];
     this.pendingReplies.clear();
     this.pendingSessionRequests.clear();
   }
@@ -320,7 +321,10 @@ class PiIntercomClient {
         content: { text }
       }
     };
-    writeFrame(this.socket, payload);
+    const ok = writeFrame(this.socket, payload);
+    if (!ok) {
+      return null;
+    }
     this._log(`⚡ [SENT VIA PI INTERCOM] ──► ${String(to || '').toUpperCase()}: "${text}"`);
     return msgId;
   }
@@ -328,7 +332,7 @@ class PiIntercomClient {
   ask(to, question, callback) {
     this._pruneExpiredCallbacks();
     const msgId = this.sendMessage(to, `[QUESTION]: ${question}`);
-    if (typeof callback === 'function') {
+    if (msgId && typeof callback === 'function') {
       this.pendingReplies.set(msgId, {
         callback,
         expiresAt: Date.now() + this.replyTtlMs
@@ -350,7 +354,7 @@ class PiIntercomClient {
         });
       });
     } else if (msg.type === 'sessions') {
-      this.activeSessions = msg.sessions || [];
+      this.activeSessions = Array.isArray(msg.sessions) ? msg.sessions.filter(Boolean) : [];
       if (msg.requestId && this.pendingSessionRequests.has(msg.requestId)) {
         const entry = this.pendingSessionRequests.get(msg.requestId);
         this.pendingSessionRequests.delete(msg.requestId);
@@ -392,24 +396,77 @@ class PiIntercomClient {
       const ackText = `[Antigravity]: Received task "${text}". Logged to active mesh queue.`;
       this.sendMessage(fromName, ackText, msg.message?.id);
     } else if (msg.type === 'session_joined') {
+      if (msg.session && typeof msg.session === 'object') {
+        const joinedId = msg.session.id;
+        const joinedName = msg.session.name;
+        const idx = this.activeSessions.findIndex((s) =>
+          s && ((joinedId && s.id === joinedId) || (!joinedId && joinedName && s.name === joinedName))
+        );
+        if (idx >= 0) {
+          this.activeSessions[idx] = { ...this.activeSessions[idx], ...msg.session };
+        } else {
+          this.activeSessions.push(msg.session);
+        }
+      }
       this._log(`👤 [PI PEER JOINED] ${msg.session?.name || msg.session?.id} (${msg.session?.model})`);
     } else if (msg.type === 'session_left') {
-      this._log(`👋 [PI PEER LEFT] ${msg.sessionId}`);
+      const leftId = msg.sessionId || (msg.session && msg.session.id);
+      const leftName = msg.sessionName || (msg.session && msg.session.name);
+      if (leftId || leftName) {
+        this.activeSessions = this.activeSessions.filter((s) => {
+          if (!s) return false;
+          if (leftId && s.id === leftId) return false;
+          if (!leftId && leftName && s.name === leftName) return false;
+          return true;
+        });
+      }
+      this._log(`👋 [PI PEER LEFT] ${leftId || leftName}`);
     }
   }
 
-  startMeshSyncLoop() {
+  _collectActivePiTargets() {
+    const targets = new Set();
+    if (!Array.isArray(this.activeSessions) || this.activeSessions.length === 0) {
+      return targets;
+    }
+    for (const session of this.activeSessions) {
+      if (!session || typeof session !== 'object') continue;
+      const isSelfById = session.id && session.id === this.sessionId;
+      const isSelfByName = typeof session.name === 'string' && sanitizeName(session.name) === this.name;
+      if (isSelfById || isSelfByName) continue;
+
+      if (typeof session.name === 'string' && session.name.trim()) {
+        targets.add(session.name.trim().toLowerCase());
+        targets.add(sanitizeName(session.name));
+      }
+      if (typeof session.id === 'string' && session.id.trim()) {
+        targets.add(session.id.trim().toLowerCase());
+        targets.add(sanitizeName(session.id));
+      }
+    }
+    return targets;
+  }
+
+  startMeshSyncLoop(intervalMs = 1000) {
     if (this.syncInterval) return;
     this.syncInterval = setInterval(async () => {
       if (!this.connected || this.manuallyDisconnected) return;
+      if (!Array.isArray(this.activeSessions) || this.activeSessions.length === 0) return;
       if (this.isSyncing) return;
       this.isSyncing = true;
       try {
+        const activeTargets = this._collectActivePiTargets();
+        if (activeTargets.size === 0) return;
+
         const meshDir = getMeshDir();
         const mailboxes = await listActiveMailboxes({ excludeEphemeral: false, meshDir });
         for (const mailbox of mailboxes) {
           const target = mailbox && mailbox.name;
           if (!target) continue;
+          const normalizedTarget = String(target).trim().toLowerCase();
+          if (!activeTargets.has(normalizedTarget) && !activeTargets.has(sanitizeName(target))) {
+            continue;
+          }
           try {
             const messages = await readInbox(target, { meshDir });
             const legacyAckIds = new Set();
@@ -426,7 +483,10 @@ class PiIntercomClient {
                 || (typeof m.payload === 'string' ? m.payload : '');
               if (!text) continue;
 
-              this.sendMessage(target, `[From ${sender.toUpperCase()}]: ${text}`);
+              const sentMsgId = this.sendMessage(target, `[From ${sender.toUpperCase()}]: ${text}`);
+              if (!sentMsgId) {
+                continue;
+              }
 
               let acked = false;
               if (m.id) {
@@ -468,7 +528,7 @@ class PiIntercomClient {
       } finally {
         this.isSyncing = false;
       }
-    }, 1000);
+    }, intervalMs);
     if (typeof this.syncInterval.unref === 'function') {
       this.syncInterval.unref();
     }

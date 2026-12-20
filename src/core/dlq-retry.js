@@ -7,55 +7,26 @@ const { metrics } = require('./metrics');
 const {
   retryNtfsOperation,
   withLock,
+  withLockSync,
   validateAgentName,
   resolveSafePath,
   atomicWriteFile,
-  atomicWriteFileSync
+  atomicWriteFileSync,
+  safeMkdirSync,
+  safeReadFile,
+  safeRename,
+  DIR_MODE,
+  SecurityError
 } = require('./mesh');
+const { UUID_REGEX } = require('./message');
+const {
+  getDlqDir,
+  isTransientError,
+  isTransientFailure,
+  normalizeDlqRecord
+} = require('./dlq');
 
-const TRANSIENT_PATTERNS = [
-  /EBUSY/i,
-  /EPERM/i,
-  /EACCES/i,
-  /ETIMEDOUT/i,
-  /ECONNRESET/i,
-  /ECONNREFUSED/i,
-  /503_OVERLOAD/i,
-  /RATE_LIMITED/i,
-  /429/i,
-  /LockTimeoutError/i,
-  /lock acquisition timed out/i,
-  /target offline/i,
-  /target unreachable/i,
-  /agent busy/i,
-  /handoff confirmation timeout/i
-];
-
-const FATAL_PATTERNS = [
-  /INVALID_SCHEMA/i,
-  /SECURITY_VIOLATION/i,
-  /MALFORMED_JSON/i,
-  /SecurityError/i,
-  /path traversal/i,
-  /reserved Windows DOS/i,
-  /directory jail violation/i,
-  /invalid input/i
-];
-
-function isTransientError(errorStr = '') {
-  const s = String(errorStr);
-  for (const fatal of FATAL_PATTERNS) {
-    if (fatal.test(s)) return false;
-  }
-  for (const trans of TRANSIENT_PATTERNS) {
-    if (trans.test(s)) return true;
-  }
-  return false;
-}
-
-function isTransientFailure(reason = '') {
-  return isTransientError(reason);
-}
+const CLAIM_LEASE_MS = 30000;
 
 function computeBackoffDelay(retryCount = 0, baseDelayMs = 50, maxDelayMs = 2000) {
   const count = Number.isFinite(retryCount) ? Math.max(0, retryCount) : 0;
@@ -65,11 +36,58 @@ function computeBackoffDelay(retryCount = 0, baseDelayMs = 50, maxDelayMs = 2000
   return Math.min(raw + jitter, maxDelayMs);
 }
 
+/**
+ * Builds a MessageEnvelope-compatible input object from a DLQ item while preserving
+ * all standard envelope fields (id, sender, from, recipient, to, type, priority,
+ * payload, correlationId, parentId, metadata, ttl, ttlMs, expiresAt).
+ * @param {object} item
+ * @returns {object}
+ */
+function buildRetryEnvelope(item) {
+  const sender = item.sender || item.from || 'dlq_retry_daemon';
+  const recipient = item.recipient || item.to;
+  let payload;
+  if (item.payload !== undefined) {
+    payload = item.payload;
+  } else if (item.message !== undefined) {
+    payload = { message: item.message };
+  } else if (item.body !== undefined) {
+    payload = { message: item.body };
+  } else {
+    payload = item;
+  }
+
+  const envelopeData = {
+    sender,
+    from: item.from || sender,
+    recipient,
+    to: item.to || recipient,
+    type: item.type || 'task_dispatch',
+    priority: item.priority || 'HIGH',
+    payload
+  };
+
+  if (typeof item.id === 'string' && UUID_REGEX.test(item.id)) {
+    envelopeData.id = item.id;
+  }
+  if (item.correlationId !== undefined) envelopeData.correlationId = item.correlationId;
+  if (item.parentId !== undefined) envelopeData.parentId = item.parentId;
+  if (item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata)) {
+    envelopeData.metadata = { ...item.metadata };
+  }
+  if (item.ttl !== undefined) envelopeData.ttl = item.ttl;
+  if (item.ttlMs !== undefined) envelopeData.ttlMs = item.ttlMs;
+  if (item.expiresAt !== undefined) envelopeData.expiresAt = item.expiresAt;
+
+  return envelopeData;
+}
+
 class DlqRetryDaemon {
-  constructor(meshDir = getMeshDir(), options = {}) {
+  constructor(meshDir = undefined, options = {}) {
+    const hasExplicitMeshDir = Boolean(meshDir);
     this.meshDir = meshDir || getMeshDir();
-    this.dlqDir = path.join(this.meshDir, 'dlq');
-    this.poisonDir = path.join(this.meshDir, 'dlq', 'poison');
+    this.dlqDir = options.dlqDir || (hasExplicitMeshDir ? path.join(this.meshDir, 'dlq') : getDlqDir());
+    this.poisonDir = path.join(this.dlqDir, 'poison');
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
     this.baseDelayMs = options.baseDelayMs !== undefined ? options.baseDelayMs : 50;
     this.maxDelayMs = options.maxDelayMs !== undefined ? options.maxDelayMs : 2000;
@@ -78,10 +96,10 @@ class DlqRetryDaemon {
     this.isProcessing = false;
 
     if (!fs.existsSync(this.dlqDir)) {
-      try { fs.mkdirSync(this.dlqDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
     if (!fs.existsSync(this.poisonDir)) {
-      try { fs.mkdirSync(this.poisonDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir }); } catch (err) { if (err instanceof SecurityError) throw err; }
     }
 
     this.stats = {
@@ -111,23 +129,43 @@ class DlqRetryDaemon {
     const id = validateAgentName(rawId);
     const filePath = resolveSafePath(this.dlqDir, `${id}.json`);
 
-    if (!fs.existsSync(this.dlqDir)) {
-      fs.mkdirSync(this.dlqDir, { recursive: true });
+    return withLockSync('dlq_storage', () => {
+      if (!fs.existsSync(this.dlqDir)) {
+        safeMkdirSync(this.dlqDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir });
+      }
+
+      const reason = record.lastError || record.failureReason || 'UNKNOWN_ERROR';
+      const baseRetryCount = record.retryCount !== undefined
+        ? record.retryCount
+        : (record.retries !== undefined ? record.retries : 0);
+
+      const dlqItem = normalizeDlqRecord({
+        ...record,
+        id,
+        failureReason: reason,
+        lastError: reason,
+        retries: baseRetryCount,
+        retryCount: baseRetryCount,
+        isTransient: this.isTransientError(reason)
+      }, {
+        defaultReason: 'UNKNOWN_ERROR',
+        incrementRetries: false
+      });
+
+      atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2));
+      metrics.recordDlqEnqueue(dlqItem.lastError);
+      return dlqItem;
+    }, { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir });
+  }
+
+  async _moveToPoison(filePath, file) {
+    try {
+      safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
     }
-
-    const dlqItem = {
-      ...record,
-      id,
-      retryCount: record.retryCount || 0,
-      lastError: record.lastError || record.failureReason || 'UNKNOWN_ERROR',
-      isTransient: this.isTransientError(record.lastError || record.failureReason),
-      nextRetryAt: record.nextRetryAt || Date.now(),
-      enqueuedAt: record.enqueuedAt || new Date().toISOString()
-    };
-
-    atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2));
-    metrics.recordDlqEnqueue(dlqItem.lastError);
-    return dlqItem;
+    const poisonPath = resolveSafePath(this.poisonDir, file);
+    await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.dlqDir }));
   }
 
   async processDlqOnce(deliveryFn = null) {
@@ -135,70 +173,127 @@ class DlqRetryDaemon {
     if (!fs.existsSync(this.dlqDir)) return;
 
     this.isProcessing = true;
+    const lockOpts = { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir };
     try {
-      await withLock('dlq_storage', async () => {
-        if (!fs.existsSync(this.dlqDir)) return;
+      // Phase 1 (Short Lock): Scan, triage fatal/exhausted items, and claim ready items
+      const claimed = await withLock('dlq_storage', async () => {
+        if (!fs.existsSync(this.dlqDir)) return [];
         const files = (await fs.promises.readdir(this.dlqDir)).filter(
           (f) => f.endsWith('.json') && !f.startsWith('.')
         );
         this.stats.scanned += files.length;
         const now = Date.now();
+        const ready = [];
 
         for (const file of files) {
           const filePath = resolveSafePath(this.dlqDir, file);
           let item;
           try {
-            item = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
-          } catch {
+            item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.dlqDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             continue;
           }
 
+          const errorReason = item.lastError || item.failureReason || '';
+          const retryCount = item.retryCount ?? item.retries ?? 0;
+
           // Re-evaluate transient status cleanly
           const transient = item.isTransient !== undefined
-            ? (Boolean(item.isTransient) && this.isTransientError(item.lastError))
-            : this.isTransientError(item.lastError);
+            ? (Boolean(item.isTransient) && this.isTransientError(errorReason))
+            : this.isTransientError(errorReason);
 
           // 1. Permanent / Fatal Error -> move to poison immediately
           if (!transient) {
             try {
-              const poisonPath = resolveSafePath(this.poisonDir, file);
-              await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+              await this._moveToPoison(filePath, file);
             } catch {}
             this.stats.poisoned++;
             continue;
           }
 
-          // 2. Not yet ready for retry
-          if (item.nextRetryAt && item.nextRetryAt > now) {
+          // 2. Not yet ready for retry or actively claimed by another worker
+          if ((item.nextRetryAt && item.nextRetryAt > now) || (item.claimedUntil && item.claimedUntil > now)) {
             this.stats.skippedPending++;
             continue;
           }
 
           // 3. Exceeded max retries -> move to poison
-          if ((item.retryCount || 0) >= this.maxRetries) {
+          if (retryCount >= this.maxRetries) {
             try {
-              const poisonPath = resolveSafePath(this.poisonDir, file);
-              await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
+              await this._moveToPoison(filePath, file);
             } catch {}
             this.stats.poisoned++;
             continue;
           }
 
-          // 4. Attempt retry
-          const retryStartMs = performance.now();
+          // 4. Claim item with a short lease before releasing the storage lock
+          const claimToken = crypto.randomUUID();
+          const claimedUntil = now + CLAIM_LEASE_MS;
+          const cleanItem = { ...item };
+          delete cleanItem.claimToken;
+          delete cleanItem.claimedUntil;
           try {
-            if (deliveryFn) {
-              await deliveryFn(item.recipient || item.to, item.payload || item);
-            } else {
-              const { writeMessage } = require('./mesh');
-              await writeMessage(item.recipient || item.to, {
-                sender: item.sender || 'dlq_retry_daemon',
-                type: item.type || 'task_dispatch',
-                priority: item.priority || 'HIGH',
-                payload: item.payload || item
-              }, { meshDir: this.meshDir });
+            await atomicWriteFile(filePath, JSON.stringify({
+              ...cleanItem,
+              claimToken,
+              claimedUntil
+            }, null, 2));
+            ready.push({ file, filePath, item: cleanItem, retryCount, claimToken });
+          } catch {}
+        }
+
+        return ready;
+      }, lockOpts);
+
+      if (!claimed || claimed.length === 0) return;
+
+      // Phase 2 (Unlocked): Perform async delivery outside 'dlq_storage' lock
+      // Phase 3 (Short Lock): Commit delivery outcome back to DLQ storage
+      for (const entry of claimed) {
+        const { file, filePath, item, retryCount, claimToken } = entry;
+        let delivered = false;
+        let deliveryError = null;
+        const retryStartMs = performance.now();
+
+        try {
+          if (deliveryFn) {
+            await deliveryFn(item.recipient || item.to, item.payload || item);
+          } else {
+            const { writeMessage } = require('./mesh');
+            const recipient = item.recipient || item.to;
+            const envelopeData = buildRetryEnvelope(item);
+            await writeMessage(recipient, envelopeData, { meshDir: this.meshDir });
+          }
+          delivered = true;
+        } catch (err) {
+          deliveryError = err;
+        }
+
+        await withLock('dlq_storage', async () => {
+          // Verify the file still exists and belongs to our claim before mutating
+          let current;
+          try {
+            current = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
+          } catch {
+            // File was concurrently removed/cleared; count success if delivered, otherwise do not resurrect
+            if (delivered) {
+              this.stats.retried++;
+              metrics.recordMessageDelivered(
+                item.type || 'task_dispatch',
+                item.recipient || item.to || 'unknown',
+                'dlq_retried',
+                Math.max(0.01, performance.now() - retryStartMs)
+              );
             }
-            // Success: remove from DLQ
+            return;
+          }
+
+          if (current.claimToken && current.claimToken !== claimToken) {
+            return;
+          }
+
+          if (delivered) {
             try {
               await retryNtfsOperation(() => fs.promises.unlink(filePath));
             } catch {}
@@ -209,30 +304,41 @@ class DlqRetryDaemon {
               'dlq_retried',
               Math.max(0.01, performance.now() - retryStartMs)
             );
-          } catch (err) {
-            const errMsg = (err && err.message) ? err.message : String(err);
-            item.retryCount = (item.retryCount || 0) + 1;
-            item.lastError = errMsg;
-            item.isTransient = this.isTransientError(errMsg);
-
-            if (!item.isTransient) {
-              // Fatal error on retry (e.g. SecurityError): poison-pill immediately
-              try {
-                const poisonPath = resolveSafePath(this.poisonDir, file);
-                await atomicWriteFile(filePath, JSON.stringify(item, null, 2));
-                await retryNtfsOperation(() => fs.promises.rename(filePath, poisonPath));
-              } catch {}
-              this.stats.poisoned++;
-            } else {
-              const delay = this.calculateBackoff(item.retryCount);
-              item.nextRetryAt = Date.now() + delay;
-              try {
-                await atomicWriteFile(filePath, JSON.stringify(item, null, 2));
-              } catch {}
-            }
+            return;
           }
-        }
-      }, { ttlMs: 10000, timeoutMs: 10000, meshDir: this.meshDir });
+
+          const errMsg = (deliveryError && deliveryError.message)
+            ? deliveryError.message
+            : String(deliveryError);
+          const nextRetryCount = retryCount + 1;
+          const isTransient = this.isTransientError(errMsg);
+          const updated = {
+            ...current,
+            retryCount: nextRetryCount,
+            retries: nextRetryCount,
+            lastError: errMsg,
+            failureReason: errMsg,
+            isTransient
+          };
+          delete updated.claimToken;
+          delete updated.claimedUntil;
+
+          if (!isTransient) {
+            // Fatal error on retry (e.g. SecurityError): poison-pill immediately
+            try {
+              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
+              await this._moveToPoison(filePath, file);
+            } catch {}
+            this.stats.poisoned++;
+          } else {
+            const delay = this.calculateBackoff(nextRetryCount);
+            updated.nextRetryAt = Date.now() + delay;
+            try {
+              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
+            } catch {}
+          }
+        }, lockOpts);
+      }
     } finally {
       this.isProcessing = false;
     }
@@ -260,7 +366,7 @@ class DlqRetryDaemon {
 }
 
 async function processDlqRetries(options = {}) {
-  const daemon = new DlqRetryDaemon(options.meshDir || getMeshDir(), options);
+  const daemon = new DlqRetryDaemon(options.meshDir, options);
   await daemon.processDlqOnce(options.deliveryFn);
   return daemon.stats;
 }

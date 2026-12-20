@@ -1,0 +1,345 @@
+/**
+ * test/tui-ergonomics-resilience.test.js
+ *
+ * Regression tests for TUI signal teardown (SIGINT/SIGTERM/SIGHUP, idempotent safeTeardown)
+ * and centralized focus-state gating (isTextOrComposerActive, composerFocusZone, peerFilterActive).
+ */
+
+const { describe, it, beforeEach, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const path = require("node:path");
+const { PassThrough } = require("node:stream");
+
+const tui = require("../bin/intercom-tui.js");
+const { withIsolatedMeshEnv } = require("./helpers/isolated-env");
+
+const TUI_BIN = path.resolve(__dirname, "..", "bin", "intercom-tui.js");
+
+function spawnTuiAndSendSignal(signal, meshDir) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, INTERCOM_MESH_DIR: meshDir, INTERCOM_TUI_ALLOW_NON_TTY: "1" };
+    delete env.NODE_TEST_CONTEXT;
+
+    const child = spawn(process.execPath, [TUI_BIN], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let signalSent = false;
+
+    const sendSig = () => {
+      if (signalSent) return;
+      signalSent = true;
+      try {
+        child.kill(signal);
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    const startupFallback = setTimeout(sendSig, 400);
+    const hardTimeout = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error(`Timed out waiting for child process to exit after ${signal}. stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`));
+    }, 8000);
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      // Once mouse tracking enable sequence is written, signal handlers are registered
+      if (!signalSent && stdout.includes("\x1b[?1006h")) {
+        clearTimeout(startupFallback);
+        setTimeout(sendSig, 30);
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(startupFallback);
+      clearTimeout(hardTimeout);
+      reject(err);
+    });
+
+    child.on("exit", (code, exitSignal) => {
+      clearTimeout(startupFallback);
+      clearTimeout(hardTimeout);
+      resolve({ code, exitSignal, stdout, stderr });
+    });
+  });
+}
+
+describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
+  after(() => {
+    tui.destroyScreen();
+  });
+
+  beforeEach(() => {
+    tui.resetTeardownState();
+    tui.clearHitboxes();
+    tui.setState({
+      activeNav: 0,
+      rightSidebarOpen: false,
+      zenMode: false,
+      selectedType: "peer",
+      selectedAgent: "jules",
+      selectedChannel: "general",
+      agentList: ["antigravity", "opencode", "jules", "sentinel"],
+      channelList: ["general", "alerts", "handoffs"],
+      agentIdx: 2,
+      channelIdx: 0,
+      subTabs: [
+        { id: "home", kind: "home", target: null, label: "✦ Home", closable: false },
+        { id: "peer:jules", kind: "peer", target: "jules", label: "@jules", closable: true }
+      ],
+      activeSubTabIndex: 0,
+      composerBuffer: "",
+      composerCursor: 0,
+      composerFocused: true,
+      composerFocusZone: "input",
+      targetDropdownOpen: false,
+      targetDropdownIndex: 0,
+      slashMenuDismissed: false,
+      slashSelectedIndex: 0,
+      peerFilterActive: false,
+      peerFilterQuery: "",
+      selectedMessageIndex: -1,
+      scrollOffset: 0
+    });
+  });
+
+  describe("1. Process Signal Teardown (Child Process)", () => {
+    it("writes SGR mouse-disable and cursor-restore sequences and exits cleanly on SIGINT", async (t) => {
+      const { meshDir } = withIsolatedMeshEnv(t, "intercom-tui-sigint-");
+      const res = await spawnTuiAndSendSignal("SIGINT", meshDir);
+
+      assert.equal(res.code, 0, `Expected clean exit code 0 on SIGINT, got code=${res.code}, signal=${res.exitSignal}, stderr=${res.stderr}`);
+      assert.equal(res.exitSignal, null);
+      assert.ok(res.stdout.includes("\x1b[?1000l"), "Must disable X10 mouse tracking (\\x1b[?1000l)");
+      assert.ok(res.stdout.includes("\x1b[?1006l"), "Must disable SGR 1006 mouse tracking (\\x1b[?1006l)");
+      assert.ok(res.stdout.includes("\x1b[?25h"), "Must restore terminal cursor visibility (\\x1b[?25h)");
+    });
+
+    it("writes SGR mouse-disable and cursor-restore sequences and exits cleanly on SIGTERM", async (t) => {
+      const { meshDir } = withIsolatedMeshEnv(t, "intercom-tui-sigterm-");
+      const res = await spawnTuiAndSendSignal("SIGTERM", meshDir);
+
+      assert.equal(res.code, 0, `Expected clean exit code 0 on SIGTERM, got code=${res.code}, signal=${res.exitSignal}, stderr=${res.stderr}`);
+      assert.equal(res.exitSignal, null);
+      assert.ok(res.stdout.includes("\x1b[?1000l"), "Must disable X10 mouse tracking (\\x1b[?1000l)");
+      assert.ok(res.stdout.includes("\x1b[?1006l"), "Must disable SGR 1006 mouse tracking (\\x1b[?1006l)");
+      assert.ok(res.stdout.includes("\x1b[?25h"), "Must restore terminal cursor visibility (\\x1b[?25h)");
+    });
+
+    it("writes SGR mouse-disable and cursor-restore sequences and exits cleanly on SIGHUP", async (t) => {
+      const { meshDir } = withIsolatedMeshEnv(t, "intercom-tui-sighup-");
+      const res = await spawnTuiAndSendSignal("SIGHUP", meshDir);
+
+      assert.equal(res.code, 0, `Expected clean exit code 0 on SIGHUP, got code=${res.code}, signal=${res.exitSignal}, stderr=${res.stderr}`);
+      assert.equal(res.exitSignal, null);
+      assert.ok(res.stdout.includes("\x1b[?1000l"), "Must disable X10 mouse tracking (\\x1b[?1000l)");
+      assert.ok(res.stdout.includes("\x1b[?1006l"), "Must disable SGR 1006 mouse tracking (\\x1b[?1006l)");
+      assert.ok(res.stdout.includes("\x1b[?25h"), "Must restore terminal cursor visibility (\\x1b[?25h)");
+    });
+  });
+
+  describe("2. Idempotent safeTeardown & Error Safety", () => {
+    it("is idempotent and writes ANSI reset sequence only once across repeated calls", () => {
+      const chunks = [];
+      const mockOut = new PassThrough();
+      mockOut.on("data", (d) => chunks.push(d.toString("utf8")));
+
+      const first = tui.safeTeardown("SIGINT", 0, { output: mockOut, skipExit: true });
+      const second = tui.safeTeardown("SIGTERM", 0, { output: mockOut, skipExit: true });
+
+      assert.equal(first.skipped, false);
+      assert.equal(second.skipped, true);
+      assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
+    });
+
+    it("restores stdin raw mode and does not throw when screen.destroy or setRawMode throws", () => {
+      const origDestroy = tui.screen.destroy;
+      const origSetRawMode = process.stdin.setRawMode;
+      let rawModeArg = "unset";
+
+      tui.screen.destroy = () => {
+        throw new Error("simulated partially destroyed screen");
+      };
+      process.stdin.setRawMode = (mode) => {
+        rawModeArg = mode;
+        throw new Error("simulated setRawMode failure");
+      };
+
+      const chunks = [];
+      const mockOut = new PassThrough();
+      mockOut.on("data", (d) => chunks.push(d.toString("utf8")));
+
+      try {
+        assert.doesNotThrow(() => {
+          tui.safeTeardown("uncaughtException", 1, { output: mockOut, skipExit: true });
+        });
+        assert.equal(rawModeArg, false, "Must attempt to disable stdin raw mode");
+        assert.equal(chunks.join(""), "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
+      } finally {
+        tui.screen.destroy = origDestroy;
+        process.stdin.setRawMode = origSetRawMode;
+      }
+    });
+  });
+
+  describe("3. Centralized isTextOrComposerActive() Focus-State Gating", () => {
+    it("returns true for composerFocused, non-none composerFocusZone, peerFilterActive, dropdowns, and non-empty buffer", () => {
+      // Blurred baseline
+      tui.setState({
+        activeNav: 0,
+        composerFocused: false,
+        composerFocusZone: "none",
+        peerFilterActive: false,
+        targetDropdownOpen: false,
+        composerBuffer: ""
+      });
+      assert.equal(tui.isTextOrComposerActive(), false);
+
+      // Composer focused
+      tui.setState({ composerFocused: true, composerFocusZone: "input" });
+      assert.equal(tui.isTextOrComposerActive(), true);
+
+      // Action-row composer focus zones (composerFocused is false, composerFocusZone !== "none")
+      for (const zone of ["target", "send", "clear"]) {
+        tui.setState({ composerFocused: false, composerFocusZone: zone });
+        assert.equal(tui.isTextOrComposerActive(), true, `Must be active when composerFocusZone="${zone}"`);
+      }
+
+      // Peer filter active
+      tui.setState({ activeNav: 3, composerFocused: false, composerFocusZone: "none", peerFilterActive: true });
+      assert.equal(tui.isTextOrComposerActive(), true);
+
+      // Target dropdown modal overlay open
+      tui.setState({ activeNav: 0, composerFocused: false, composerFocusZone: "none", peerFilterActive: false, targetDropdownOpen: true });
+      assert.equal(tui.isTextOrComposerActive(), true);
+
+      // Slash command overlay visible
+      tui.setState({ activeNav: 0, composerFocused: false, composerFocusZone: "none", targetDropdownOpen: false, composerBuffer: "/" });
+      assert.equal(tui.isTextOrComposerActive(), true);
+    });
+
+    it("blocks global hotkeys q, z, and a while navigating composerFocusZone (target/send/clear)", async () => {
+      for (const zone of ["target", "send", "clear"]) {
+        tui.setState({
+          activeNav: 0,
+          composerFocused: false,
+          composerFocusZone: zone,
+          composerBuffer: "",
+          zenMode: false
+        });
+
+        const qRes = await tui.handleKey("q", { name: "q" });
+        assert.notEqual(qRes.action, "quit", `q must not quit when composerFocusZone="${zone}"`);
+
+        const zRes = await tui.handleKey("z", { name: "z" });
+        assert.notEqual(zRes.action, "toggle_zen", `z must not toggle zen when composerFocusZone="${zone}"`);
+        assert.equal(tui.getState().zenMode, false);
+
+        const aRes = await tui.handleKey("a", { name: "a" });
+        assert.notEqual(aRes.action, "toggle_activity", `a must not open activity when composerFocusZone="${zone}"`);
+        assert.equal(tui.getState().activeNav, 0);
+      }
+    });
+
+    it("blocks global hotkeys q, z, and a while targetDropdownOpen is true", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: false,
+        composerFocusZone: "none",
+        targetDropdownOpen: true,
+        composerBuffer: "",
+        zenMode: false
+      });
+
+      const qRes = await tui.handleKey("q", { name: "q" });
+      assert.notEqual(qRes.action, "quit");
+
+      const zRes = await tui.handleKey("z", { name: "z" });
+      assert.notEqual(zRes.action, "toggle_zen");
+      assert.equal(tui.getState().zenMode, false);
+
+      const aRes = await tui.handleKey("a", { name: "a" });
+      assert.notEqual(aRes.action, "toggle_activity");
+      assert.equal(tui.getState().activeNav, 0);
+    });
+
+    it("allows global hotkeys z, a, and q once composer is blurred via Escape", async () => {
+      tui.setState({ activeNav: 0, composerFocused: true, composerFocusZone: "input", composerBuffer: "" });
+
+      const escRes = await tui.handleKey("", { name: "escape" });
+      assert.equal(escRes.action, "blur_compose");
+      assert.equal(tui.getState().composerFocused, false);
+      assert.equal(tui.getState().composerFocusZone, "none");
+      assert.equal(tui.isTextOrComposerActive(), false);
+
+      const zRes = await tui.handleKey("z", { name: "z" });
+      assert.equal(zRes.action, "toggle_zen");
+      assert.equal(tui.getState().zenMode, true);
+
+      const aRes = await tui.handleKey("a", { name: "a" });
+      assert.equal(aRes.action, "toggle_activity");
+      assert.equal(tui.getState().activeNav, 7);
+
+      const qRes = await tui.handleKey("q", { name: "q" });
+      assert.equal(qRes.action, "quit");
+    });
+  });
+
+  describe("4. peerFilterActive Reset on Escape & Panel Switch", () => {
+    it("types q/z/a into peer filter without firing hotkeys, and resets peerFilterActive + query on Escape", async () => {
+      tui.setState({ activeNav: 3 });
+      assert.equal(tui.getState().composerFocusZone, "none");
+
+      await tui.handleKey("/", { name: "/" });
+      assert.equal(tui.getState().peerFilterActive, true);
+      assert.equal(tui.isTextOrComposerActive(), true);
+
+      // Typing q, z, a must go into filter query instead of triggering global hotkeys
+      await tui.handleKey("q", { name: "q" });
+      await tui.handleKey("z", { name: "z" });
+      await tui.handleKey("a", { name: "a" });
+      assert.equal(tui.getState().peerFilterQuery, "qza");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().activeNav, 3);
+
+      // Single Escape resets both peerFilterActive and peerFilterQuery
+      const escRes = await tui.handleKey("", { name: "escape" });
+      assert.equal(escRes.action, "peer_filter_escape");
+      assert.equal(tui.getState().peerFilterActive, false);
+      assert.equal(tui.getState().peerFilterQuery, "");
+      assert.equal(tui.isTextOrComposerActive(), false);
+    });
+
+    it("resets peerFilterActive and clears peerFilterQuery when switching panels", async () => {
+      // Case A: Switching via nav hitbox (Peers -> Info)
+      tui.setState({ activeNav: 3, peerFilterActive: true, peerFilterQuery: "jules" });
+      await tui.executeHitAction({ action: "nav", payload: { index: 4 } });
+      assert.equal(tui.getState().activeNav, 4);
+      assert.equal(tui.getState().peerFilterActive, false);
+      assert.equal(tui.getState().peerFilterQuery, "");
+
+      // Case B: Switching via switchSubTab (Peers -> Home)
+      tui.setState({ activeNav: 3, peerFilterActive: true, peerFilterQuery: "open" });
+      tui.switchSubTab(0);
+      assert.equal(tui.getState().activeNav, 0);
+      assert.equal(tui.getState().peerFilterActive, false);
+      assert.equal(tui.getState().peerFilterQuery, "");
+
+      // Case C: Switching via open_activity hitbox (Peers -> Activity)
+      tui.setState({ activeNav: 3, peerFilterActive: true, peerFilterQuery: "sen" });
+      await tui.executeHitAction({ action: "open_activity", payload: {} });
+      assert.equal(tui.getState().activeNav, 7);
+      assert.equal(tui.getState().peerFilterActive, false);
+      assert.equal(tui.getState().peerFilterQuery, "");
+    });
+  });
+});

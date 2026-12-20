@@ -10,8 +10,16 @@ const {
   readInbox,
   ackMessage,
   withLock,
-  atomicWriteFile
+  atomicWriteFile,
+  validateAgentName
 } = require('../core/mesh');
+const {
+  DEFAULT_ALLOWED_BRIDGE_COMMANDS,
+  validateAllowedCommand,
+  validateSpawnArgs,
+  validateTrustedSender,
+  sanitizeStdinPayload
+} = require('../core/policy');
 
 const MAX_PROCESSED_MESSAGE_IDS = 2000;
 const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
@@ -38,11 +46,51 @@ function trackProcessedId(processedSet, id) {
   processedSet.add(id);
 }
 
-function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.random().toString(36).substring(2, 8), command = 'powershell', cmdArgs = [], options = {}) {
+function matchesSessionScope(msg, safeAgent, safeSession, fullAgentTag) {
+  if (!msg || typeof msg !== 'object') return false;
+  const metaSession = msg.metadata && (msg.metadata.sessionId || msg.metadata.targetSession);
+  if (typeof metaSession === 'string' && metaSession.trim()) {
+    return sanitizeName(metaSession, '') === safeSession;
+  }
+  const targetTo = typeof msg.to === 'string' ? msg.to.trim().toLowerCase() : '';
+  if (targetTo && targetTo.includes('#')) {
+    return targetTo === fullAgentTag;
+  }
+  const recipient = typeof msg.recipient === 'string' ? msg.recipient.trim().toLowerCase() : '';
+  if (recipient && recipient.includes('#')) {
+    return recipient === fullAgentTag;
+  }
+  return true;
+}
+
+function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.random().toString(36).substring(2, 8), command = '', cmdArgs = [], options = {}) {
+  const cmdCheck = validateAllowedCommand(command, {
+    baseAllowlist: DEFAULT_ALLOWED_BRIDGE_COMMANDS,
+    allowedCommands: options && options.allowedCommands,
+    envVar: 'INTERCOM_ALLOWED_BRIDGE_COMMANDS',
+    context: 'session-bridge command'
+  });
+  if (!cmdCheck.ok) {
+    throw new Error(cmdCheck.reason);
+  }
+
+  const argsCheck = validateSpawnArgs(cmdArgs);
+  if (!argsCheck.ok) {
+    throw new Error(argsCheck.reason);
+  }
+
+  const validatedCommand = cmdCheck.command;
+  const validatedArgs = argsCheck.args;
+
   const safeAgent = sanitizeName(agentName, 'cli-agent');
   const safeSession = sanitizeName(sessionId, 's-' + Math.random().toString(36).substring(2, 8));
   const fullAgentTag = `${safeAgent}#${safeSession}`;
+  const sessionDiscreteTarget = validateAgentName(`${safeAgent}-${safeSession}`);
+  const agentDiscreteTarget = validateAgentName(safeAgent);
   const meshDir = (options && options.meshDir) || getMeshDir();
+  const pollIntervalMs = Number.isFinite(options && options.pollIntervalMs) && options.pollIntervalMs > 0
+    ? options.pollIntervalMs
+    : 1000;
   const inboxFile = getInboxFile(safeAgent, meshDir);
   const sessionInboxFile = getInboxFile(`${safeAgent}#${safeSession}`, meshDir);
 
@@ -51,21 +99,28 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
   console.log(`👤 Agent Tag     : ${fullAgentTag.toUpperCase()}`);
   console.log(`🆔 Session ID    : ${sessionId}`);
   console.log(`📁 Session Inbox : ${path.basename(sessionInboxFile)}`);
-  console.log(`▶️  Running CLI   : ${command} ${cmdArgs.join(' ')}`);
+  console.log(`▶️  Running CLI   : ${validatedCommand} ${validatedArgs.join(' ')}`);
   console.log(`=============================================================\n`);
 
-  const child = spawn(command, cmdArgs, {
+  const child = spawn(validatedCommand, validatedArgs, {
     stdio: ['pipe', process.stdout, process.stderr],
     shell: false
   });
 
   let closed = false;
+  let childClosed = false;
+  let activePollPromise = null;
 
   const safeWriteStdin = (line) => {
-    if (closed || !child.stdin || typeof child.stdin.write !== 'function') return false;
+    if (closed || childClosed || !child.stdin || typeof child.stdin.write !== 'function') return false;
     if (child.stdin.destroyed || child.stdin.writable === false) return false;
+    const sanitized = sanitizeStdinPayload(String(line ?? ''));
+    if (!sanitized.ok) {
+      console.error(`[Session Bridge] ${sanitized.reason}`);
+      return false;
+    }
     try {
-      child.stdin.write(line + '\n');
+      child.stdin.write(sanitized.value + '\n');
       return true;
     } catch {
       return false;
@@ -85,73 +140,149 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     safeWriteStdin(line);
   });
 
-  async function checkInbox(filePath, lockKey) {
-    if (!fs.existsSync(filePath)) return [];
-    return await withLock(lockKey, async () => {
+  const processedMessageIds = new Set();
+  const rejectedMessageIds = new Set();
+  let isPolling = false;
+
+  const logRejectedOnce = (msgId, reason) => {
+    const key = msgId ? String(msgId) : reason;
+    if (rejectedMessageIds.has(key)) return;
+    trackProcessedId(rejectedMessageIds, key);
+    console.error(`[Session Bridge] ${reason}`);
+  };
+
+  async function markLegacyIdsRead(filePath, lockKey, idsSet) {
+    if (!idsSet || idsSet.size === 0 || !fs.existsSync(filePath)) return;
+    await withLock(lockKey, async () => {
       try {
-        const dataStr = await fsPromises.readFile(filePath, 'utf8');
-        const data = JSON.parse(dataStr);
-        if (!Array.isArray(data)) return [];
-        const unread = data.filter(m => m && !m.read);
-        if (unread.length > 0) {
-          data.forEach(m => { if (m) m.read = true; });
-          await atomicWriteFile(filePath, JSON.stringify(data, null, 2));
+        const raw = await fsPromises.readFile(filePath, 'utf8');
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list)) return;
+        let changed = false;
+        for (const item of list) {
+          if (item && item.id !== undefined && item.id !== null && idsSet.has(String(item.id)) && !item.read) {
+            item.read = true;
+            changed = true;
+          }
         }
-        return unread;
-      } catch {
-        return [];
-      }
+        if (changed) {
+          await atomicWriteFile(filePath, JSON.stringify(list, null, 2));
+        }
+      } catch {}
     }, { meshDir });
   }
 
-  const processedMessageIds = new Set();
-  let isPolling = false;
-
-  const pollInterval = setInterval(async () => {
-    if (closed || isPolling) return;
-    isPolling = true;
-
+  async function runPollCycle() {
     try {
-      // 0. Discrete Inbox Polling (Safe-Path Mesh)
-      for (const target of [fullAgentTag, safeAgent]) {
+      // 0. Discrete Inbox Polling (Safe-Path Mesh) using validated identifiers only
+      const discreteTargets = sessionDiscreteTarget === agentDiscreteTarget
+        ? [agentDiscreteTarget]
+        : [sessionDiscreteTarget, agentDiscreteTarget];
+
+      for (const target of discreteTargets) {
+        if (closed || childClosed) break;
         try {
           const discreteMsgs = await readInbox(target, { meshDir });
+          const legacyReadIds = new Set();
           for (const msg of discreteMsgs) {
-            if (!msg) continue;
+            if (!msg || msg.read) continue;
+            if (target === agentDiscreteTarget && !matchesSessionScope(msg, safeAgent, safeSession, fullAgentTag)) {
+              continue;
+            }
             if (msg.id && processedMessageIds.has(msg.id)) continue;
-            if (msg.id) trackProcessedId(processedMessageIds, msg.id);
 
-            const text = (msg.payload && msg.payload.message)
+            const rawSender = msg.sender || msg.from;
+            const senderCheck = validateTrustedSender(rawSender, { trustedSenders: options && options.trustedSenders });
+            if (!senderCheck.ok) {
+              logRejectedOnce(msg.id, senderCheck.reason);
+              continue;
+            }
+
+            const rawText = (msg.payload && msg.payload.message)
               || msg.message
               || (typeof msg.payload === 'string' ? msg.payload : (msg.payload && msg.payload.text ? msg.payload.text : JSON.stringify(msg.payload || '')));
 
-            const sender = msg.sender || msg.from || 'UNKNOWN';
-            console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-            safeWriteStdin(text);
-
-            // Acknowledge discrete message so it moves to archive
-            if (msg.id) {
-              try {
-                await ackMessage(target, String(msg.id), { unlink: false, meshDir });
-              } catch {}
+            const payloadCheck = sanitizeStdinPayload(String(rawText ?? ''));
+            if (!payloadCheck.ok) {
+              logRejectedOnce(msg.id, payloadCheck.reason);
+              continue;
             }
+
+            console.log(`\n⚡ [INJECTING TASK FROM ${senderCheck.sender.toUpperCase()}] ──► ${fullAgentTag}`);
+            const written = safeWriteStdin(payloadCheck.value);
+            if (!written) {
+              continue;
+            }
+
+            if (msg.id) {
+              trackProcessedId(processedMessageIds, msg.id);
+              // Acknowledge discrete message only after confirmed stdin write
+              let acked = false;
+              try {
+                acked = await ackMessage(target, String(msg.id), { unlink: false, meshDir });
+              } catch {}
+              if (!acked) {
+                legacyReadIds.add(String(msg.id));
+              }
+            }
+          }
+
+          if (legacyReadIds.size > 0) {
+            const legacyFile = target === sessionDiscreteTarget ? sessionInboxFile : inboxFile;
+            const lockKey = target === sessionDiscreteTarget
+              ? `legacy_inbox_${safeAgent}_${safeSession}`
+              : `legacy_inbox_${safeAgent}`;
+            await markLegacyIdsRead(legacyFile, lockKey, legacyReadIds);
           }
         } catch {}
       }
 
-      // 1. Session specific legacy fallback
-      const sessionMessages = await checkInbox(sessionInboxFile, `legacy_inbox_${safeAgent}_${safeSession}`);
-      sessionMessages.forEach(msg => {
-        if (!msg) return;
-        if (msg.id && processedMessageIds.has(msg.id)) return;
-        if (msg.id) trackProcessedId(processedMessageIds, msg.id);
-        const sender = msg.sender || msg.from || 'UNKNOWN';
-        console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-        safeWriteStdin(msg.message || '');
-      });
+      // 1. Session specific legacy fallback (write-gated persistence)
+      if (!closed && !childClosed && fs.existsSync(sessionInboxFile)) {
+        await withLock(`legacy_inbox_${safeAgent}_${safeSession}`, async () => {
+          try {
+            const dataStr = await fsPromises.readFile(sessionInboxFile, 'utf8');
+            const data = JSON.parse(dataStr);
+            if (!Array.isArray(data)) return;
+            let modified = false;
 
-      // 2. Targeted general legacy fallback
-      if (fs.existsSync(inboxFile)) {
+            for (const msg of data) {
+              if (!msg || msg.read) continue;
+              if (msg.id && processedMessageIds.has(msg.id)) continue;
+
+              const rawSender = msg.sender || msg.from;
+              const senderCheck = validateTrustedSender(rawSender, { trustedSenders: options && options.trustedSenders });
+              if (!senderCheck.ok) {
+                logRejectedOnce(msg.id, senderCheck.reason);
+                continue;
+              }
+
+              const payloadCheck = sanitizeStdinPayload(String(msg.message || ''));
+              if (!payloadCheck.ok) {
+                logRejectedOnce(msg.id, payloadCheck.reason);
+                continue;
+              }
+
+              console.log(`\n⚡ [INJECTING TASK FROM ${senderCheck.sender.toUpperCase()}] ──► ${fullAgentTag}`);
+              const written = safeWriteStdin(payloadCheck.value);
+              if (!written) {
+                continue;
+              }
+
+              if (msg.id) trackProcessedId(processedMessageIds, msg.id);
+              msg.read = true;
+              modified = true;
+            }
+
+            if (modified) {
+              await atomicWriteFile(sessionInboxFile, JSON.stringify(data, null, 2));
+            }
+          } catch {}
+        }, { meshDir });
+      }
+
+      // 2. Targeted general legacy fallback (write-gated persistence)
+      if (!closed && !childClosed && fs.existsSync(inboxFile)) {
         await withLock(`legacy_inbox_${safeAgent}`, async () => {
           try {
             const allMsgsStr = await fsPromises.readFile(inboxFile, 'utf8');
@@ -160,24 +291,44 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             let modified = false;
             const agentLower = String(agentName || safeAgent).toLowerCase();
 
-            allMsgs.forEach(m => {
-              if (!m || m.read) return;
+            for (const m of allMsgs) {
+              if (!m || m.read) continue;
               const targetTo = typeof m.to === 'string' ? m.to.toLowerCase() : '';
-              if (!targetTo) return;
+              if (!targetTo) continue;
 
               if (targetTo === fullAgentTag || targetTo === agentLower || targetTo === safeAgent) {
                 if (targetTo === fullAgentTag || !targetTo.includes('#')) {
-                  if (!m.id || !processedMessageIds.has(m.id)) {
-                    if (m.id) trackProcessedId(processedMessageIds, m.id);
-                    const sender = m.sender || m.from || 'UNKNOWN';
-                    console.log(`\n⚡ [INJECTING TASK FROM ${String(sender).toUpperCase()}] ──► ${fullAgentTag}`);
-                    safeWriteStdin(m.message || '');
+                  if (m.id && processedMessageIds.has(m.id)) {
+                    m.read = true;
+                    modified = true;
+                    continue;
                   }
+
+                  const rawSender = m.sender || m.from;
+                  const senderCheck = validateTrustedSender(rawSender, { trustedSenders: options && options.trustedSenders });
+                  if (!senderCheck.ok) {
+                    logRejectedOnce(m.id, senderCheck.reason);
+                    continue;
+                  }
+
+                  const payloadCheck = sanitizeStdinPayload(String(m.message || ''));
+                  if (!payloadCheck.ok) {
+                    logRejectedOnce(m.id, payloadCheck.reason);
+                    continue;
+                  }
+
+                  console.log(`\n⚡ [INJECTING TASK FROM ${senderCheck.sender.toUpperCase()}] ──► ${fullAgentTag}`);
+                  const written = safeWriteStdin(payloadCheck.value);
+                  if (!written) {
+                    continue;
+                  }
+
+                  if (m.id) trackProcessedId(processedMessageIds, m.id);
                   m.read = true;
                   modified = true;
                 }
               }
-            });
+            }
 
             if (modified) {
               await atomicWriteFile(inboxFile, JSON.stringify(allMsgs, null, 2));
@@ -188,7 +339,18 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     } finally {
       isPolling = false;
     }
-  }, 1000);
+  }
+
+  const pollInterval = setInterval(() => {
+    if (closed || childClosed || isPolling) return;
+    isPolling = true;
+    const p = runPollCycle().finally(() => {
+      if (activePollPromise === p) {
+        activePollPromise = null;
+      }
+    });
+    activePollPromise = p;
+  }, pollIntervalMs);
   if (typeof pollInterval.unref === 'function') {
     pollInterval.unref();
   }
@@ -202,6 +364,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
   };
 
   child.on('error', (err) => {
+    childClosed = true;
     cleanup();
     console.error(`\n[Session Bridge] Child process error: ${err.message}`);
     if (options && typeof options.onError === 'function') {
@@ -210,16 +373,38 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
   });
 
   child.on('close', (code) => {
-    cleanup();
-    console.log(`\n[Session Bridge] Process closed with exit code ${code}`);
-    if (options && typeof options.onClose === 'function') {
-      options.onClose(code);
+    childClosed = true;
+    clearInterval(pollInterval);
+    const finishClose = () => {
+      cleanup();
+      console.log(`\n[Session Bridge] Process closed with exit code ${code}`);
+      if (options && typeof options.onClose === 'function') {
+        options.onClose(code);
+      }
+    };
+    if (activePollPromise) {
+      activePollPromise.finally(finishClose);
+    } else {
+      finishClose();
     }
   });
 
   return {
     child,
+    pollOnce: () => {
+      if (closed || childClosed) return Promise.resolve();
+      if (activePollPromise) return activePollPromise;
+      isPolling = true;
+      const p = runPollCycle().finally(() => {
+        if (activePollPromise === p) {
+          activePollPromise = null;
+        }
+      });
+      activePollPromise = p;
+      return p;
+    },
     stop: () => {
+      childClosed = true;
       cleanup();
       try { child.kill('SIGTERM'); } catch {}
     }
@@ -232,16 +417,31 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   let agent = 'cli-agent';
   let sessionId = 's-' + Math.random().toString(36).substring(2, 8);
+  let trustedSenders;
   let cmdIndex = args.indexOf('--');
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--agent' && args[i + 1]) agent = args[i + 1].toLowerCase();
     if (args[i] === '--session' && args[i + 1]) sessionId = args[i + 1];
+    if (args[i] === '--trusted-senders' && args[i + 1]) {
+      trustedSenders = args[i + 1].split(',').map((s) => s.trim()).filter(Boolean);
+    }
   }
 
-  const commandArgs = cmdIndex !== -1 ? args.slice(cmdIndex + 1) : ['powershell'];
-  startSessionBridge(agent, sessionId, commandArgs[0], commandArgs.slice(1), {
-    onClose: (code) => process.exit(code ?? 0),
-    onError: () => process.exit(1)
-  });
+  const commandArgs = cmdIndex !== -1 ? args.slice(cmdIndex + 1) : [];
+  if (commandArgs.length === 0) {
+    console.error('[Session Bridge] Policy guardrail rejected startup: an explicit allowlisted command is required after "--"');
+    process.exit(1);
+  }
+
+  try {
+    startSessionBridge(agent, sessionId, commandArgs[0], commandArgs.slice(1), {
+      trustedSenders,
+      onClose: (code) => process.exit(code ?? 0),
+      onError: () => process.exit(1)
+    });
+  } catch (err) {
+    console.error(`[Session Bridge] ${err.message}`);
+    process.exit(1);
+  }
 }

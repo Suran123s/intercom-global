@@ -5,18 +5,36 @@ const crypto = require('crypto');
 const { getMeshDir } = require('../config');
 const { MessageEnvelope } = require('./message');
 const { metrics } = require('./metrics');
+const {
+  DIR_MODE,
+  FILE_MODE,
+  CONTROL_CHARS_REGEX,
+  DOS_DEVICE_REGEX,
+  SecurityError,
+  sleepSyncSafe: safeFsSleepSyncSafe,
+  retryNtfsOperation,
+  retryNtfsOperationSync,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
+  safeMkdir,
+  safeMkdirSync,
+  safeReadFile,
+  safeReadFileSync,
+  safeWriteFile,
+  safeWriteFileSync,
+  safeRename,
+  safeRenameSync,
+  safeAtomicWriteFile,
+  safeAtomicWriteFileSync
+} = require('./safe-fs');
 
-// Strict path traversal and DOS device regexes (ARCHITECTURE.md Section 8)
+function sleepSyncSafe(ms) {
+  return safeFsSleepSyncSafe(ms);
+}
+
+// Strict path traversal and identifier regexes (ARCHITECTURE.md Section 8)
 const PATH_TRAVERSAL_REGEX = /(\.\.|\/|\\|%2e%2e|%2f|%5c)/i;
 const SAFE_IDENTIFIER_REGEX = /^[a-zA-Z0-9_\-]+$/;
-const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
-
-class SecurityError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'SecurityError';
-  }
-}
 
 class LockTimeoutError extends Error {
   constructor(message) {
@@ -80,38 +98,53 @@ function assertWithinBaseDir(baseDir, userInput, rawInput) {
   const baseWithSep = resolvedBase.endsWith(path.sep) ? resolvedBase : resolvedBase + path.sep;
   const isWin = process.platform === 'win32';
   const normBase = isWin ? baseWithSep.toLowerCase() : baseWithSep;
-  const normBaseExact = isWin ? resolvedBase.toLowerCase() : resolvedBase;
   const normTarget = isWin ? resolvedTarget.toLowerCase() : resolvedTarget;
 
-  if (!normTarget.startsWith(normBase) && normTarget !== normBaseExact) {
+  if (!normTarget.startsWith(normBase)) {
     throw new SecurityError(`Directory jail violation: "${userInput}" resolves outside "${baseDir}"`);
   }
   return resolvedTarget;
 }
 
-/**
- * Resolves safe path within baseDir, preventing directory breakout, ADS streams, and null bytes
- * @param {string} baseDir 
- * @param {string} userInput 
- * @returns {string}
- */
-function resolveSafePath(baseDir, userInput) {
+function assertSafePathComponent(userInput, adsLabel) {
   if (typeof userInput !== 'string' || userInput.trim() === '') {
     throw new SecurityError('Invalid input: path component must be a non-empty string');
   }
   if (userInput.includes('\0')) {
     throw new SecurityError('Invalid input: null byte rejected');
   }
+  if (CONTROL_CHARS_REGEX.test(userInput)) {
+    throw new SecurityError(`Invalid input: ASCII control characters rejected in "${userInput}"`);
+  }
   const raw = userInput.trim();
+  if (raw === '.') {
+    throw new SecurityError('Path traversal attack rejected: "." resolves to base directory');
+  }
   if (URL_ENCODED_REGEX.test(raw)) {
     throw new SecurityError(`Path traversal attack rejected: "${raw}" contains encoded traversal tokens`);
   }
   if (raw.includes(':')) {
-    throw new SecurityError(`NTFS Alternate Data Stream (ADS) or drive-letter attack rejected: "${raw}" contains illegal colon`);
+    throw new SecurityError(`${adsLabel}: "${raw}" contains illegal colon`);
   }
   if (PATH_TRAVERSAL_REGEX.test(raw)) {
     throw new SecurityError(`Path traversal attack rejected: "${raw}" contains illegal traversal tokens`);
   }
+  if (DOS_DEVICE_REGEX.test(raw)) {
+    throw new SecurityError(
+      `Reserved Windows DOS/Win32 device name rejected: "${raw}". Extended device handles (CONIN$, CONOUT$, CLOCK$) are prohibited.`
+    );
+  }
+  return raw;
+}
+
+/**
+ * Resolves safe path within baseDir, preventing directory breakout, ADS streams, control chars, DOS devices, and null bytes
+ * @param {string} baseDir 
+ * @param {string} userInput 
+ * @returns {string}
+ */
+function resolveSafePath(baseDir, userInput) {
+  const raw = assertSafePathComponent(userInput, 'NTFS Alternate Data Stream (ADS) or drive-letter attack rejected');
   return assertWithinBaseDir(baseDir, userInput, raw);
 }
 
@@ -147,156 +180,40 @@ function sanitizeWindowsFilename(name, fallback = 'safe_file') {
 
 /**
  * Rigorously validates and resolves a safe path within a base directory,
- * preventing Windows path traversal, ADS streams, null bytes, and directory jail breakouts.
+ * preventing Windows path traversal, ADS streams, control chars, DOS devices, null bytes, and directory jail breakouts.
  * @param {string} baseDir 
  * @param {string} userInput 
  * @returns {string} safe absolute path
  */
 function sanitizeWindowsPath(baseDir, userInput) {
-  if (typeof userInput !== 'string' || userInput.trim() === '') {
-    throw new SecurityError('Invalid input: path component must be a non-empty string');
-  }
-  if (userInput.includes('\0')) {
-    throw new SecurityError('Invalid input: null byte rejected');
-  }
-
-  const raw = userInput.trim();
-
-  if (URL_ENCODED_REGEX.test(raw)) {
-    throw new SecurityError(`Path traversal attack rejected: "${raw}" contains encoded traversal tokens`);
-  }
-
-  if (raw.includes(':')) {
-    throw new SecurityError(`NTFS Alternate Data Stream (ADS) attack rejected: "${raw}" contains illegal colon`);
-  }
-
-  if (PATH_TRAVERSAL_REGEX.test(raw)) {
-    throw new SecurityError(`Path traversal attack rejected: "${raw}" contains traversal tokens`);
-  }
-
+  const raw = assertSafePathComponent(userInput, 'NTFS Alternate Data Stream (ADS) attack rejected');
   return assertWithinBaseDir(baseDir, userInput, raw);
 }
 
-let _sharedSleepInt32 = null;
 /**
- * Non-spinning synchronous sleep using Atomics.wait (never burns CPU in a tight Date.now() loop).
- * @param {number} ms
- */
-function sleepSyncSafe(ms) {
-  const delayMs = Math.max(0, Math.min(Math.round(Number(ms) || 0), 30000));
-  if (delayMs <= 0) return;
-  if (!_sharedSleepInt32) {
-    try {
-      _sharedSleepInt32 = new Int32Array(new SharedArrayBuffer(4));
-    } catch {}
-  }
-  if (_sharedSleepInt32) {
-    try {
-      Atomics.wait(_sharedSleepInt32, 0, 0, delayMs);
-    } catch {}
-  }
-}
-
-/**
- * Dual-sided 5-attempt exponential backoff retry loop on Windows NTFS EBUSY/EPERM/EACCES errors
- * Schedule: 20ms, 40ms, 80ms, 160ms, 320ms (+ randomized jitter 0-15ms)
- */
-async function retryNtfsOperation(fn, maxAttempts = 5) {
-  let attempt = 0;
-  const delays = [20, 40, 80, 160, 320];
-
-  while (true) {
-    try {
-      return await fn();
-    } catch (err) {
-      attempt++;
-      const isLockError = err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES');
-      if (!isLockError || attempt >= maxAttempts) {
-        throw err;
-      }
-      const baseDelay = delays[attempt - 1] || 320;
-      const jitter = Math.floor(Math.random() * 16);
-      await new Promise(resolve => setTimeout(resolve, baseDelay + jitter));
-    }
-  }
-}
-
-/**
- * Synchronous variant of NTFS retry operation
- */
-function retryNtfsOperationSync(fn, maxAttempts = 5) {
-  let attempt = 0;
-  const delays = [20, 40, 80, 160, 320];
-
-  while (true) {
-    try {
-      return fn();
-    } catch (err) {
-      attempt++;
-      const isLockError = err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES');
-      if (!isLockError || attempt >= maxAttempts) {
-        throw err;
-      }
-      const baseDelay = delays[attempt - 1] || 320;
-      const jitter = Math.floor(Math.random() * 16);
-      const totalDelay = baseDelay + jitter;
-      sleepSyncSafe(totalDelay);
-    }
-  }
-}
-
-/**
- * Atomically writes data to targetPath via a unique temporary file + rename with NTFS retry and cleanup.
+ * Atomically writes data to targetPath via a unique temporary file + rename with NTFS retry,
+ * owner-only POSIX modes (0o700 dirs, 0o600 files), and symlink defense.
  * @param {string} targetPath
  * @param {string|Buffer} data
- * @param {string} [encoding='utf8']
+ * @param {string|object} [encoding='utf8']
  */
 async function atomicWriteFile(targetPath, data, encoding = 'utf8') {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
-
-  await fs.promises.mkdir(dir, { recursive: true });
-  try {
-    await retryNtfsOperation(() => fs.promises.writeFile(tmpPath, data, encoding));
-    await retryNtfsOperation(() => fs.promises.rename(tmpPath, targetPath));
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        await retryNtfsOperation(() => fs.promises.unlink(tmpPath));
-      }
-    } catch {}
-  }
+  return safeAtomicWriteFile(targetPath, data, encoding);
 }
 
 /**
- * Synchronous atomic write via unique temporary file + rename with NTFS retry and cleanup.
+ * Synchronous atomic write via unique temporary file + rename with NTFS retry,
+ * owner-only POSIX modes (0o700 dirs, 0o600 files), and symlink defense.
  * @param {string} targetPath
  * @param {string|Buffer} data
- * @param {string} [encoding='utf8']
+ * @param {string|object} [encoding='utf8']
  */
 function atomicWriteFileSync(targetPath, data, encoding = 'utf8') {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
-
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  try {
-    retryNtfsOperationSync(() => fs.writeFileSync(tmpPath, data, encoding));
-    retryNtfsOperationSync(() => fs.renameSync(tmpPath, targetPath));
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        retryNtfsOperationSync(() => fs.unlinkSync(tmpPath));
-      }
-    } catch {}
-  }
+  return safeAtomicWriteFileSync(targetPath, data, encoding);
 }
 
 /**
- * Ensures standard mesh subdirectories exist
+ * Ensures standard mesh subdirectories exist with owner-only POSIX permissions (0o700)
  * @param {string} [meshDir]
  */
 function ensureMeshDirs(meshDir = getMeshDir()) {
@@ -316,8 +233,10 @@ function ensureMeshDirs(meshDir = getMeshDir()) {
   for (const d of dirs) {
     if (!fs.existsSync(d)) {
       try {
-        fs.mkdirSync(d, { recursive: true });
-      } catch {}
+        safeMkdirSync(d, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
   }
 }
@@ -333,27 +252,39 @@ function getInboxDir(agentName, meshDir = getMeshDir()) {
   const inboxBase = path.join(meshDir, 'inbox');
   const target = resolveSafePath(inboxBase, clean);
   if (!fs.existsSync(target)) {
-    fs.mkdirSync(target, { recursive: true });
+    safeMkdirSync(target, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+  } else {
+    assertNoSymlinkPathSync(target, meshDir);
   }
   return target;
 }
 
-async function mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, primaryInboxDir) {
+function shouldMirrorAntigravityWorkspace(options = {}) {
+  if (options && options.mirrorAntigravityWorkspace === true) return true;
+  const flag = String(process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE || '').trim().toLowerCase();
+  return flag === '1' || flag === 'true';
+}
+
+async function mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, primaryInboxDir, options = {}) {
   if (cleanRecipient.toLowerCase() !== 'antigravity') return;
+  if (!shouldMirrorAntigravityWorkspace(options)) return;
   try {
     const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
     if (workspaceInbox !== primaryInboxDir) {
-      await atomicWriteFile(path.join(workspaceInbox, finalFileName), serialized);
+      const targetPath = resolveSafePath(workspaceInbox, finalFileName);
+      await atomicWriteFile(targetPath, serialized, { baseDir: workspaceInbox });
     }
   } catch {}
 }
 
-function mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, primaryInboxDir) {
+function mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, primaryInboxDir, options = {}) {
   if (cleanRecipient.toLowerCase() !== 'antigravity') return;
+  if (!shouldMirrorAntigravityWorkspace(options)) return;
   try {
     const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
     if (workspaceInbox !== primaryInboxDir) {
-      atomicWriteFileSync(path.join(workspaceInbox, finalFileName), serialized);
+      const targetPath = resolveSafePath(workspaceInbox, finalFileName);
+      atomicWriteFileSync(targetPath, serialized, { baseDir: workspaceInbox });
     }
   } catch {}
 }
@@ -479,10 +410,39 @@ function getMeshCacheStats() {
   };
 }
 
+function validateEnvelopeFilenameFields(envelope) {
+  if (!envelope || typeof envelope !== 'object') {
+    throw new SecurityError('Invalid envelope: must be a non-null object');
+  }
+  const id = envelope.id;
+  if (typeof id !== 'string' || id.trim() === '' || id !== id.trim()) {
+    throw new SecurityError(`Invalid envelope id: "${id}" must be a non-empty trimmed string`);
+  }
+  if (CONTROL_CHARS_REGEX.test(id) || PATH_TRAVERSAL_REGEX.test(id)) {
+    throw new SecurityError(`Unsafe envelope id rejected: "${id}"`);
+  }
+  if (DOS_DEVICE_REGEX.test(id)) {
+    throw new SecurityError(`Reserved Windows DOS/Win32 device name rejected as envelope id: "${id}"`);
+  }
+  if (!SAFE_IDENTIFIER_REGEX.test(id)) {
+    throw new SecurityError(`Invalid envelope id "${id}": only alphanumeric, hyphen, and underscore characters are allowed`);
+  }
+  if (!Number.isInteger(envelope.epochMs) || envelope.epochMs < 0) {
+    throw new SecurityError(`Invalid envelope epochMs: "${envelope.epochMs}" must be a non-negative integer`);
+  }
+  return envelope;
+}
+
 function normalizeEnvelope(cleanRecipient, envelopeData) {
-  if (envelopeData instanceof MessageEnvelope) return envelopeData;
-  if (envelopeData && typeof envelopeData.toJSON === 'function') return envelopeData;
-  return MessageEnvelope.create({ ...envelopeData, recipient: cleanRecipient });
+  let envelope;
+  if (envelopeData instanceof MessageEnvelope) {
+    envelope = envelopeData;
+  } else if (envelopeData && typeof envelopeData.toJSON === 'function') {
+    envelope = envelopeData;
+  } else {
+    envelope = MessageEnvelope.create({ ...envelopeData, recipient: cleanRecipient });
+  }
+  return validateEnvelopeFilenameFields(envelope);
 }
 
 function buildEnvelopeFromParsed(parsed) {
@@ -537,11 +497,11 @@ async function writeMessage(recipient, envelopeData, options = {}) {
 
   const inboxDir = getInboxDir(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
-  const finalFilePath = path.join(inboxDir, finalFileName);
+  const finalFilePath = resolveSafePath(inboxDir, finalFileName);
   const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-  await atomicWriteFile(finalFilePath, serialized);
-  await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir);
+  await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir });
+  await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, options);
 
   invalidateInboxCache(inboxDir, finalFilePath);
   metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
@@ -567,11 +527,11 @@ function writeMessageSync(recipient, envelopeData, options = {}) {
 
   const inboxDir = getInboxDir(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
-  const finalFilePath = path.join(inboxDir, finalFileName);
+  const finalFilePath = resolveSafePath(inboxDir, finalFileName);
   const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-  atomicWriteFileSync(finalFilePath, serialized);
-  mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir);
+  atomicWriteFileSync(finalFilePath, serialized, { baseDir: meshDir });
+  mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir, options);
 
   invalidateInboxCache(inboxDir, finalFilePath);
   metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
@@ -613,17 +573,17 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
     const prepared = envelopesData.map((data, idx) => {
       const envelope = normalizeEnvelope(cleanRecipient, data);
       envelope.epochMs = (envelope.epochMs || now) + idx;
-      return envelope;
+      return validateEnvelopeFilenameFields(envelope);
     });
 
     for (let i = 0; i < prepared.length; i++) {
       const envelope = prepared[i];
       const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
-      const finalFilePath = path.join(inboxDir, finalFileName);
+      const finalFilePath = resolveSafePath(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-      await atomicWriteFile(finalFilePath, serialized);
-      await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir);
+      await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir });
+      await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, options);
       fileEnvelopeCache.delete(finalFilePath);
       metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
 
@@ -665,17 +625,17 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
     const prepared = envelopesData.map((data, idx) => {
       const envelope = normalizeEnvelope(cleanRecipient, data);
       envelope.epochMs = (envelope.epochMs || now) + idx;
-      return envelope;
+      return validateEnvelopeFilenameFields(envelope);
     });
 
     for (let i = 0; i < prepared.length; i++) {
       const envelope = prepared[i];
       const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
-      const finalFilePath = path.join(inboxDir, finalFileName);
+      const finalFilePath = resolveSafePath(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-      atomicWriteFileSync(finalFilePath, serialized);
-      mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir);
+      atomicWriteFileSync(finalFilePath, serialized, { baseDir: meshDir });
+      mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir, options);
       fileEnvelopeCache.delete(finalFilePath);
       metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
 
@@ -715,15 +675,17 @@ function updateDiscreteEnvelopeSync(agentName, msgId, updaterFn, options = {}) {
       if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
       const fullPath = path.join(inboxDir, f);
       try {
-        const raw = retryNtfsOperationSync(() => fs.readFileSync(fullPath, 'utf8'));
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
         const parsed = JSON.parse(raw);
         if (parsed && String(parsed.id) === targetId) {
           const updated = updaterFn(parsed);
-          atomicWriteFileSync(fullPath, JSON.stringify(updated, null, 2));
+          atomicWriteFileSync(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
           invalidateInboxCache(inboxDir, fullPath);
           return updated;
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
     return null;
   }, { meshDir });
@@ -845,10 +807,10 @@ function pruneExpiredInbox(inboxDir, dlqDir = null) {
   for (const f of files) {
     const filePath = path.join(inboxDir, f);
     try {
-      const msg = JSON.parse(retryNtfsOperationSync(() => fs.readFileSync(filePath, 'utf8')));
+      const msg = JSON.parse(retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8')));
       if (isEnvelopeExpired(msg, now)) {
         if (dlqDir) {
-          if (!fs.existsSync(dlqDir)) fs.mkdirSync(dlqDir, { recursive: true });
+          if (!fs.existsSync(dlqDir)) safeMkdirSync(dlqDir, { recursive: true, mode: DIR_MODE });
           msg.deadLetterReason = 'EXPIRED_TTL';
           atomicWriteFileSync(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2));
           metrics.recordDlqEnqueue('EXPIRED_TTL');
@@ -993,13 +955,13 @@ async function compactMailboxes(options = {}) {
           batch.map(async (f) => {
             const fullFilePath = path.join(fullDir, f);
             try {
-              const raw = await retryNtfsOperation(() => fs.promises.readFile(fullFilePath, 'utf8'));
+              const raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
               const msg = JSON.parse(raw);
               if (isEnvelopeExpired(msg, now)) {
                 if (!dryRun) {
-                  await fs.promises.mkdir(dlqDir, { recursive: true });
+                  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
                   msg.deadLetterReason = 'EXPIRED_TTL';
-                  await atomicWriteFile(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2));
+                  await atomicWriteFile(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2), { baseDir: meshDir });
                   metrics.recordDlqEnqueue('EXPIRED_TTL');
                   await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
                   invalidateInboxCache(fullDir, fullFilePath);
@@ -1065,8 +1027,9 @@ function readInboxSync(recipient, options = {}) {
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? 'desc' : 'asc');
 
   if (fs.existsSync(inboxDir)) {
+    assertNoSymlinkPathSync(inboxDir, meshDir);
     try {
-      const dirStat = fs.statSync(inboxDir);
+      const dirStat = fs.lstatSync(inboxDir);
       const dirCached = inboxDirCache.get(inboxDir);
       let cacheHandled = false;
 
@@ -1114,18 +1077,20 @@ function readInboxSync(recipient, options = {}) {
         for (const file of targetFiles) {
           const fullPath = path.join(inboxDir, file);
           try {
-            const fileStat = fs.statSync(fullPath);
+            assertNoSymlinkPathSync(fullPath, meshDir);
+            const fileStat = fs.lstatSync(fullPath);
             const cachedFile = fileEnvelopeCache.get(fullPath);
             if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
               loadedEnvelopes.push(cachedFile.envelope);
             } else {
-              const content = retryNtfsOperationSync(() => fs.readFileSync(fullPath, 'utf8'));
+              const content = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
               const parsed = JSON.parse(content);
               const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
               fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
               loadedEnvelopes.push(env);
             }
-          } catch {
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             continue;
           }
         }
@@ -1156,7 +1121,9 @@ function readInboxSync(recipient, options = {}) {
           envelopes.push(...loadedEnvelopes.map(cloneEnvelope));
         }
       }
-    } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
   }
 
   // If no discrete messages found, check legacy file (mesh/<recipient>.json)
@@ -1164,12 +1131,14 @@ function readInboxSync(recipient, options = {}) {
     const legacyFile = getInboxFile(cleanRecipient, meshDir);
     if (fs.existsSync(legacyFile)) {
       try {
-        const content = fs.readFileSync(legacyFile, 'utf8');
+        const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
         const parsed = JSON.parse(content);
         if (Array.isArray(parsed)) {
           return limit !== null ? parsed.slice(0, limit) : parsed;
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
   }
 
@@ -1216,6 +1185,48 @@ function readInbox(recipient, options = {}) {
   return makeThenableArray(syncArr);
 }
 
+const DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_TOMBSTONE_ENTRIES = 2000;
+
+function getTombstoneFilePath(agentName, meshDir = getMeshDir()) {
+  const clean = validateAgentName(agentName);
+  const tombstoneDir = path.join(meshDir, 'tombstones');
+  return resolveSafePath(tombstoneDir, `${clean}.json`);
+}
+
+function pruneTombstoneEntries(rawEntries, now = Date.now(), ttlMs = DEFAULT_TOMBSTONE_TTL_MS, maxEntries = MAX_TOMBSTONE_ENTRIES) {
+  const effectiveTtl = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const effectiveMax = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_TOMBSTONE_ENTRIES;
+  const kept = [];
+  let prunedCount = 0;
+
+  if (rawEntries && typeof rawEntries === 'object' && !Array.isArray(rawEntries)) {
+    for (const [id, ts] of Object.entries(rawEntries)) {
+      if (typeof id !== 'string' || !id.trim()) {
+        prunedCount++;
+        continue;
+      }
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || (now - ts) > effectiveTtl) {
+        prunedCount++;
+        continue;
+      }
+      kept.push([id, ts]);
+    }
+  }
+
+  if (kept.length > effectiveMax) {
+    kept.sort((a, b) => b[1] - a[1]);
+    prunedCount += kept.length - effectiveMax;
+    kept.length = effectiveMax;
+  }
+
+  const cleaned = Object.create(null);
+  for (const [id, ts] of kept) {
+    cleaned[id] = ts;
+  }
+  return { cleaned, prunedCount };
+}
+
 /**
  * Truly asynchronous variant of readInbox using fs.promises and async NTFS retry
  * (never blocks the event loop with synchronous I/O or Atomics.wait).
@@ -1232,7 +1243,8 @@ async function readInboxAsync(recipient, options = {}) {
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? 'desc' : 'asc');
 
   try {
-    const dirStat = await fs.promises.stat(inboxDir);
+    await assertNoSymlinkPath(inboxDir, meshDir);
+    const dirStat = await fs.promises.lstat(inboxDir);
     const dirCached = inboxDirCache.get(inboxDir);
     let cacheHandled = false;
 
@@ -1280,18 +1292,20 @@ async function readInboxAsync(recipient, options = {}) {
       for (const file of targetFiles) {
         const fullPath = path.join(inboxDir, file);
         try {
-          const fileStat = await fs.promises.stat(fullPath);
+          await assertNoSymlinkPath(fullPath, meshDir);
+          const fileStat = await fs.promises.lstat(fullPath);
           const cachedFile = fileEnvelopeCache.get(fullPath);
           if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
             loadedEnvelopes.push(cachedFile.envelope);
           } else {
-            const content = await retryNtfsOperation(() => fs.promises.readFile(fullPath, 'utf8'));
+            const content = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
             const parsed = JSON.parse(content);
             const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
             fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
             loadedEnvelopes.push(env);
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
           continue;
         }
       }
@@ -1322,24 +1336,232 @@ async function readInboxAsync(recipient, options = {}) {
         envelopes.push(...loadedEnvelopes.map(cloneEnvelope));
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   if (envelopes.length === 0) {
     const legacyFile = getInboxFile(cleanRecipient, meshDir);
     try {
-      const content = await fs.promises.readFile(legacyFile, 'utf8');
+      const content = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
       const parsed = JSON.parse(content);
       if (Array.isArray(parsed)) {
         return limit !== null ? parsed.slice(0, limit) : parsed;
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
   return envelopes;
 }
 
 /**
- * Acknowledges a discrete message by moving it to archive or unlinking
+ * Records a bounded acknowledgement tombstone for an agent's message ID.
+ * @param {string} agentName
+ * @param {string} messageId
+ * @param {object} [options]
+ * @returns {Promise<boolean>}
+ */
+async function recordAckTombstone(agentName, messageId, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const targetId = messageId.trim();
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  return await withLock(`tombstones_${cleanRecipient}`, async () => {
+    let existing = {};
+    if (fs.existsSync(tombstonePath)) {
+      try {
+        const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed;
+        }
+      } catch {}
+    }
+
+    const { cleaned } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    cleaned[targetId] = now;
+    const bounded = pruneTombstoneEntries(cleaned, now, ttlMs, maxEntries).cleaned;
+    await atomicWriteFile(tombstonePath, JSON.stringify(bounded, null, 2));
+    return true;
+  }, { meshDir });
+}
+
+/**
+ * Reads active (non-expired) acknowledgement tombstones for an agent.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Promise<Set<string>>}
+ */
+async function readAckTombstones(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) return new Set();
+  try {
+    const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+    const parsed = JSON.parse(raw);
+    const { cleaned } = pruneTombstoneEntries(parsed, now, ttlMs, maxEntries);
+    return new Set(Object.keys(cleaned));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Synchronous variant of readAckTombstones.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Set<string>}
+ */
+function readAckTombstonesSync(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) return new Set();
+  try {
+    const raw = retryNtfsOperationSync(() => fs.readFileSync(tombstonePath, 'utf8'));
+    const parsed = JSON.parse(raw);
+    const { cleaned } = pruneTombstoneEntries(parsed, now, ttlMs, maxEntries);
+    return new Set(Object.keys(cleaned));
+  } catch {
+    return new Set();
+  }
+}
+
+async function isMessageTombstoned(agentName, messageId, options = {}) {
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const set = await readAckTombstones(agentName, options);
+  return set.has(messageId.trim());
+}
+
+function isMessageTombstonedSync(agentName, messageId, options = {}) {
+  if (typeof messageId !== 'string' || !messageId.trim()) return false;
+  const set = readAckTombstonesSync(agentName, options);
+  return set.has(messageId.trim());
+}
+
+/**
+ * Prunes expired or excess tombstone entries on disk for an agent without touching active inbox locks.
+ * @param {string} agentName
+ * @param {object} [options]
+ * @returns {Promise<{ prunedCount: number, remainingCount: number }>}
+ */
+async function pruneAckTombstones(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) {
+    return { prunedCount: 0, remainingCount: 0 };
+  }
+
+  return await withLock(`tombstones_${cleanRecipient}`, async () => {
+    let existing = {};
+    try {
+      const raw = await retryNtfsOperation(() => fs.promises.readFile(tombstonePath, 'utf8'));
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      return { prunedCount: 0, remainingCount: 0 };
+    }
+
+    const { cleaned, prunedCount } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    const remainingCount = Object.keys(cleaned).length;
+    if (prunedCount > 0) {
+      await atomicWriteFile(tombstonePath, JSON.stringify(cleaned, null, 2));
+    }
+    return { prunedCount, remainingCount };
+  }, { meshDir });
+}
+
+function pruneAckTombstonesSync(agentName, options = {}) {
+  const cleanRecipient = validateAgentName(agentName);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const now = Number.isFinite(options && options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options && options.ttlMs) ? options.ttlMs : DEFAULT_TOMBSTONE_TTL_MS;
+  const maxEntries = Number.isFinite(options && options.maxEntries) ? options.maxEntries : MAX_TOMBSTONE_ENTRIES;
+  const tombstonePath = getTombstoneFilePath(cleanRecipient, meshDir);
+
+  if (!fs.existsSync(tombstonePath)) {
+    return { prunedCount: 0, remainingCount: 0 };
+  }
+
+  return withLockSync(`tombstones_${cleanRecipient}`, () => {
+    let existing = {};
+    try {
+      const raw = retryNtfsOperationSync(() => fs.readFileSync(tombstonePath, 'utf8'));
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      return { prunedCount: 0, remainingCount: 0 };
+    }
+
+    const { cleaned, prunedCount } = pruneTombstoneEntries(existing, now, ttlMs, maxEntries);
+    const remainingCount = Object.keys(cleaned).length;
+    if (prunedCount > 0) {
+      atomicWriteFileSync(tombstonePath, JSON.stringify(cleaned, null, 2));
+    }
+    return { prunedCount, remainingCount };
+  }, { meshDir });
+}
+
+async function removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, primaryInboxDir) {
+  if (cleanRecipient.toLowerCase() !== 'antigravity') return;
+  try {
+    const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
+    if (workspaceInbox === path.resolve(primaryInboxDir) || !fs.existsSync(workspaceInbox)) return;
+
+    const exactPath = path.join(workspaceInbox, targetFile);
+    if (fs.existsSync(exactPath)) {
+      await retryNtfsOperation(async () => {
+        if (fs.existsSync(exactPath)) {
+          await fs.promises.unlink(exactPath);
+        }
+      });
+    }
+
+    const mirrorFiles = await retryNtfsOperation(() => fs.promises.readdir(workspaceInbox));
+    for (const f of mirrorFiles) {
+      if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
+      if (!/^\d+_/.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (f.slice(sepIdx + 1, -5) === targetId) {
+        const candidatePath = path.join(workspaceInbox, f);
+        await retryNtfsOperation(async () => {
+          if (fs.existsSync(candidatePath)) {
+            await fs.promises.unlink(candidatePath);
+          }
+        });
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Acknowledges a discrete message by moving it to archive or unlinking,
+ * recording a bounded acknowledgement tombstone, and cleaning mirrored Antigravity copies.
  * @param {string} agentName 
  * @param {string} messageId 
  * @param {object} options { unlink: boolean }
@@ -1373,24 +1595,30 @@ async function ackMessage(agentName, messageId, options = {}) {
       }
     });
     invalidateInboxCache(inboxDir, srcPath);
+    await recordAckTombstone(cleanRecipient, targetId, { meshDir, ttlMs: options.tombstoneTtlMs });
+    await removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, inboxDir);
     return true;
   }
 
   // Move to archive/<date>/<agentName>/<targetFile>
   const today = new Date().toISOString().slice(0, 10);
   const archiveDir = path.join(meshDir, 'archive', today, cleanRecipient);
-  await fs.promises.mkdir(archiveDir, { recursive: true });
-  const destPath = path.join(archiveDir, targetFile);
+  await safeMkdir(archiveDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+  const destPath = resolveSafePath(archiveDir, targetFile);
 
-  await retryNtfsOperation(() => fs.promises.rename(srcPath, destPath));
+  await retryNtfsOperation(() => safeRename(srcPath, destPath, { baseDir: meshDir }));
 
   invalidateInboxCache(inboxDir, srcPath);
+  await recordAckTombstone(cleanRecipient, targetId, { meshDir, ttlMs: options.tombstoneTtlMs });
+  await removeMirroredAntigravityCopy(cleanRecipient, targetFile, targetId, inboxDir);
   return true;
 }
 
 // ============================================================================
 // Deadlock-Free Compare-And-Swap (CAS) Directory Advisory Locking
 // ============================================================================
+
+const RECLAIM_GUARD_TTL_MS = 2000;
 
 function normalizeLockArgs(ttlMsOrOpts, options) {
   let ttlMs = 3000;
@@ -1406,27 +1634,49 @@ function normalizeLockArgs(ttlMsOrOpts, options) {
   return { ttlMs, timeoutMs, meshDir };
 }
 
+function parseLockMetadata(metaRaw) {
+  if (typeof metaRaw !== 'string' || metaRaw.trim() === '') {
+    return null;
+  }
+  try {
+    const meta = JSON.parse(metaRaw);
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      return null;
+    }
+    if (!Number.isFinite(meta.createdAt)) {
+      return null;
+    }
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
 function evaluateLockStale(metaRaw, dirStat, ttlMs) {
   if (metaRaw !== null) {
-    const meta = JSON.parse(metaRaw);
-    const age = Date.now() - meta.createdAt;
-    const effectiveTtl = meta.ttlMs || ttlMs;
-    if (age > effectiveTtl) {
-      return true;
-    }
-    if (meta.ownerPid && meta.ownerPid !== process.pid) {
-      try {
-        process.kill(meta.ownerPid, 0);
-      } catch (killErr) {
-        if (killErr.code === 'ESRCH') {
-          return true;
+    const meta = parseLockMetadata(metaRaw);
+    if (meta !== null) {
+      const age = Date.now() - meta.createdAt;
+      const effectiveTtl = meta.ttlMs || ttlMs;
+      if (age > effectiveTtl) {
+        return true;
+      }
+      if (meta.ownerPid && meta.ownerPid !== process.pid) {
+        try {
+          process.kill(meta.ownerPid, 0);
+        } catch (killErr) {
+          if (killErr.code === 'ESRCH') {
+            return true;
+          }
         }
       }
+      return false;
     }
-    return false;
+    // Corrupt, empty, or malformed metadata.json falls through to bounded directory-age grace window
   }
 
-  // Empty or broken lock dir lacking metadata.json: fixed short grace window
+  if (!dirStat) return false;
+  // Empty, missing, or corrupt lock metadata: fixed short grace window
   const graceMs = Math.min(1000, Math.max(250, ttlMs));
   const dirAge = Date.now() - (dirStat.mtimeMs || dirStat.birthtimeMs || 0);
   return dirAge > graceMs;
@@ -1442,6 +1692,154 @@ function createLockMetadata(cleanName, ttlMs, token) {
   }, null, 2);
 }
 
+async function cleanupLockDirAsync(targetDir) {
+  try {
+    const entries = await fs.promises.readdir(targetDir);
+    for (const entry of entries) {
+      try {
+        await retryNtfsOperation(() => fs.promises.unlink(path.join(targetDir, entry)));
+      } catch {}
+    }
+  } catch {}
+  try {
+    await retryNtfsOperation(() => fs.promises.rmdir(targetDir));
+  } catch {}
+}
+
+function cleanupLockDirSync(targetDir) {
+  try {
+    const entries = fs.readdirSync(targetDir);
+    for (const entry of entries) {
+      try {
+        retryNtfsOperationSync(() => fs.unlinkSync(path.join(targetDir, entry)));
+      } catch {}
+    }
+  } catch {}
+  try {
+    retryNtfsOperationSync(() => fs.rmdirSync(targetDir));
+  } catch {}
+}
+
+async function tryAcquireReclaimGuardAsync(lockDir, meshDir) {
+  const guardDir = `${lockDir}.reclaim`;
+  try {
+    await safeMkdir(guardDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
+    return guardDir;
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') return null;
+    // Evict crashed/expired reclaim guard after bounded TTL
+    try {
+      const st = await fs.promises.lstat(guardDir);
+      const age = Date.now() - (st.mtimeMs || st.birthtimeMs || 0);
+      if (age > RECLAIM_GUARD_TTL_MS) {
+        const expiredGuard = `${guardDir}.expired.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+        await fs.promises.rename(guardDir, expiredGuard);
+        await cleanupLockDirAsync(expiredGuard);
+        try {
+          await safeMkdir(guardDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
+          return guardDir;
+        } catch {
+          return null;
+        }
+      }
+    } catch {}
+    return null;
+  }
+}
+
+async function releaseReclaimGuardAsync(guardDir) {
+  if (!guardDir) return;
+  try {
+    await retryNtfsOperation(() => fs.promises.rmdir(guardDir), 3);
+  } catch {}
+}
+
+function tryAcquireReclaimGuardSync(lockDir, meshDir) {
+  const guardDir = `${lockDir}.reclaim`;
+  try {
+    safeMkdirSync(guardDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
+    return guardDir;
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') return null;
+    try {
+      const st = fs.lstatSync(guardDir);
+      const age = Date.now() - (st.mtimeMs || st.birthtimeMs || 0);
+      if (age > RECLAIM_GUARD_TTL_MS) {
+        const expiredGuard = `${guardDir}.expired.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+        fs.renameSync(guardDir, expiredGuard);
+        cleanupLockDirSync(expiredGuard);
+        try {
+          safeMkdirSync(guardDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
+          return guardDir;
+        } catch {
+          return null;
+        }
+      }
+    } catch {}
+    return null;
+  }
+}
+
+function releaseReclaimGuardSync(guardDir) {
+  if (!guardDir) return;
+  try {
+    retryNtfsOperationSync(() => fs.rmdirSync(guardDir), 3);
+  } catch {}
+}
+
+async function inspectLockStateAsync(lockDir, metaFile, meshDir) {
+  const dirStat = await fs.promises.lstat(lockDir);
+  if (dirStat.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected at lock directory: "${lockDir}"`);
+  }
+  let metaRaw = null;
+  try {
+    metaRaw = await safeReadFile(metaFile, 'utf8', { baseDir: meshDir });
+  } catch (readErr) {
+    if (readErr instanceof SecurityError) throw readErr;
+    if (!readErr || readErr.code !== 'ENOENT') throw readErr;
+  }
+  const parsedMeta = metaRaw !== null ? parseLockMetadata(metaRaw) : null;
+  return {
+    dirStat,
+    metaRaw,
+    token: parsedMeta && typeof parsedMeta.token === 'string' ? parsedMeta.token : null,
+    corruptOrMissing: parsedMeta === null
+  };
+}
+
+function inspectLockStateSync(lockDir, metaFile, meshDir) {
+  const dirStat = fs.lstatSync(lockDir);
+  if (dirStat.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected at lock directory: "${lockDir}"`);
+  }
+  let metaRaw = null;
+  try {
+    metaRaw = safeReadFileSync(metaFile, 'utf8', { baseDir: meshDir });
+  } catch (readErr) {
+    if (readErr instanceof SecurityError) throw readErr;
+    if (!readErr || readErr.code !== 'ENOENT') throw readErr;
+  }
+  const parsedMeta = metaRaw !== null ? parseLockMetadata(metaRaw) : null;
+  return {
+    dirStat,
+    metaRaw,
+    token: parsedMeta && typeof parsedMeta.token === 'string' ? parsedMeta.token : null,
+    corruptOrMissing: parsedMeta === null
+  };
+}
+
+function lockIdentityMatches(observed, current) {
+  if (!observed || !current) return false;
+  if (observed.dirStat && current.dirStat && observed.dirStat.ino && current.dirStat.ino) {
+    if (observed.dirStat.ino !== current.dirStat.ino) return false;
+  }
+  if (observed.corruptOrMissing) {
+    return current.corruptOrMissing;
+  }
+  return current.token === observed.token;
+}
+
 /**
  * Deadlock-Free Compare-And-Swap (CAS) Directory Advisory Locking
  * @param {string} resourceName 
@@ -1451,24 +1849,26 @@ function createLockMetadata(cleanName, ttlMs, token) {
  */
 async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
-  const cleanName = sanitizeAgentName(resourceName);
+  const cleanName = validateAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
-  await fs.promises.mkdir(locksDir, { recursive: true });
+  await safeMkdir(locksDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
 
-  const lockDir = path.join(locksDir, `${cleanName}.lock`);
+  const lockDir = resolveSafePath(locksDir, `${cleanName}.lock`);
   const metaFile = path.join(lockDir, 'metadata.json');
   const startTime = Date.now();
   const token = crypto.randomUUID();
-  let cachedMeta = null;
-  let lastMetaCheckMs = 0;
 
   while (Date.now() - startTime < timeoutMs) {
     try {
-      await fs.promises.mkdir(lockDir);
+      await safeMkdir(lockDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
       try {
-        await fs.promises.writeFile(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
+        await safeAtomicWriteFile(metaFile, createLockMetadata(cleanName, ttlMs, token), {
+          encoding: 'utf8',
+          mode: FILE_MODE,
+          baseDir: meshDir
+        });
       } catch (writeErr) {
-        try { await fs.promises.rmdir(lockDir); } catch {}
+        await cleanupLockDirAsync(lockDir);
         throw writeErr;
       }
 
@@ -1479,52 +1879,39 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
         ownerPid: process.pid
       };
     } catch (err) {
+      if (err instanceof SecurityError) {
+        throw err;
+      }
       if (err.code !== 'EEXIST') {
         throw err;
       }
 
+      let observed = null;
       let isStale = false;
-      const now = Date.now();
       try {
-        if (cachedMeta && (now - lastMetaCheckMs < 100)) {
-          const age = now - cachedMeta.createdAt;
-          const effectiveTtl = cachedMeta.ttlMs || ttlMs;
-          if (age > effectiveTtl) {
-            isStale = true;
-          } else if (cachedMeta.ownerPid && cachedMeta.ownerPid !== process.pid) {
-            try {
-              process.kill(cachedMeta.ownerPid, 0);
-            } catch (killErr) {
-              if (killErr.code === 'ESRCH') isStale = true;
-            }
-          }
-        } else {
-          let metaRaw = null;
-          try {
-            metaRaw = await fs.promises.readFile(metaFile, 'utf8');
-            lastMetaCheckMs = now;
-            try { cachedMeta = JSON.parse(metaRaw); } catch { cachedMeta = null; }
-          } catch (readErr) {
-            if (readErr.code !== 'ENOENT') throw readErr;
-            cachedMeta = null;
-          }
-          const dirStat = metaRaw === null ? await fs.promises.stat(lockDir) : null;
-          isStale = evaluateLockStale(metaRaw, dirStat, ttlMs);
-        }
-      } catch {
-        cachedMeta = null;
+        observed = await inspectLockStateAsync(lockDir, metaFile, meshDir);
+        isStale = evaluateLockStale(observed.metaRaw, observed.dirStat, ttlMs);
+      } catch (inspectErr) {
+        if (inspectErr instanceof SecurityError) throw inspectErr;
       }
 
-      if (isStale) {
-        cachedMeta = null;
-        lastMetaCheckMs = 0;
-        const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
-        try {
-          await fs.promises.rename(lockDir, stalePurgeDir);
-          try { await fs.promises.unlink(path.join(stalePurgeDir, 'metadata.json')); } catch {}
-          try { await fs.promises.rmdir(stalePurgeDir); } catch {}
-        } catch {}
-        continue;
+      if (isStale && observed) {
+        const guardDir = await tryAcquireReclaimGuardAsync(lockDir, meshDir);
+        if (guardDir) {
+          try {
+            const current = await inspectLockStateAsync(lockDir, metaFile, meshDir);
+            if (lockIdentityMatches(observed, current) && evaluateLockStale(current.metaRaw, current.dirStat, ttlMs)) {
+              const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+              await safeRename(lockDir, stalePurgeDir, { baseDir: meshDir });
+              await cleanupLockDirAsync(stalePurgeDir);
+            }
+          } catch (reclaimErr) {
+            if (reclaimErr instanceof SecurityError) throw reclaimErr;
+          } finally {
+            await releaseReclaimGuardAsync(guardDir);
+          }
+          continue;
+        }
       }
 
       const jitter = Math.floor(Math.random() * 25) + 15;
@@ -1535,64 +1922,62 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
   throw new LockTimeoutError(`Lock acquisition timed out after ${timeoutMs}ms for resource "${resourceName}"`);
 }
 
-async function verifyLockOwnershipAsync(metaFile, lockDir, token) {
-  if (!token) return true;
+async function verifyLockOwnershipAsync(metaFile, lockDir, token, baseDir = null) {
+  if (!token || typeof token !== 'string') return false;
   try {
-    const raw = await fs.promises.readFile(metaFile, 'utf8');
+    const raw = await safeReadFile(metaFile, 'utf8', { baseDir });
     const meta = JSON.parse(raw);
-    return !meta.token || meta.token === token;
-  } catch (readErr) {
-    if (readErr.code === 'ENOENT') {
-      try {
-        await fs.promises.access(lockDir);
-        return true;
-      } catch {
-        return false;
-      }
+    if (!meta || typeof meta !== 'object' || typeof meta.token !== 'string' || !meta.token) {
+      return false;
     }
+    return meta.token === token;
+  } catch {
     return false;
   }
 }
 
 /**
- * Releases a CAS advisory lock safely by verifying ownership and atomically renaming
- * the lock directory before unlinking its metadata.
+ * Releases a CAS advisory lock safely by acquiring the per-resource reclaim guard,
+ * verifying ownership fail-closed, and atomically renaming the lock directory before cleanup.
  * @param {object} lockHandle 
  */
 async function releaseLock(lockHandle) {
-  if (!lockHandle || !lockHandle.lockDir) return;
+  if (!lockHandle || !lockHandle.lockDir || !lockHandle.token) return;
   const { lockDir, token } = lockHandle;
   const metaFile = path.join(lockDir, 'metadata.json');
+  const baseDir = path.dirname(path.dirname(lockDir));
+
+  let guardDir = null;
+  const guardDeadline = Date.now() + 500;
+  while (Date.now() < guardDeadline) {
+    guardDir = await tryAcquireReclaimGuardAsync(lockDir, baseDir);
+    if (guardDir) break;
+    if (!fs.existsSync(lockDir)) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  if (!guardDir) return;
 
   try {
-    const owned = await verifyLockOwnershipAsync(metaFile, lockDir, token);
+    const owned = await verifyLockOwnershipAsync(metaFile, lockDir, token, baseDir);
     if (!owned) return;
 
     const releasingDir = `${lockDir}.releasing.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
     try {
-      await retryNtfsOperation(() => fs.promises.rename(lockDir, releasingDir), 3);
-      try {
-        await retryNtfsOperation(() => fs.promises.unlink(path.join(releasingDir, 'metadata.json')));
-      } catch {}
-      try {
-        await retryNtfsOperation(() => fs.promises.rmdir(releasingDir));
-      } catch {}
+      await retryNtfsOperation(() => safeRename(lockDir, releasingDir, { baseDir }), 3);
+      await cleanupLockDirAsync(releasingDir);
       return;
     } catch (renameErr) {
       if (renameErr && renameErr.code === 'ENOENT') return;
       // On Windows NTFS, concurrent contenders reading metadata.json can block dir rename with EPERM/EACCES/EBUSY.
       // Re-verify ownership token strictly before falling back to unlink+rmdir.
-      const stillOwned = await verifyLockOwnershipAsync(metaFile, lockDir, token);
+      const stillOwned = await verifyLockOwnershipAsync(metaFile, lockDir, token, baseDir);
       if (!stillOwned) return;
-      try {
-        await retryNtfsOperation(() => fs.promises.unlink(metaFile));
-      } catch {}
-      try {
-        await retryNtfsOperation(() => fs.promises.rmdir(lockDir));
-      } catch {}
+      await cleanupLockDirAsync(lockDir);
     }
   } catch {
     // Lock already removed, stolen, or released
+  } finally {
+    await releaseReclaimGuardAsync(guardDir);
   }
 }
 
@@ -1601,24 +1986,32 @@ async function releaseLock(lockHandle) {
  */
 function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
-  const cleanName = sanitizeAgentName(resourceName);
+  const cleanName = validateAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
   if (!fs.existsSync(locksDir)) {
-    try { fs.mkdirSync(locksDir, { recursive: true }); } catch {}
+    try {
+      safeMkdirSync(locksDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
-  const lockDir = path.join(locksDir, `${cleanName}.lock`);
+  const lockDir = resolveSafePath(locksDir, `${cleanName}.lock`);
   const metaFile = path.join(lockDir, 'metadata.json');
   const startTime = Date.now();
   const token = crypto.randomUUID();
 
   while (Date.now() - startTime < timeoutMs) {
     try {
-      fs.mkdirSync(lockDir);
+      safeMkdirSync(lockDir, { recursive: false, mode: DIR_MODE, baseDir: meshDir });
       try {
-        fs.writeFileSync(metaFile, createLockMetadata(cleanName, ttlMs, token), 'utf8');
+        safeAtomicWriteFileSync(metaFile, createLockMetadata(cleanName, ttlMs, token), {
+          encoding: 'utf8',
+          mode: FILE_MODE,
+          baseDir: meshDir
+        });
       } catch (writeErr) {
-        try { fs.rmdirSync(lockDir); } catch {}
+        cleanupLockDirSync(lockDir);
         throw writeErr;
       }
       return {
@@ -1628,27 +2021,35 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
         ownerPid: process.pid
       };
     } catch (err) {
+      if (err instanceof SecurityError) throw err;
       if (err.code !== 'EEXIST') throw err;
 
+      let observed = null;
       let isStale = false;
       try {
-        let metaRaw = null;
-        if (fs.existsSync(metaFile)) {
-          metaRaw = fs.readFileSync(metaFile, 'utf8');
-        }
-        const dirStat = metaRaw === null ? fs.statSync(lockDir) : null;
-        isStale = evaluateLockStale(metaRaw, dirStat, ttlMs);
-      } catch {}
+        observed = inspectLockStateSync(lockDir, metaFile, meshDir);
+        isStale = evaluateLockStale(observed.metaRaw, observed.dirStat, ttlMs);
+      } catch (inspectErr) {
+        if (inspectErr instanceof SecurityError) throw inspectErr;
+      }
 
-      if (isStale) {
-        const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
-        try {
-          fs.renameSync(lockDir, stalePurgeDir);
-          const purgeMeta = path.join(stalePurgeDir, 'metadata.json');
-          if (fs.existsSync(purgeMeta)) fs.unlinkSync(purgeMeta);
-          fs.rmdirSync(stalePurgeDir);
-        } catch {}
-        continue;
+      if (isStale && observed) {
+        const guardDir = tryAcquireReclaimGuardSync(lockDir, meshDir);
+        if (guardDir) {
+          try {
+            const current = inspectLockStateSync(lockDir, metaFile, meshDir);
+            if (lockIdentityMatches(observed, current) && evaluateLockStale(current.metaRaw, current.dirStat, ttlMs)) {
+              const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+              safeRenameSync(lockDir, stalePurgeDir, { baseDir: meshDir });
+              cleanupLockDirSync(stalePurgeDir);
+            }
+          } catch (reclaimErr) {
+            if (reclaimErr instanceof SecurityError) throw reclaimErr;
+          } finally {
+            releaseReclaimGuardSync(guardDir);
+          }
+          continue;
+        }
       }
 
       const jitter = Math.floor(Math.random() * 25) + 15;
@@ -1659,15 +2060,15 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
   throw new LockTimeoutError(`Sync lock acquisition timed out after ${timeoutMs}ms for resource "${resourceName}"`);
 }
 
-function verifyLockOwnershipSync(metaFile, lockDir, token) {
-  if (!token) return true;
-  if (!fs.existsSync(metaFile)) {
-    return fs.existsSync(lockDir);
-  }
+function verifyLockOwnershipSync(metaFile, lockDir, token, baseDir = null) {
+  if (!token || typeof token !== 'string') return false;
   try {
-    const raw = fs.readFileSync(metaFile, 'utf8');
+    const raw = safeReadFileSync(metaFile, 'utf8', { baseDir });
     const meta = JSON.parse(raw);
-    return !meta.token || meta.token === token;
+    if (!meta || typeof meta !== 'object' || typeof meta.token !== 'string' || !meta.token) {
+      return false;
+    }
+    return meta.token === token;
   } catch {
     return false;
   }
@@ -1677,40 +2078,41 @@ function verifyLockOwnershipSync(metaFile, lockDir, token) {
  * Synchronous variant of releaseLock
  */
 function releaseLockSync(lockHandle) {
-  if (!lockHandle || !lockHandle.lockDir) return;
+  if (!lockHandle || !lockHandle.lockDir || !lockHandle.token) return;
   const { lockDir, token } = lockHandle;
   if (!fs.existsSync(lockDir)) return;
 
   const metaFile = path.join(lockDir, 'metadata.json');
+  const baseDir = path.dirname(path.dirname(lockDir));
+
+  let guardDir = null;
+  const guardDeadline = Date.now() + 500;
+  while (Date.now() < guardDeadline) {
+    guardDir = tryAcquireReclaimGuardSync(lockDir, baseDir);
+    if (guardDir) break;
+    if (!fs.existsSync(lockDir)) return;
+    sleepSyncSafe(10);
+  }
+  if (!guardDir) return;
+
   try {
-    if (!verifyLockOwnershipSync(metaFile, lockDir, token)) return;
+    if (!verifyLockOwnershipSync(metaFile, lockDir, token, baseDir)) return;
 
     const releasingDir = `${lockDir}.releasing.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
     try {
-      retryNtfsOperationSync(() => fs.renameSync(lockDir, releasingDir), 3);
-      try {
-        const relMeta = path.join(releasingDir, 'metadata.json');
-        if (fs.existsSync(relMeta)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(relMeta));
-        }
-      } catch {}
-      try {
-        retryNtfsOperationSync(() => fs.rmdirSync(releasingDir));
-      } catch {}
+      retryNtfsOperationSync(() => safeRenameSync(lockDir, releasingDir, { baseDir }), 3);
+      cleanupLockDirSync(releasingDir);
       return;
     } catch (renameErr) {
       if (renameErr && renameErr.code === 'ENOENT') return;
-      if (!verifyLockOwnershipSync(metaFile, lockDir, token)) return;
-      try {
-        if (fs.existsSync(metaFile)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(metaFile));
-        }
-      } catch {}
-      try {
-        retryNtfsOperationSync(() => fs.rmdirSync(lockDir));
-      } catch {}
+      if (!verifyLockOwnershipSync(metaFile, lockDir, token, baseDir)) return;
+      cleanupLockDirSync(lockDir);
     }
-  } catch {}
+  } catch {
+    // Lock already removed, stolen, or released
+  } finally {
+    releaseReclaimGuardSync(guardDir);
+  }
 }
 
 /**
@@ -2011,7 +2413,7 @@ function getChannelFile(channelName, meshDir = getMeshDir()) {
   const clean = sanitizeName((channelName || '').replace(/^#/, ''));
   const channelsDir = path.join(meshDir, 'channels');
   if (!fs.existsSync(channelsDir)) {
-    try { fs.mkdirSync(channelsDir, { recursive: true }); } catch {}
+    try { safeMkdirSync(channelsDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }); } catch {}
   }
   const resolvedDir = path.resolve(channelsDir);
   return path.join(resolvedDir, `${clean}.json`);
@@ -2073,12 +2475,13 @@ function sendChannelMessage(channelName, from, message) {
   const normChannel = '#' + (channelName || 'general').replace(/^#/, '');
   const clean = sanitizeName(normChannel.replace(/^#/, ''));
   const file = getChannelFile(clean);
+  const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
 
-  return withLockSync(`channel_${clean}`, () => {
+  return withLockSync(lockKey, () => {
     let history = [];
     if (fs.existsSync(file)) {
       try {
-        const raw = retryNtfsOperationSync(() => fs.readFileSync(file, 'utf8'));
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8'));
         history = JSON.parse(raw);
         if (!Array.isArray(history)) history = [];
       } catch {
@@ -2138,7 +2541,7 @@ function readChannel(channelName) {
   const file = getChannelFile(clean);
   if (!fs.existsSync(file)) return [];
   try {
-    const raw = retryNtfsOperationSync(() => fs.readFileSync(file, 'utf8'));
+    const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8'));
     const list = JSON.parse(raw);
     return Array.isArray(list) ? list : [];
   } catch {
@@ -2163,8 +2566,9 @@ function clearChannel(channelName) {
   const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
   const file = getChannelFile(clean);
   if (!fs.existsSync(file)) return true;
+  const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
 
-  return withLockSync(`channel_${clean}`, () => {
+  return withLockSync(lockKey, () => {
     try {
       retryNtfsOperationSync(() => fs.unlinkSync(file));
       return true;
@@ -2253,7 +2657,7 @@ class HeartbeatRegistry {
     this.meshDir = meshDir || getMeshDir();
     this.heartbeatDir = path.join(this.meshDir, 'heartbeats');
     if (!fs.existsSync(this.heartbeatDir)) {
-      try { fs.mkdirSync(this.heartbeatDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.heartbeatDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch {}
     }
   }
 
@@ -2379,7 +2783,7 @@ class HandoffCoordinator {
     this.meshDir = meshDir || getMeshDir();
     this.handoffsDir = path.join(this.meshDir, 'handoffs');
     if (!fs.existsSync(this.handoffsDir)) {
-      try { fs.mkdirSync(this.handoffsDir, { recursive: true }); } catch {}
+      try { safeMkdirSync(this.handoffsDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch {}
     }
     this.activeHandoffs = new Map();
   }
@@ -2404,19 +2808,21 @@ class HandoffCoordinator {
     try {
       const handoffPath = resolveSafePath(this.handoffsDir, `${cleanId}.json`);
       if (fs.existsSync(handoffPath)) {
-        const raw = retryNtfsOperationSync(() => fs.readFileSync(handoffPath, 'utf8'));
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(handoffPath, 'utf8', { baseDir: this.meshDir }));
         const parsed = JSON.parse(raw);
         this._trackHandoff(cleanId, parsed);
         return parsed;
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
     return null;
   }
 
   async _writeHandoffAsync(cleanId, record) {
     this._trackHandoff(cleanId, record);
     const handoffPath = resolveSafePath(this.handoffsDir, `${cleanId}.json`);
-    await atomicWriteFile(handoffPath, JSON.stringify(record, null, 2));
+    await atomicWriteFile(handoffPath, JSON.stringify(record, null, 2), { baseDir: this.meshDir });
   }
 
   async initiateHandoff(senderOrOptions, recipientArg, taskIdArg, contextArg = {}, timeoutMsArg = 5000) {
@@ -2479,7 +2885,7 @@ class HandoffCoordinator {
 
   async confirmHandoff(handoffId, recipient, metadata = {}) {
     const cleanRecipient = validateAgentName(recipient);
-    const cleanId = sanitizeWindowsFilename(String(handoffId || '').trim());
+    const cleanId = validateAgentName(handoffId);
 
     const record = await withLock(`handoff_${cleanId}`, async () => {
       const current = this._readFreshHandoffSync(cleanId);
@@ -2522,7 +2928,7 @@ class HandoffCoordinator {
 
   async rejectHandoff(handoffId, recipient, reason = 'Worker capacity exceeded') {
     const cleanRecipient = validateAgentName(recipient);
-    const cleanId = sanitizeWindowsFilename(String(handoffId || '').trim());
+    const cleanId = validateAgentName(handoffId);
 
     const record = await withLock(`handoff_${cleanId}`, async () => {
       const current = this._readFreshHandoffSync(cleanId);
@@ -2560,7 +2966,7 @@ class HandoffCoordinator {
 
   completeHandoff(handoffId, sender, result = {}) {
     const cleanSender = validateAgentName(sender);
-    const cleanId = sanitizeWindowsFilename(String(handoffId || '').trim());
+    const cleanId = validateAgentName(handoffId);
 
     return withLockSync(`handoff_${cleanId}`, () => {
       const record = this._readFreshHandoffSync(cleanId);
@@ -2582,19 +2988,23 @@ class HandoffCoordinator {
 
   getHandoff(handoffId) {
     if (typeof handoffId !== 'string' || !handoffId.trim()) return null;
-    const cleanId = sanitizeWindowsFilename(handoffId.trim());
-    return this._readFreshHandoffSync(cleanId);
+    try {
+      const cleanId = validateAgentName(handoffId);
+      return this._readFreshHandoffSync(cleanId);
+    } catch {
+      return null;
+    }
   }
 
   _saveHandoffUnlocked(cleanId, record) {
     this._trackHandoff(cleanId, record);
     const handoffPath = resolveSafePath(this.handoffsDir, `${cleanId}.json`);
-    atomicWriteFileSync(handoffPath, JSON.stringify(record, null, 2));
+    atomicWriteFileSync(handoffPath, JSON.stringify(record, null, 2), { baseDir: this.meshDir });
   }
 
   saveHandoff(record) {
     if (!record || !record.handoffId) return;
-    const cleanId = sanitizeWindowsFilename(record.handoffId);
+    const cleanId = validateAgentName(record.handoffId);
     withLockSync(`handoff_${cleanId}`, () => {
       this._saveHandoffUnlocked(cleanId, record);
     }, { meshDir: this.meshDir });
@@ -2613,6 +3023,15 @@ module.exports = {
   readInboxAsync,
   readInboxSync,
   ackMessage,
+  recordAckTombstone,
+  readAckTombstones,
+  readAckTombstonesSync,
+  isMessageTombstoned,
+  isMessageTombstonedSync,
+  pruneAckTombstones,
+  pruneAckTombstonesSync,
+  DEFAULT_TOMBSTONE_TTL_MS,
+  MAX_TOMBSTONE_ENTRIES,
   acquireLock,
   acquireLockSync,
   releaseLock,
@@ -2672,6 +3091,20 @@ module.exports = {
   listChannels,
   listChannelsAsync,
   broadcastToAgents,
+
+  // Safe FS Helpers
+  DIR_MODE,
+  FILE_MODE,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
+  safeMkdir,
+  safeMkdirSync,
+  safeReadFile,
+  safeReadFileSync,
+  safeWriteFile,
+  safeWriteFileSync,
+  safeRename,
+  safeRenameSync,
 
   // Errors
   SecurityError,
