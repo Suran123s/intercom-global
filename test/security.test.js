@@ -54,7 +54,8 @@ const { Interrupter } = require('../src/core/interrupter');
 const { IntercomDaemon } = require('../src/core/daemon');
 const {
   getAntigravityConfig,
-  routeMessageToAntigravity
+  routeMessageToAntigravity,
+  readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
 
 
@@ -444,6 +445,66 @@ test('Antigravity workspace mirroring stays inside meshDir by default and only m
   assert.strictEqual(mirroredFiles.length, 1);
 });
 
+test('Antigravity workspace mirroring (async & sync) blocks symlinked .agents and .agents/mesh ancestors', async (t) => {
+  for (const linkLevel of ['.agents', path.join('.agents', 'mesh')]) {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-ag-mirror-sym-');
+    const workspaceRoot = path.join(root, 'workspace');
+    const outsideTarget = path.join(root, 'outside-mirror');
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+
+    const prevCwd = process.cwd();
+    const prevFlag = process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+    delete process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+    process.chdir(workspaceRoot);
+    t.after(() => {
+      process.chdir(prevCwd);
+      if (prevFlag === undefined) delete process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE;
+      else process.env.INTERCOM_MIRROR_ANTIGRAVITY_WORKSPACE = prevFlag;
+    });
+
+    if (linkLevel === '.agents') {
+      fs.symlinkSync(outsideTarget, path.join(workspaceRoot, '.agents'));
+    } else {
+      fs.mkdirSync(path.join(workspaceRoot, '.agents'), { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(workspaceRoot, '.agents', 'mesh'));
+    }
+
+    await writeMessage('antigravity', { sender: 'tester', payload: { message: 'mirror-async-blocked' } }, {
+      meshDir,
+      mirrorAntigravityWorkspace: true
+    });
+    writeMessageSync('antigravity', { sender: 'tester', payload: { message: 'mirror-sync-blocked' } }, {
+      meshDir,
+      mirrorAntigravityWorkspace: true
+    });
+
+    // Primary meshDir inbox still receives the messages, but outsideTarget must remain completely empty
+    const primaryInbox = path.join(meshDir, 'inbox', 'antigravity');
+    const primaryFiles = fs.readdirSync(primaryInbox).filter((f) => f.endsWith('.json'));
+    assert.strictEqual(primaryFiles.length, 2, 'Primary mesh delivery must still succeed');
+    assert.deepStrictEqual(
+      fs.readdirSync(outsideTarget),
+      [],
+      `mirrorAntigravityInbox must not write through symlinked ${linkLevel}`
+    );
+
+    // routeMessageToAntigravity must reject symlinked workspace ancestor with SecurityError
+    await assert.rejects(
+      () => routeMessageToAntigravity({ id: 'route_sym_test', sender: 'tester', message: 'blocked' }),
+      (err) => err instanceof SecurityError,
+      `routeMessageToAntigravity must reject symlinked ${linkLevel}`
+    );
+    assert.deepStrictEqual(
+      fs.readdirSync(outsideTarget),
+      [],
+      `routeMessageToAntigravity must not write through symlinked ${linkLevel}`
+    );
+
+    process.chdir(prevCwd);
+  }
+});
+
 // ============================================================================
 // Solution 3: Envelope ID Validation & Antigravity Bridge Boundaries
 // ============================================================================
@@ -593,12 +654,85 @@ assert len(msgs) == 1 and msgs[0]["id"] == "msg1", f"Unexpected msgs: {msgs}"
 print("PY_SECURITY_OK")
 `;
 
-  const out = execFileSync('python3', ['-c', pyScript, sdkPath], {
+  const out = execFileSync('python3', ['-B', '-c', pyScript, sdkPath], {
     cwd: root,
     env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
     encoding: 'utf8'
   });
   assert.ok(out.includes('PY_SECURITY_OK'));
+});
+
+test('Antigravity Bridge Python SDK: check_inbox rejects symlinked .agents/.agents/mesh ancestors and symlinked message files', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-ag-py-sym-');
+  const sdkPath = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+
+  // Plant a legitimate global message
+  const globalInbox = path.join(meshDir, 'inbox', 'antigravity');
+  fs.mkdirSync(globalInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(globalInbox, '1700000000001_global-ok.json'),
+    JSON.stringify({ id: 'global-ok', sender: 'tester', payload: { message: 'hello global py' } }),
+    'utf8'
+  );
+
+  // Outside secret directory with a message that must never be read via symlink
+  const outsideDir = path.join(root, 'outside-py');
+  const outsideInbox = path.join(outsideDir, 'mesh', 'inbox', 'antigravity');
+  fs.mkdirSync(outsideInbox, { recursive: true });
+  const outsideSecretMsg = path.join(outsideInbox, '1700000000002_outside-secret.json');
+  fs.writeFileSync(
+    outsideSecretMsg,
+    JSON.stringify({ id: 'outside-secret', sender: 'attacker', payload: { message: 'EXFIL' } }),
+    'utf8'
+  );
+
+  const pyCheck = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+msgs = mod.check_inbox("antigravity")
+print(json.dumps([m["id"] for m in msgs]))
+`;
+
+  // Case 1: symlinked .agents ancestor
+  const ws1 = path.join(root, 'ws-agents-sym');
+  fs.mkdirSync(ws1, { recursive: true });
+  fs.symlinkSync(outsideDir, path.join(ws1, '.agents'));
+  const ids1 = JSON.parse(execFileSync('python3', ['-B', '-c', pyCheck, sdkPath], {
+    cwd: ws1,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  }).trim());
+  assert.deepStrictEqual(ids1, ['global-ok'], 'Python check_inbox must reject symlinked .agents ancestor');
+
+  // Case 2: symlinked .agents/mesh ancestor
+  const ws2 = path.join(root, 'ws-mesh-sym');
+  fs.mkdirSync(path.join(ws2, '.agents'), { recursive: true });
+  fs.symlinkSync(path.join(outsideDir, 'mesh'), path.join(ws2, '.agents', 'mesh'));
+  const ids2 = JSON.parse(execFileSync('python3', ['-B', '-c', pyCheck, sdkPath], {
+    cwd: ws2,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  }).trim());
+  assert.deepStrictEqual(ids2, ['global-ok'], 'Python check_inbox must reject symlinked .agents/mesh ancestor');
+
+  // Case 3: symlinked message file inside legitimate workspace inbox
+  const ws3 = path.join(root, 'ws-file-sym');
+  const ws3Inbox = path.join(ws3, '.agents', 'mesh', 'inbox', 'antigravity');
+  fs.mkdirSync(ws3Inbox, { recursive: true });
+  fs.symlinkSync(outsideSecretMsg, path.join(ws3Inbox, '1700000000003_linked-secret.json'));
+  fs.writeFileSync(
+    path.join(ws3Inbox, '1700000000004_ws-legit.json'),
+    JSON.stringify({ id: 'ws-legit', sender: 'tester', payload: { message: 'legit ws py' } }),
+    'utf8'
+  );
+  const ids3 = JSON.parse(execFileSync('python3', ['-B', '-c', pyCheck, sdkPath], {
+    cwd: ws3,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  }).trim());
+  assert.deepStrictEqual(ids3, ['global-ok', 'ws-legit'], 'Python check_inbox must skip symlinked message files while keeping valid ones');
 });
 
 test('live-mesh-dashboard.html enforces CSP meta tag, external JS, zero inline onclick, and WCAG landmarks', () => {

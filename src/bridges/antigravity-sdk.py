@@ -31,15 +31,42 @@ def validate_agent_name(agent_name: str) -> str:
 
 
 def _is_contained_path(target: Path, base_dir: Path) -> bool:
-    """Verify target is not a symlink and resolves strictly inside base_dir."""
+    """Verify base_dir and every path segment from base_dir to target are non-symlinks strictly inside base_dir."""
     try:
-        if target.is_symlink():
+        base_abs = Path(os.path.abspath(base_dir))
+        target_abs = Path(os.path.abspath(target))
+        if not target_abs.is_relative_to(base_abs) or target_abs == base_abs:
             return False
-        resolved_base = base_dir.resolve()
-        resolved_target = target.resolve()
+        if base_abs.is_symlink():
+            return False
+        rel = target_abs.relative_to(base_abs)
+        current = base_abs
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        resolved_base = base_abs.resolve()
+        resolved_target = target_abs.resolve()
         return resolved_target.is_relative_to(resolved_base) and resolved_target != resolved_base
     except OSError:
         return False
+
+
+def _safe_read_json(file_path: Path, base_dir: Path):
+    """Verify containment and read JSON file using O_NOFOLLOW on POSIX."""
+    if not _is_contained_path(file_path, base_dir):
+        raise ValueError(f"Unsafe path rejected: {file_path}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(file_path), flags)
+    try:
+        f = os.fdopen(fd, "r", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        return json.load(f)
 
 # Ensure UTF-8 stdout on Windows
 if sys.platform == "win32":
@@ -123,38 +150,42 @@ def check_inbox(agent_name="antigravity"):
     clean_agent = validated_agent.lower()
 
     # 1. Discrete Inboxes (Configured/Global Mesh & Local Workspace)
-    candidate_roots = [
-        mesh_dir / "inbox",
-        Path.cwd() / ".agents" / "mesh" / "inbox",
+    cwd = Path.cwd()
+    candidate_inboxes = [
+        (mesh_dir / "inbox" / clean_agent, mesh_dir),
+        (cwd / ".agents" / "mesh" / "inbox" / clean_agent, cwd),
     ]
     if not os.environ.get("INTERCOM_MESH_DIR", "").strip():
         home_dir = os.environ.get("USERPROFILE") or os.environ.get("HOME")
         if home_dir:
-            candidate_roots.append(Path(home_dir) / ".intercom-global" / "mesh" / "inbox")
+            home_mesh_dir = Path(home_dir) / ".intercom-global" / "mesh"
+            candidate_inboxes.append((home_mesh_dir / "inbox" / clean_agent, home_mesh_dir))
 
     # Deduplicate resolved paths while preserving order and enforcing containment
     unique_inboxes = []
     seen_dirs = set()
-    for base_root in candidate_roots:
-        candidate_dir = base_root / clean_agent
-        if not _is_contained_path(candidate_dir, base_root):
+    for candidate_dir, root_anchor in candidate_inboxes:
+        if not _is_contained_path(candidate_dir, root_anchor):
             continue
         resolved = str(candidate_dir.resolve())
         if resolved not in seen_dirs:
             seen_dirs.add(resolved)
-            unique_inboxes.append(candidate_dir)
+            unique_inboxes.append((candidate_dir, root_anchor))
 
-    for inbox_dir in unique_inboxes:
+    for inbox_dir, root_anchor in unique_inboxes:
+        if not _is_contained_path(inbox_dir, root_anchor):
+            continue
         if not inbox_dir.exists() or inbox_dir.is_symlink():
             continue
         for json_file in sorted(inbox_dir.glob("*.json")):
             if json_file.name.startswith(".tmp_") or json_file.name.startswith("."):
                 continue
-            if not _is_contained_path(json_file, inbox_dir):
+            if not _is_contained_path(json_file, root_anchor):
                 continue
             try:
-                with open(json_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                data = _safe_read_json(json_file, root_anchor)
+                if not isinstance(data, dict):
+                    continue
                 msg_id = data.get("id") or data.get("messageId") or json_file.stem
                 if msg_id in seen_ids:
                     continue
@@ -178,15 +209,14 @@ def check_inbox(agent_name="antigravity"):
                     "file": str(json_file)
                 })
             except Exception:
-                # ignore malformed files
+                # ignore malformed or unsafe files
                 continue
 
     # 2. Legacy Monolithic Fallback (mesh/<agent_name>.json)
     legacy_file = mesh_dir / f"{clean_agent}.json"
     if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
-            with open(legacy_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = _safe_read_json(legacy_file, mesh_dir)
             if isinstance(data, list):
                 modified = False
                 for m in data:

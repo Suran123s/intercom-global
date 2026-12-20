@@ -13,8 +13,12 @@ const {
   withLock,
   validateAgentName,
   resolveSafePath,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
+  safeReadFile,
+  safeReadFileSync,
   DIR_MODE,
   SecurityError,
   readAckTombstones,
@@ -236,6 +240,53 @@ async function getAntigravityConfig(options = {}) {
   });
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Resolves Antigravity's dual mailbox targets paired with their trust root baseDir:
+ * 1. Configured INTERCOM_MESH_DIR (if set) or user home (~/.intercom-global/mesh)
+ * 2. Workspace (process.cwd())
+ * @returns {Array<{ dir: string, baseDir: string }>}
+ */
+function getDualMailboxTargets() {
+  const targets = [];
+  const configuredMeshDir = process.env.INTERCOM_MESH_DIR && process.env.INTERCOM_MESH_DIR.trim();
+  const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+
+  if (configuredMeshDir) {
+    const meshDir = path.resolve(getMeshDir());
+    targets.push({
+      dir: path.join(meshDir, 'inbox', 'antigravity'),
+      baseDir: meshDir
+    });
+  } else if (homeDir) {
+    const homeMeshDir = path.resolve(homeDir, '.intercom-global', 'mesh');
+    targets.push({
+      dir: path.join(homeMeshDir, 'inbox', 'antigravity'),
+      baseDir: homeMeshDir
+    });
+  } else {
+    const meshDir = path.resolve(getMeshDir());
+    targets.push({
+      dir: path.join(meshDir, 'inbox', 'antigravity'),
+      baseDir: meshDir
+    });
+  }
+
+  const workspaceRoot = path.resolve(process.cwd());
+  const workspaceInbox = path.resolve(workspaceRoot, '.agents', 'mesh', 'inbox', 'antigravity');
+  if (!targets.some((t) => t.dir === workspaceInbox)) {
+    targets.push({
+      dir: workspaceInbox,
+      baseDir: workspaceRoot
+    });
+  }
+
+  return targets;
+}
+
 /**
  * Resolves Antigravity's dual mailbox directories:
  * 1. Configured INTERCOM_MESH_DIR (if set) or user home (~/.intercom-global/mesh/inbox/antigravity/)
@@ -243,24 +294,7 @@ async function getAntigravityConfig(options = {}) {
  * @returns {string[]}
  */
 function getDualMailboxDirs() {
-  const dirs = [];
-  const configuredMeshDir = process.env.INTERCOM_MESH_DIR && process.env.INTERCOM_MESH_DIR.trim();
-  const homeDir = process.env.USERPROFILE || process.env.HOME || '';
-
-  if (configuredMeshDir) {
-    dirs.push(path.join(getMeshDir(), 'inbox', 'antigravity'));
-  } else if (homeDir) {
-    dirs.push(path.join(homeDir, '.intercom-global', 'mesh', 'inbox', 'antigravity'));
-  } else {
-    dirs.push(path.join(getMeshDir(), 'inbox', 'antigravity'));
-  }
-
-  const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
-  if (!dirs.includes(workspaceInbox)) {
-    dirs.push(workspaceInbox);
-  }
-
-  return dirs;
+  return getDualMailboxTargets().map((t) => t.dir);
 }
 
 /**
@@ -308,11 +342,11 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   const writtenPaths = [];
 
   // 2. Deliver to Dual Mailboxes (User home/configured mesh & Workspace)
-  const targetDirs = getDualMailboxDirs();
-  for (const dir of targetDirs) {
+  const targets = getDualMailboxTargets();
+  for (const { dir, baseDir } of targets) {
     const finalPath = resolveSafePath(dir, fileName);
     try {
-      await atomicWriteFile(finalPath, serialized, { baseDir: dir });
+      await atomicWriteFile(finalPath, serialized, { baseDir });
       agInboxDirCache.delete(dir);
       writtenPaths.push(finalPath);
     } catch (err) {
@@ -328,7 +362,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     if (fs.existsSync(legacyPath)) {
       await withLock('legacy_inbox_antigravity', async () => {
         if (!fs.existsSync(legacyPath)) return;
-        const raw = await retryNtfsOperation(() => fs.promises.readFile(legacyPath, 'utf8'));
+        const raw = await retryNtfsOperation(() => safeReadFile(legacyPath, 'utf8', { baseDir: meshDir }));
         const list = JSON.parse(raw);
         if (Array.isArray(list)) {
           list.push({
@@ -338,11 +372,13 @@ async function routeMessageToAntigravity(messageData, options = {}) {
             timestamp: envelope.timestamp,
             read: false
           });
-          await atomicWriteFile(legacyPath, JSON.stringify(list, null, 2));
+          await atomicWriteFile(legacyPath, JSON.stringify(list, null, 2), { baseDir: meshDir });
         }
       }, { meshDir });
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   return {
     success: writtenPaths.length > 0,
@@ -359,14 +395,25 @@ async function routeMessageToAntigravity(messageData, options = {}) {
  * @returns {Array<object>}
  */
 function readAntigravityInboxSync(options = {}) {
-  const dirs = getDualMailboxDirs();
+  const targets = getDualMailboxTargets();
   const seenIds = new Set();
   const messages = [];
 
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
+  for (const { dir, baseDir } of targets) {
     try {
-      const dirStat = fs.statSync(dir);
+      assertNoSymlinkPathSync(dir, baseDir);
+      let dirStat;
+      try {
+        dirStat = fs.lstatSync(dir);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        agInboxDirCache.delete(dir);
+        continue;
+      }
+
       const cached = agInboxDirCache.get(dir);
       if (cached && cached.mtimeMs === dirStat.mtimeMs) {
         for (const msg of cached.messages) {
@@ -384,31 +431,41 @@ function readAntigravityInboxSync(options = {}) {
         if (!file.endsWith('.json') || file.startsWith('.tmp_') || file.startsWith('.')) continue;
         const filePath = path.join(dir, file);
         try {
-          const fileStat = fs.statSync(filePath);
+          assertNoSymlinkPathSync(filePath, baseDir);
+          const fileStat = fs.lstatSync(filePath);
+          if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+            agFileCache.delete(filePath);
+            continue;
+          }
           const cachedFile = agFileCache.get(filePath);
           let parsed;
           if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
             parsed = cachedFile.message;
           } else {
-            const content = retryNtfsOperationSync(() => fs.readFileSync(filePath, 'utf8'));
+            const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
             parsed = JSON.parse(content);
+            if (!isPlainObject(parsed)) continue;
             if (agFileCache.size > 2000) {
               const oldest = agFileCache.keys().next().value;
               agFileCache.delete(oldest);
             }
             agFileCache.set(filePath, { mtimeMs: fileStat.mtimeMs, message: parsed });
           }
-          if (parsed && parsed.id) {
+          if (isPlainObject(parsed) && parsed.id) {
             dirMessages.push(parsed);
             if (!seenIds.has(parsed.id)) {
               seenIds.add(parsed.id);
               messages.push(parsed);
             }
           }
-        } catch {}
+        } catch {
+          agFileCache.delete(filePath);
+        }
       }
       agInboxDirCache.set(dir, { mtimeMs: dirStat.mtimeMs, messages: dirMessages });
-    } catch {}
+    } catch {
+      agInboxDirCache.delete(dir);
+    }
   }
 
   messages.sort((a, b) => (a.epochMs || 0) - (b.epochMs || 0));
@@ -437,7 +494,7 @@ function extractMessageIdFromFilename(filename) {
  * }>}
  */
 async function syncDualMailboxes(options = {}) {
-  const dirs = getDualMailboxDirs();
+  const targets = getDualMailboxTargets();
   const report = {
     syncedCount: 0,
     copiedToWorkspace: 0,
@@ -446,33 +503,52 @@ async function syncDualMailboxes(options = {}) {
     files: []
   };
 
-  if (dirs.length < 2) {
+  if (targets.length < 2) {
     return report;
   }
 
-  const [globalDir, workspaceDir] = dirs;
+  const [globalTarget, workspaceTarget] = targets;
+  const { dir: globalDir, baseDir: globalBaseDir } = globalTarget;
+  const { dir: workspaceDir, baseDir: workspaceBaseDir } = workspaceTarget;
   const meshDir = (options && options.meshDir) || getMeshDir();
   const tombstones = await readAckTombstones('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
-  if (!fs.existsSync(globalDir)) {
-    try { await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
+  try {
+    await assertNoSymlinkPath(globalDir, globalBaseDir);
+    if (!fs.existsSync(globalDir)) {
+      await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalBaseDir });
+    }
+  } catch {
+    return report;
   }
-  if (!fs.existsSync(workspaceDir)) {
-    try { await safeMkdir(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceDir }); } catch {}
+
+  try {
+    await assertNoSymlinkPath(workspaceDir, workspaceBaseDir);
+    if (!fs.existsSync(workspaceDir)) {
+      await safeMkdir(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceBaseDir });
+    }
+  } catch {
+    return report;
   }
 
   let globalFiles = [];
   let workspaceFiles = [];
 
   try {
+    await assertNoSymlinkPath(globalDir, globalBaseDir);
     const gList = await fs.promises.readdir(globalDir);
     globalFiles = gList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
-  } catch {}
+  } catch {
+    return report;
+  }
 
   try {
+    await assertNoSymlinkPath(workspaceDir, workspaceBaseDir);
     const wList = await fs.promises.readdir(workspaceDir);
     workspaceFiles = wList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
-  } catch {}
+  } catch {
+    return report;
+  }
 
   const gSet = new Set(globalFiles);
   const wSet = new Set(workspaceFiles);
@@ -487,8 +563,8 @@ async function syncDualMailboxes(options = {}) {
       const src = path.join(globalDir, f);
       const dst = path.join(workspaceDir, f);
       try {
-        const content = await retryNtfsOperation(() => fs.promises.readFile(src, 'utf8'));
-        await atomicWriteFile(dst, content);
+        const content = await retryNtfsOperation(() => safeReadFile(src, 'utf8', { baseDir: globalBaseDir }));
+        await atomicWriteFile(dst, content, { baseDir: workspaceBaseDir });
         report.copiedToWorkspace++;
         report.syncedCount++;
         report.files.push(f);
@@ -502,7 +578,9 @@ async function syncDualMailboxes(options = {}) {
     const fileMsgId = extractMessageIdFromFilename(f);
     if (fileMsgId && tombstones.has(fileMsgId)) {
       try {
+        await assertNoSymlinkPath(src, workspaceBaseDir);
         await retryNtfsOperation(async () => {
+          await assertNoSymlinkPath(src, workspaceBaseDir);
           if (fs.existsSync(src)) {
             await fs.promises.unlink(src);
           }
@@ -515,17 +593,24 @@ async function syncDualMailboxes(options = {}) {
     if (!gSet.has(f)) {
       const dst = path.join(globalDir, f);
       try {
-        const content = await retryNtfsOperation(() => fs.promises.readFile(src, 'utf8'));
-        let payloadMsgId = null;
+        const content = await retryNtfsOperation(() => safeReadFile(src, 'utf8', { baseDir: workspaceBaseDir }));
+        let parsed;
         try {
-          const parsed = JSON.parse(content);
-          if (parsed && parsed.id !== undefined && parsed.id !== null) {
-            payloadMsgId = String(parsed.id);
-          }
-        } catch {}
+          parsed = JSON.parse(content);
+        } catch {
+          continue;
+        }
+        if (!isPlainObject(parsed)) {
+          continue;
+        }
+
+        const payloadMsgId = (parsed.id !== undefined && parsed.id !== null)
+          ? String(parsed.id)
+          : null;
 
         if (payloadMsgId && tombstones.has(payloadMsgId)) {
           await retryNtfsOperation(async () => {
+            await assertNoSymlinkPath(src, workspaceBaseDir);
             if (fs.existsSync(src)) {
               await fs.promises.unlink(src);
             }
@@ -534,7 +619,7 @@ async function syncDualMailboxes(options = {}) {
           continue;
         }
 
-        await atomicWriteFile(dst, content);
+        await atomicWriteFile(dst, content, { baseDir: globalBaseDir });
         report.copiedToGlobal++;
         report.syncedCount++;
         report.files.push(f);
@@ -553,7 +638,7 @@ async function syncDualMailboxes(options = {}) {
  * Synchronous variant of dual-mailbox synchronization
  */
 function syncDualMailboxesSync(options = {}) {
-  const dirs = getDualMailboxDirs();
+  const targets = getDualMailboxTargets();
   const report = {
     syncedCount: 0,
     copiedToWorkspace: 0,
@@ -562,27 +647,46 @@ function syncDualMailboxesSync(options = {}) {
     files: []
   };
 
-  if (dirs.length < 2) return report;
-  const [globalDir, workspaceDir] = dirs;
+  if (targets.length < 2) return report;
+  const [globalTarget, workspaceTarget] = targets;
+  const { dir: globalDir, baseDir: globalBaseDir } = globalTarget;
+  const { dir: workspaceDir, baseDir: workspaceBaseDir } = workspaceTarget;
   const meshDir = (options && options.meshDir) || getMeshDir();
   const tombstones = readAckTombstonesSync('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
-  if (!fs.existsSync(globalDir)) {
-    try { safeMkdirSync(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalDir }); } catch {}
+  try {
+    assertNoSymlinkPathSync(globalDir, globalBaseDir);
+    if (!fs.existsSync(globalDir)) {
+      safeMkdirSync(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalBaseDir });
+    }
+  } catch {
+    return report;
   }
-  if (!fs.existsSync(workspaceDir)) {
-    try { safeMkdirSync(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceDir }); } catch {}
+
+  try {
+    assertNoSymlinkPathSync(workspaceDir, workspaceBaseDir);
+    if (!fs.existsSync(workspaceDir)) {
+      safeMkdirSync(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceBaseDir });
+    }
+  } catch {
+    return report;
   }
 
   let globalFiles = [];
   let workspaceFiles = [];
 
   try {
+    assertNoSymlinkPathSync(globalDir, globalBaseDir);
     globalFiles = fs.readdirSync(globalDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
-  } catch {}
+  } catch {
+    return report;
+  }
   try {
+    assertNoSymlinkPathSync(workspaceDir, workspaceBaseDir);
     workspaceFiles = fs.readdirSync(workspaceDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
-  } catch {}
+  } catch {
+    return report;
+  }
 
   const gSet = new Set(globalFiles);
   const wSet = new Set(workspaceFiles);
@@ -596,8 +700,8 @@ function syncDualMailboxesSync(options = {}) {
       const src = path.join(globalDir, f);
       const dst = path.join(workspaceDir, f);
       try {
-        const content = retryNtfsOperationSync(() => fs.readFileSync(src, 'utf8'));
-        atomicWriteFileSync(dst, content);
+        const content = retryNtfsOperationSync(() => safeReadFileSync(src, 'utf8', { baseDir: globalBaseDir }));
+        atomicWriteFileSync(dst, content, { baseDir: workspaceBaseDir });
         report.copiedToWorkspace++;
         report.syncedCount++;
         report.files.push(f);
@@ -610,7 +714,9 @@ function syncDualMailboxesSync(options = {}) {
     const fileMsgId = extractMessageIdFromFilename(f);
     if (fileMsgId && tombstones.has(fileMsgId)) {
       try {
+        assertNoSymlinkPathSync(src, workspaceBaseDir);
         retryNtfsOperationSync(() => {
+          assertNoSymlinkPathSync(src, workspaceBaseDir);
           if (fs.existsSync(src)) {
             fs.unlinkSync(src);
           }
@@ -623,17 +729,24 @@ function syncDualMailboxesSync(options = {}) {
     if (!gSet.has(f)) {
       const dst = path.join(globalDir, f);
       try {
-        const content = retryNtfsOperationSync(() => fs.readFileSync(src, 'utf8'));
-        let payloadMsgId = null;
+        const content = retryNtfsOperationSync(() => safeReadFileSync(src, 'utf8', { baseDir: workspaceBaseDir }));
+        let parsed;
         try {
-          const parsed = JSON.parse(content);
-          if (parsed && parsed.id !== undefined && parsed.id !== null) {
-            payloadMsgId = String(parsed.id);
-          }
-        } catch {}
+          parsed = JSON.parse(content);
+        } catch {
+          continue;
+        }
+        if (!isPlainObject(parsed)) {
+          continue;
+        }
+
+        const payloadMsgId = (parsed.id !== undefined && parsed.id !== null)
+          ? String(parsed.id)
+          : null;
 
         if (payloadMsgId && tombstones.has(payloadMsgId)) {
           retryNtfsOperationSync(() => {
+            assertNoSymlinkPathSync(src, workspaceBaseDir);
             if (fs.existsSync(src)) {
               fs.unlinkSync(src);
             }
@@ -642,7 +755,7 @@ function syncDualMailboxesSync(options = {}) {
           continue;
         }
 
-        atomicWriteFileSync(dst, content);
+        atomicWriteFileSync(dst, content, { baseDir: globalBaseDir });
         report.copiedToGlobal++;
         report.syncedCount++;
         report.files.push(f);
