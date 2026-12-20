@@ -13,10 +13,17 @@
 const { test, describe, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 
 const { IntercomDaemon } = require('../src/core/daemon');
 const { acquireLock, releaseLock, writeMessage } = require('../src/core/mesh');
 const { enqueueDlq } = require('../src/core/dlq');
+const {
+  persistTaskRecordAsync,
+  getA2ATasksDir,
+  clearA2ATaskCache
+} = require('../src/bridges/a2a');
 const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 function httpRequest(port, method, urlPath, body = null, token = null) {
@@ -234,6 +241,157 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       const pendingContended = [contendedAck, contendedChannel, contendedDlqClear].filter(Boolean);
       if (pendingContended.length > 0) {
         await Promise.allSettled(pendingContended);
+      }
+    }
+  });
+
+  test('/health and SSE fanout complete in <25ms while a2a_task_<id> lock is contended with 500 seeded A2A task files', async () => {
+    clearA2ATaskCache();
+
+    // Seed 500 A2A task files + reverse index entries on disk
+    const tasksDir = getA2ATasksDir();
+    const indexDir = path.join(tasksDir, 'by-mesh');
+    fs.mkdirSync(indexDir, { recursive: true, mode: 0o700 });
+    const nowIso = new Date().toISOString();
+    for (let i = 0; i < 500; i++) {
+      const taskId = `task-seed-${i}`;
+      const meshId = `mesh-seed-${i}`;
+      const record = {
+        taskId,
+        status: 'SUBMITTED',
+        createdTime: nowIso,
+        updatedTime: nowIso,
+        recipient: 'seed-worker',
+        sender: 'a2a-client',
+        message: { role: 'agent', content: { text: `Seed task ${i}` } },
+        metadata: { meshId, timestamp: nowIso }
+      };
+      fs.writeFileSync(path.join(tasksDir, `${taskId}.json`), JSON.stringify(record), { mode: 0o600 });
+      fs.writeFileSync(
+        path.join(indexDir, `${meshId}.json`),
+        JSON.stringify({ taskId, meshId, recipient: 'seed-worker', updatedTime: nowIso }),
+        { mode: 0o600 }
+      );
+    }
+
+    // Create a live A2A task via HTTP so we can contend on its a2a_task_<id> lock
+    const sendA2ARes = await httpRequest(daemon.port, 'POST', '/a2a/sendMessage', {
+      sender: 'a2a-tester',
+      recipient: 'a2a-worker',
+      text: 'Task for contended A2A lock'
+    }, daemon.authToken);
+    assert.equal(sendA2ARes.statusCode, 200);
+    const createdTask = JSON.parse(sendA2ARes.body);
+    assert.ok(createdTask.taskId);
+    assert.ok(createdTask.metadata && createdTask.metadata.meshId);
+
+    // Seed a non-A2A message to verify non-A2A ACK performs zero directory scans on a2a-tasks/
+    const nonA2AMsg = await writeMessage('regular-worker', {
+      sender: 'coordinator',
+      type: 'task_dispatch',
+      payload: { message: 'Ordinary non-A2A mesh message' }
+    });
+
+    // Clear A2A in-memory cache to exercise disk reverse-index path
+    clearA2ATaskCache();
+
+    // Verify non-A2A POST /api/intercom/ack performs zero readdir calls on a2a-tasks/
+    let a2aTasksDirScans = 0;
+    const origReaddirSync = fs.readdirSync;
+    const origReaddirAsync = fs.promises.readdir;
+    fs.readdirSync = function patchedReaddirSync(targetPath, ...args) {
+      if (path.resolve(String(targetPath)) === path.resolve(tasksDir)) {
+        a2aTasksDirScans++;
+      }
+      return origReaddirSync.call(this, targetPath, ...args);
+    };
+    fs.promises.readdir = function patchedReaddirAsync(targetPath, ...args) {
+      if (path.resolve(String(targetPath)) === path.resolve(tasksDir)) {
+        a2aTasksDirScans++;
+      }
+      return origReaddirAsync.call(this, targetPath, ...args);
+    };
+
+    try {
+      const nonA2AAckRes = await httpRequest(daemon.port, 'POST', '/api/intercom/ack', {
+        agent: 'regular-worker',
+        messageId: nonA2AMsg.messageId,
+        status: 'COMPLETED',
+        result: { regular: true }
+      }, daemon.authToken);
+      assert.equal(nonA2AAckRes.statusCode, 200);
+      assert.equal(a2aTasksDirScans, 0, 'Non-A2A POST /api/intercom/ack must perform zero scans on a2a-tasks/');
+    } finally {
+      fs.readdirSync = origReaddirSync;
+      fs.promises.readdir = origReaddirAsync;
+    }
+
+    // Connect SSE listener for an independent unlocked agent
+    const sse = await connectSseAndWaitForMessage(daemon.port, 'sse-a2a-fast', daemon.authToken);
+
+    // Warm up /health
+    const warmup = await httpRequest(daemon.port, 'GET', '/health');
+    assert.equal(warmup.statusCode, 200);
+
+    // Hold the A2A task CAS lock to simulate contention
+    const a2aLock = await acquireLock(`a2a_task_${createdTask.taskId}`, 5000);
+    let contendedA2AAck = null;
+
+    try {
+      // Issue POST /api/intercom/ack for the A2A task while its a2a_task_<id> lock is held
+      contendedA2AAck = httpRequest(daemon.port, 'POST', '/api/intercom/ack', {
+        agent: 'a2a-worker',
+        messageId: createdTask.metadata.meshId,
+        status: 'COMPLETED',
+        result: { fromContendedAck: true }
+      }, daemon.authToken);
+
+      // Allow contended request to reach the async lock wait loop
+      await new Promise((r) => setTimeout(r, 30));
+
+      // While a2a_task_<id> lock is STILL held, verify /health and SSE fanout stay <25ms
+      const healthProbes = [];
+      for (let i = 0; i < 3; i++) {
+        const res = await httpRequest(daemon.port, 'GET', '/health');
+        assert.equal(res.statusCode, 200);
+        healthProbes.push(res.durationMs);
+      }
+
+      lastWriteCompletedAt = null;
+      const sendRes = await httpRequest(daemon.port, 'POST', '/api/intercom/send', {
+        from: 'coordinator',
+        to: 'sse-a2a-fast',
+        message: 'SSE fanout during A2A task lock contention'
+      }, daemon.authToken);
+      const sseDeliveredAt = await sse.messagePromise;
+      assert.ok(lastWriteCompletedAt !== null, 'Expected writeMessage to complete before SSE fanout');
+      assert.ok(sseDeliveredAt >= lastWriteCompletedAt, 'Expected SSE delivery after durable persistence');
+      const sseFanoutMs = sseDeliveredAt - lastWriteCompletedAt;
+
+      assert.equal(sendRes.statusCode, 200);
+      assert.equal(JSON.parse(sendRes.body).status, 'DELIVERED_FAST_PATH');
+
+      for (const ms of healthProbes) {
+        assert.ok(ms < 25, `Expected /health to complete in <25ms under a2a_task lock contention, took ${ms.toFixed(2)}ms`);
+      }
+      assert.ok(sseFanoutMs < 25, `Expected SSE fanout to complete in <25ms under a2a_task lock contention, took ${sseFanoutMs.toFixed(2)}ms`);
+
+      // Release A2A task lock and confirm contended ACK completes and updates task on disk
+      await releaseLock(a2aLock);
+      const ackRes = await contendedA2AAck;
+      assert.equal(ackRes.statusCode, 200);
+
+      clearA2ATaskCache();
+      const getTaskRes = await httpRequest(daemon.port, 'GET', `/a2a/tasks/${encodeURIComponent(createdTask.taskId)}`, null, daemon.authToken);
+      assert.equal(getTaskRes.statusCode, 200);
+      const updatedTask = JSON.parse(getTaskRes.body);
+      assert.equal(updatedTask.status, 'COMPLETED');
+      assert.deepEqual(updatedTask.result, { fromContendedAck: true });
+    } finally {
+      sse.close();
+      await releaseLock(a2aLock);
+      if (contendedA2AAck) {
+        await Promise.allSettled([contendedA2AAck]);
       }
     }
   });

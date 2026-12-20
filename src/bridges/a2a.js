@@ -4,17 +4,23 @@ const path = require('path');
 const crypto = require('crypto');
 const {
   listActiveMailboxes,
+  atomicWriteFile,
   atomicWriteFileSync,
+  withLock,
   withLockSync,
   resolveSafePath,
+  safeMkdir,
   safeMkdirSync,
+  safeReadFile,
   safeReadFileSync,
+  retryNtfsOperation,
   retryNtfsOperationSync,
   DIR_MODE,
+  FILE_MODE,
   SecurityError
 } = require('../core/mesh');
 const { CONTROL_CHARS_REGEX, DOS_DEVICE_REGEX } = require('../core/safe-fs');
-const { getMessageStatus } = require('../core/dlq');
+const { getMessageStatus, getMessageStatusAsync } = require('../core/dlq');
 const { getPort, getMeshDir } = require('../config');
 const { resolveCanonicalBaseUrl } = require('../core/auth');
 
@@ -36,7 +42,11 @@ const JSON_RPC_ERRORS = Object.freeze({
 const TERMINAL_A2A_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELED']);
 
 const tasks = new Map();
+const meshIdToTaskId = new Map();
+const legacyIndexBootstrappedDirs = new Set();
+const legacyBootstrapPromises = new Map();
 let lastDiskPruneAt = 0;
+let activePrunePromise = null;
 
 function getMaxA2ATasks() {
   const raw = process.env.INTERCOM_A2A_MAX_TASKS;
@@ -78,6 +88,195 @@ function ensureA2ATasksDir() {
     }
   }
   return dir;
+}
+
+async function ensureA2ATasksDirAsync() {
+  const dir = getA2ATasksDir();
+  try {
+    await safeMkdir(dir, { recursive: true, mode: DIR_MODE });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  return dir;
+}
+
+function getA2AMeshIndexDir(tasksDir) {
+  return path.join(tasksDir, 'by-mesh');
+}
+
+function getMeshIndexCacheKey(tasksDir, safeMeshId) {
+  return `${tasksDir}\0${safeMeshId}`;
+}
+
+function resolveMeshIndexFilePath(tasksDir, meshId) {
+  const safeMeshId = sanitizeTaskId(String(meshId));
+  const indexDir = getA2AMeshIndexDir(tasksDir);
+  return {
+    safeMeshId,
+    indexDir,
+    filePath: resolveSafePath(indexDir, `${safeMeshId}.json`)
+  };
+}
+
+function setMeshIndexCache(tasksDir, taskRecord) {
+  const meshId = taskRecord && taskRecord.metadata && taskRecord.metadata.meshId;
+  if (!meshId || !taskRecord.taskId) return;
+  try {
+    const safeMeshId = sanitizeTaskId(String(meshId));
+    const safeTaskId = sanitizeTaskId(String(taskRecord.taskId));
+    meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+  } catch {}
+}
+
+function writeMeshIndexEntrySync(tasksDir, taskRecord) {
+  const meshId = taskRecord && taskRecord.metadata && taskRecord.metadata.meshId;
+  if (!meshId || !taskRecord.taskId) return;
+  const safeTaskId = sanitizeTaskId(String(taskRecord.taskId));
+  const { safeMeshId, indexDir, filePath } = resolveMeshIndexFilePath(tasksDir, meshId);
+  if (!fs.existsSync(indexDir)) {
+    try {
+      safeMkdirSync(indexDir, { recursive: true, mode: DIR_MODE, baseDir: tasksDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+  const indexRecord = {
+    taskId: safeTaskId,
+    meshId: safeMeshId,
+    recipient: taskRecord.recipient || null,
+    updatedTime: taskRecord.updatedTime || taskRecord.createdTime || new Date().toISOString()
+  };
+  atomicWriteFileSync(filePath, JSON.stringify(indexRecord), {
+    baseDir: tasksDir,
+    fsync: false,
+    mode: FILE_MODE
+  });
+  meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+}
+
+async function writeMeshIndexEntryAsync(tasksDir, taskRecord) {
+  const meshId = taskRecord && taskRecord.metadata && taskRecord.metadata.meshId;
+  if (!meshId || !taskRecord.taskId) return;
+  const safeTaskId = sanitizeTaskId(String(taskRecord.taskId));
+  const { safeMeshId, indexDir, filePath } = resolveMeshIndexFilePath(tasksDir, meshId);
+  try {
+    await safeMkdir(indexDir, { recursive: true, mode: DIR_MODE, baseDir: tasksDir });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  const indexRecord = {
+    taskId: safeTaskId,
+    meshId: safeMeshId,
+    recipient: taskRecord.recipient || null,
+    updatedTime: taskRecord.updatedTime || taskRecord.createdTime || new Date().toISOString()
+  };
+  await atomicWriteFile(filePath, JSON.stringify(indexRecord), {
+    baseDir: tasksDir,
+    fsync: false,
+    mode: FILE_MODE
+  });
+  meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+}
+
+function removeMeshIndexEntrySync(tasksDir, meshId, expectedTaskId = null) {
+  if (!meshId) return;
+  try {
+    const { safeMeshId, filePath } = resolveMeshIndexFilePath(tasksDir, meshId);
+    const cacheKey = getMeshIndexCacheKey(tasksDir, safeMeshId);
+    if (!expectedTaskId || meshIdToTaskId.get(cacheKey) === expectedTaskId) {
+      meshIdToTaskId.delete(cacheKey);
+    }
+    if (fs.existsSync(filePath)) {
+      retryNtfsOperationSync(() => fs.unlinkSync(filePath));
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+}
+
+async function removeMeshIndexEntryAsync(tasksDir, meshId, expectedTaskId = null) {
+  if (!meshId) return;
+  try {
+    const { safeMeshId, filePath } = resolveMeshIndexFilePath(tasksDir, meshId);
+    const cacheKey = getMeshIndexCacheKey(tasksDir, safeMeshId);
+    if (!expectedTaskId || meshIdToTaskId.get(cacheKey) === expectedTaskId) {
+      meshIdToTaskId.delete(cacheKey);
+    }
+    try {
+      await retryNtfsOperation(() => fs.promises.unlink(filePath));
+    } catch (unlinkErr) {
+      if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
+        // Ignore transient cleanup failure
+      }
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+}
+
+async function bootstrapLegacyMeshIndexOnceAsync(tasksDir) {
+  if (legacyIndexBootstrappedDirs.has(tasksDir)) return;
+  if (legacyBootstrapPromises.has(tasksDir)) {
+    return legacyBootstrapPromises.get(tasksDir);
+  }
+
+  const promise = (async () => {
+    try {
+      try {
+        await fs.promises.lstat(tasksDir);
+      } catch {
+        legacyIndexBootstrappedDirs.add(tasksDir);
+        return;
+      }
+
+      const indexDir = getA2AMeshIndexDir(tasksDir);
+      try {
+        await fs.promises.lstat(indexDir);
+        legacyIndexBootstrappedDirs.add(tasksDir);
+        return;
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') {
+          legacyIndexBootstrappedDirs.add(tasksDir);
+          return;
+        }
+      }
+
+      // Legacy layout detected: a2a-tasks exists without by-mesh/. Build reverse index asynchronously once.
+      let files = [];
+      try {
+        files = await retryNtfsOperation(() => fs.promises.readdir(tasksDir));
+      } catch {
+        legacyIndexBootstrappedDirs.add(tasksDir);
+        return;
+      }
+
+      const jsonFiles = files.filter((f) => f.endsWith('.json') && !f.startsWith('.'));
+      if (jsonFiles.length === 0) {
+        legacyIndexBootstrappedDirs.add(tasksDir);
+        return;
+      }
+
+      await safeMkdir(indexDir, { recursive: true, mode: DIR_MODE, baseDir: tasksDir });
+      for (const f of jsonFiles) {
+        const fullPath = path.join(tasksDir, f);
+        try {
+          const raw = await safeReadFile(fullPath, 'utf8', { baseDir: tasksDir });
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.taskId && parsed.metadata && parsed.metadata.meshId && !isTaskExpired(parsed)) {
+            await writeMeshIndexEntryAsync(tasksDir, parsed);
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
+      }
+      legacyIndexBootstrappedDirs.add(tasksDir);
+    } finally {
+      legacyBootstrapPromises.delete(tasksDir);
+    }
+  })();
+
+  legacyBootstrapPromises.set(tasksDir, promise);
+  return promise;
 }
 
 function sanitizeTaskId(taskId) {
@@ -184,11 +383,15 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
           if (parsedTaskId) {
             tasks.delete(getCacheKey(tasksDir, parsedTaskId));
           }
+          if (parsed && parsed.metadata && parsed.metadata.meshId) {
+            removeMeshIndexEntrySync(tasksDir, parsed.metadata.meshId, parsedTaskId);
+          }
           removed++;
         } else {
           activeEntries.push({
             fullPath,
             taskId: parsedTaskId,
+            meshId: parsed && parsed.metadata && parsed.metadata.meshId ? String(parsed.metadata.meshId) : null,
             ts: getTaskTimestampMs(parsed),
             protected: isExcluded
           });
@@ -208,6 +411,9 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
           if (activeEntries[i].taskId) {
             tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
           }
+          if (activeEntries[i].meshId) {
+            removeMeshIndexEntrySync(tasksDir, activeEntries[i].meshId, activeEntries[i].taskId);
+          }
           removed++;
           excess--;
         } catch {}
@@ -220,18 +426,153 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
   return removed;
 }
 
+async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {}) {
+  const now = Date.now();
+  const ttlMs = getA2ATaskTtlMs();
+  const maxTasks = getMaxA2ATasks();
+  const excludeTaskId = options && options.excludeTaskId ? String(options.excludeTaskId) : null;
+  const minInterval = Math.min(60000, Math.max(10, ttlMs));
+  if (!force && activePrunePromise) {
+    return activePrunePromise;
+  }
+  if (!force && (now - lastDiskPruneAt) < minInterval) {
+    return 0;
+  }
+
+  const runPrune = async () => {
+    lastDiskPruneAt = Date.now();
+    try {
+      await fs.promises.lstat(tasksDir);
+    } catch {
+      return 0;
+    }
+
+    let removed = 0;
+    const activeEntries = [];
+    try {
+      const files = await retryNtfsOperation(() => fs.promises.readdir(tasksDir));
+      for (const f of files) {
+        if (!f.endsWith('.json') || f.startsWith('.')) continue;
+        const fullPath = path.join(tasksDir, f);
+        try {
+          const raw = await safeReadFile(fullPath, 'utf8', { baseDir: tasksDir });
+          const parsed = JSON.parse(raw);
+          const parsedTaskId = parsed && parsed.taskId ? String(parsed.taskId) : null;
+          const parsedMeshId = parsed && parsed.metadata && parsed.metadata.meshId ? String(parsed.metadata.meshId) : null;
+          const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
+          if (!isExcluded && isTaskExpired(parsed, now)) {
+            try {
+              await retryNtfsOperation(() => fs.promises.unlink(fullPath));
+            } catch (unlinkErr) {
+              if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+            }
+            if (parsedTaskId) {
+              tasks.delete(getCacheKey(tasksDir, parsedTaskId));
+            }
+            if (parsedMeshId) {
+              await removeMeshIndexEntryAsync(tasksDir, parsedMeshId, parsedTaskId);
+            }
+            removed++;
+          } else {
+            activeEntries.push({
+              fullPath,
+              taskId: parsedTaskId,
+              meshId: parsedMeshId,
+              ts: getTaskTimestampMs(parsed),
+              protected: isExcluded
+            });
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
+      }
+
+      if (activeEntries.length > maxTasks) {
+        activeEntries.sort((a, b) => a.ts - b.ts);
+        let excess = activeEntries.length - maxTasks;
+        for (let i = 0; i < activeEntries.length && excess > 0; i++) {
+          if (activeEntries[i].protected) continue;
+          try {
+            await retryNtfsOperation(() => fs.promises.unlink(activeEntries[i].fullPath));
+            if (activeEntries[i].taskId) {
+              tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
+            }
+            if (activeEntries[i].meshId) {
+              await removeMeshIndexEntryAsync(tasksDir, activeEntries[i].meshId, activeEntries[i].taskId);
+            }
+            removed++;
+            excess--;
+          } catch {}
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+
+    return removed;
+  };
+
+  if (force) {
+    return runPrune();
+  }
+
+  activePrunePromise = runPrune().finally(() => {
+    activePrunePromise = null;
+  });
+  return activePrunePromise;
+}
+
+function scheduleBackgroundPrune(tasksDir, excludeTaskId = null) {
+  const ttlMs = getA2ATaskTtlMs();
+  const minInterval = Math.min(60000, Math.max(10, ttlMs));
+  if (activePrunePromise || (Date.now() - lastDiskPruneAt) < minInterval) {
+    return;
+  }
+  const timer = setImmediate(() => {
+    pruneExpiredTaskFilesAsync(tasksDir, false, { excludeTaskId }).catch(() => {});
+  });
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
 function persistTaskRecord(taskRecord, options = {}) {
   const tasksDir = ensureA2ATasksDir();
   const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
 
   withLockSync(`a2a_task_${safeTaskId}`, () => {
-    atomicWriteFileSync(filePath, JSON.stringify(taskRecord, null, 2), { baseDir: tasksDir });
+    atomicWriteFileSync(filePath, JSON.stringify(taskRecord, null, 2), { baseDir: tasksDir, fsync: false, mode: FILE_MODE });
+    writeMeshIndexEntrySync(tasksDir, taskRecord);
   });
 
   cacheTask(tasksDir, safeTaskId, taskRecord);
+  setMeshIndexCache(tasksDir, taskRecord);
 
   if (options.prune) {
     pruneExpiredTaskFiles(tasksDir, false, { excludeTaskId: safeTaskId });
+  }
+
+  return taskRecord;
+}
+
+async function persistTaskRecordAsync(taskRecord, options = {}) {
+  const tasksDir = await ensureA2ATasksDirAsync();
+  const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
+
+  await withLock(`a2a_task_${safeTaskId}`, async () => {
+    await atomicWriteFile(filePath, JSON.stringify(taskRecord, null, 2), {
+      baseDir: tasksDir,
+      fsync: false,
+      mode: FILE_MODE
+    });
+    await writeMeshIndexEntryAsync(tasksDir, taskRecord);
+  });
+
+  cacheTask(tasksDir, safeTaskId, taskRecord);
+  setMeshIndexCache(tasksDir, taskRecord);
+
+  if (options.prune) {
+    scheduleBackgroundPrune(tasksDir, safeTaskId);
   }
 
   return taskRecord;
@@ -252,8 +593,45 @@ function loadTaskFromDisk(tasksDir, safeTaskId) {
         retryNtfsOperationSync(() => fs.unlinkSync(filePath));
       } catch {}
       tasks.delete(getCacheKey(tasksDir, safeTaskId));
+      if (parsed.metadata && parsed.metadata.meshId) {
+        removeMeshIndexEntrySync(tasksDir, parsed.metadata.meshId, safeTaskId);
+      }
       return null;
     }
+    setMeshIndexCache(tasksDir, parsed);
+    return parsed;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+}
+
+async function loadTaskFromDiskAsync(tasksDir, safeTaskId) {
+  const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
+  let content;
+  try {
+    content = await safeReadFile(filePath, 'utf8', { baseDir: tasksDir });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(content);
+    if (!parsed || typeof parsed !== 'object' || !parsed.taskId) {
+      return null;
+    }
+    if (isTaskExpired(parsed)) {
+      try {
+        await retryNtfsOperation(() => fs.promises.unlink(filePath));
+      } catch {}
+      tasks.delete(getCacheKey(tasksDir, safeTaskId));
+      if (parsed.metadata && parsed.metadata.meshId) {
+        await removeMeshIndexEntryAsync(tasksDir, parsed.metadata.meshId, safeTaskId);
+      }
+      return null;
+    }
+    setMeshIndexCache(tasksDir, parsed);
     return parsed;
   } catch (err) {
     if (err instanceof SecurityError) throw err;
@@ -345,6 +723,45 @@ function reconcileTaskWithMesh(taskRecord) {
   return taskRecord;
 }
 
+async function reconcileTaskWithMeshAsync(taskRecord) {
+  if (!taskRecord || taskRecord.status === 'CANCELED') {
+    return taskRecord;
+  }
+  const recipient = taskRecord.recipient;
+  const meshId = taskRecord.metadata && taskRecord.metadata.meshId;
+  if (!recipient || !meshId) {
+    return taskRecord;
+  }
+
+  let meshRecord = null;
+  try {
+    meshRecord = await getMessageStatusAsync(recipient, meshId);
+  } catch {
+    return taskRecord;
+  }
+  if (!meshRecord) {
+    return taskRecord;
+  }
+
+  const effectiveResult = meshRecord.result !== undefined && meshRecord.result !== null
+    ? meshRecord.result
+    : (meshRecord.status === 'DLQ_FAILED' || meshRecord.status === 'DLQ_POISONED'
+      ? (meshRecord.failureReason || meshRecord.lastError || null)
+      : null);
+
+  const { changed, task: updatedTask } = applyMeshStatusToTask(
+    taskRecord,
+    meshRecord.status,
+    effectiveResult,
+    meshRecord.statusUpdatedAt
+  );
+
+  if (changed) {
+    return persistTaskRecordAsync(updatedTask);
+  }
+  return taskRecord;
+}
+
 function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, statusUpdatedAt = null) {
   if (!meshId) return [];
   const targetMeshId = String(meshId);
@@ -397,8 +814,87 @@ function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, status
   return updatedTasks;
 }
 
+async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = null, statusUpdatedAt = null) {
+  if (!meshId) return [];
+  const tasksDir = getA2ATasksDir();
+  const { safeMeshId, filePath: indexFilePath } = resolveMeshIndexFilePath(tasksDir, meshId);
+  const cacheKey = getMeshIndexCacheKey(tasksDir, safeMeshId);
+
+  let taskId = meshIdToTaskId.get(cacheKey) || null;
+
+  if (!taskId) {
+    try {
+      const rawIndex = await safeReadFile(indexFilePath, 'utf8', { baseDir: tasksDir });
+      const parsedIndex = JSON.parse(rawIndex);
+      if (parsedIndex && typeof parsedIndex.taskId === 'string') {
+        taskId = sanitizeTaskId(parsedIndex.taskId);
+        meshIdToTaskId.set(cacheKey, taskId);
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      if (err && err.code === 'ENOENT') {
+        // One-time cold-start async fallback only if legacy a2a-tasks/ exists without by-mesh/
+        await bootstrapLegacyMeshIndexOnceAsync(tasksDir);
+        taskId = meshIdToTaskId.get(cacheKey) || null;
+        if (!taskId) {
+          return [];
+        }
+      } else {
+        return [];
+      }
+    }
+  }
+
+  if (!taskId) return [];
+
+  const safeTaskId = sanitizeTaskId(taskId);
+  const taskCacheKey = getCacheKey(tasksDir, safeTaskId);
+  let taskRecord = null;
+
+  if (tasks.has(taskCacheKey)) {
+    const entry = tasks.get(taskCacheKey);
+    if (entry && entry.task && entry.expiresAt > Date.now() && !isTaskExpired(entry.task)) {
+      taskRecord = entry.task;
+    } else {
+      tasks.delete(taskCacheKey);
+    }
+  }
+
+  if (!taskRecord) {
+    taskRecord = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
+  }
+
+  if (!taskRecord) {
+    await removeMeshIndexEntryAsync(tasksDir, safeMeshId, safeTaskId);
+    return [];
+  }
+
+  if (!taskRecord.metadata || String(taskRecord.metadata.meshId) !== safeMeshId) {
+    return [];
+  }
+  if (recipient && taskRecord.recipient && String(taskRecord.recipient).toLowerCase() !== String(recipient).toLowerCase()) {
+    return [];
+  }
+
+  const { changed, task: nextTask } = applyMeshStatusToTask(
+    taskRecord,
+    status,
+    result,
+    statusUpdatedAt || new Date().toISOString()
+  );
+
+  if (changed) {
+    await persistTaskRecordAsync(nextTask);
+    return [nextTask];
+  }
+  return [];
+}
+
 function clearA2ATaskCache() {
   tasks.clear();
+  meshIdToTaskId.clear();
+  legacyIndexBootstrappedDirs.clear();
+  legacyBootstrapPromises.clear();
   lastDiskPruneAt = 0;
 }
 
@@ -544,7 +1040,7 @@ function extractA2AText(body) {
   return '';
 }
 
-function processA2AMessage(payload, dispatchFn) {
+function parseA2AMessageRequest(payload, dispatchFn) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw createValidationError("Invalid A2A request payload: payload must be a non-null JSON object");
   }
@@ -584,30 +1080,38 @@ function processA2AMessage(payload, dispatchFn) {
     throw createValidationError("Invalid A2A request payload: missing message text content");
   }
 
+  return { from, to, text };
+}
+
+function buildA2ATaskRecord(taskId, from, to, resolvedDispatch) {
+  const nowIso = new Date().toISOString();
+  return {
+    taskId,
+    status: "SUBMITTED",
+    createdTime: nowIso,
+    updatedTime: nowIso,
+    recipient: to,
+    sender: from,
+    message: {
+      role: "agent",
+      content: {
+        text: `Delivered to companion '${to}' inbox via Intercom Global mesh. (Message ID: ${resolvedDispatch.id})`
+      }
+    },
+    metadata: {
+      meshId: resolvedDispatch.id,
+      timestamp: resolvedDispatch.timestamp
+    }
+  };
+}
+
+function processA2AMessage(payload, dispatchFn) {
+  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn);
   const taskId = `task-${crypto.randomUUID()}`;
   const dispatched = dispatchFn(from, to, text);
 
   const finalizeTask = (resolvedDispatch) => {
-    const nowIso = new Date().toISOString();
-    const taskRecord = {
-      taskId: taskId,
-      status: "SUBMITTED",
-      createdTime: nowIso,
-      updatedTime: nowIso,
-      recipient: to,
-      sender: from,
-      message: {
-        role: "agent",
-        content: {
-          text: `Delivered to companion '${to}' inbox via Intercom Global mesh. (Message ID: ${resolvedDispatch.id})`
-        }
-      },
-      metadata: {
-        meshId: resolvedDispatch.id,
-        timestamp: resolvedDispatch.timestamp
-      }
-    };
-
+    const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
     return persistTaskRecord(taskRecord, { prune: true });
   };
 
@@ -615,6 +1119,14 @@ function processA2AMessage(payload, dispatchFn) {
     return dispatched.then(finalizeTask);
   }
   return finalizeTask(dispatched);
+}
+
+async function processA2AMessageAsync(payload, dispatchFn) {
+  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn);
+  const taskId = `task-${crypto.randomUUID()}`;
+  const resolvedDispatch = await dispatchFn(from, to, text);
+  const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
+  return persistTaskRecordAsync(taskRecord, { prune: true });
 }
 
 function getA2ATask(taskId) {
@@ -634,6 +1146,9 @@ function getA2ATask(taskId) {
           retryNtfsOperationSync(() => fs.unlinkSync(filePath));
         }
       } catch {}
+      if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
+        removeMeshIndexEntrySync(tasksDir, entry.task.metadata.meshId, safeTaskId);
+      }
       return null;
     }
     taskRecord = entry.task;
@@ -643,6 +1158,37 @@ function getA2ATask(taskId) {
   }
 
   const reconciled = reconcileTaskWithMesh(taskRecord);
+  cacheTask(tasksDir, safeTaskId, reconciled);
+  return reconciled;
+}
+
+async function getA2ATaskAsync(taskId) {
+  if (!taskId) return null;
+  const safeTaskId = sanitizeTaskId(taskId);
+  const tasksDir = getA2ATasksDir();
+  const key = getCacheKey(tasksDir, safeTaskId);
+  let taskRecord = null;
+
+  if (tasks.has(key)) {
+    const entry = tasks.get(key);
+    if (entry.expiresAt <= Date.now() || isTaskExpired(entry.task)) {
+      tasks.delete(key);
+      try {
+        const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
+        await retryNtfsOperation(() => fs.promises.unlink(filePath));
+      } catch {}
+      if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
+        await removeMeshIndexEntryAsync(tasksDir, entry.task.metadata.meshId, safeTaskId);
+      }
+      return null;
+    }
+    taskRecord = entry.task;
+  } else {
+    taskRecord = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
+    if (!taskRecord) return null;
+  }
+
+  const reconciled = await reconcileTaskWithMeshAsync(taskRecord);
   cacheTask(tasksDir, safeTaskId, reconciled);
   return reconciled;
 }
@@ -671,6 +1217,32 @@ function cancelA2ATask(taskId) {
   };
 
   return persistTaskRecord(canceledTask);
+}
+
+async function cancelA2ATaskAsync(taskId) {
+  if (!taskId) return null;
+  const safeTaskId = sanitizeTaskId(taskId);
+  const existing = await getA2ATaskAsync(safeTaskId);
+  if (!existing) return null;
+
+  if (existing.status === 'CANCELED') {
+    return existing;
+  }
+
+  if (TERMINAL_A2A_STATUSES.has(existing.status)) {
+    const err = new Error(`Task '${safeTaskId}' is already ${existing.status} and cannot be canceled`);
+    err.statusCode = 409;
+    err.rpcCode = JSON_RPC_ERRORS.TASK_NOT_CANCELABLE;
+    throw err;
+  }
+
+  const canceledTask = {
+    ...existing,
+    status: 'CANCELED',
+    updatedTime: new Date().toISOString()
+  };
+
+  return persistTaskRecordAsync(canceledTask);
 }
 
 async function handleA2AJsonRpc(payload, dispatchFn) {
@@ -709,7 +1281,7 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
         if (!params || typeof params !== 'object') {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, 'Invalid params: message/send requires a params object');
         }
-        const task = await processA2AMessage(params, dispatchFn);
+        const task = await processA2AMessageAsync(params, dispatchFn);
         return createJsonRpcResult(id, task);
       }
 
@@ -718,7 +1290,7 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
         if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, "Invalid params: tasks/get requires 'id' or 'taskId'");
         }
-        const task = getA2ATask(rawTaskId.trim());
+        const task = await getA2ATaskAsync(rawTaskId.trim());
         if (!task) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.TASK_NOT_FOUND, `Task not found: ${rawTaskId.trim()}`);
         }
@@ -730,7 +1302,7 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
         if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, "Invalid params: tasks/cancel requires 'id' or 'taskId'");
         }
-        const task = cancelA2ATask(rawTaskId.trim());
+        const task = await cancelA2ATaskAsync(rawTaskId.trim());
         if (!task) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.TASK_NOT_FOUND, `Task not found: ${rawTaskId.trim()}`);
         }
@@ -755,15 +1327,27 @@ module.exports = {
   JSON_RPC_ERRORS,
   generateAgentCard,
   processA2AMessage,
+  processA2AMessageAsync,
   getA2ATask,
+  getA2ATaskAsync,
   cancelA2ATask,
+  cancelA2ATaskAsync,
   isJsonRpcRequest,
   handleA2AJsonRpc,
   createJsonRpcResult,
   createJsonRpcError,
   syncA2ATaskFromMeshAck,
+  syncA2ATaskFromMeshAckAsync,
+  persistTaskRecord,
+  persistTaskRecordAsync,
+  loadTaskFromDisk,
+  loadTaskFromDiskAsync,
+  reconcileTaskWithMesh,
+  reconcileTaskWithMeshAsync,
   getA2ATasksDir,
+  getA2AMeshIndexDir,
   sanitizeTaskId,
   pruneExpiredTaskFiles,
+  pruneExpiredTaskFilesAsync,
   clearA2ATaskCache
 };

@@ -6,13 +6,13 @@ const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAs
 const { spawnAgent } = require('../controllers/spawner');
 const {
   generateAgentCard,
-  processA2AMessage,
-  getA2ATask,
+  processA2AMessageAsync,
+  getA2ATaskAsync,
   isJsonRpcRequest,
   handleA2AJsonRpc,
   createJsonRpcError,
   JSON_RPC_ERRORS,
-  syncA2ATaskFromMeshAck
+  syncA2ATaskFromMeshAckAsync
 } = require('../bridges/a2a');
 const {
   isAuthorizedRequest,
@@ -210,7 +210,7 @@ async function handleA2ASendMessage(req, res, ctx) {
   }
 
   try {
-    const task = await processA2AMessage(parsed, ctx.dispatchMessage);
+    const task = await processA2AMessageAsync(parsed, ctx.dispatchMessage);
     sendJson(res, 200, task);
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
@@ -228,7 +228,7 @@ async function handleA2AGetTask(req, res, ctx) {
     } catch {
       return sendError(res, 'Malformed task ID encoding', 400);
     }
-    const task = getA2ATask(taskId);
+    const task = await getA2ATaskAsync(taskId);
     if (!task) {
       return sendError(res, 'Task not found', 404);
     }
@@ -473,8 +473,9 @@ async function handleMarkInboxRead(req, res, ctx) {
     if (!agent) {
       return sendError(res, 'agent field or query param required', 400);
     }
-    const marked = await checkAndMarkReadAsync(agent);
-    return sendJson(res, 200, { status: 'marked_read', agent, count: marked.length, messages: marked });
+    const cleanAgent = validateAgentName(agent);
+    const marked = await checkAndMarkReadAsync(cleanAgent);
+    return sendJson(res, 200, { status: 'marked_read', agent: cleanAgent, count: marked.length, messages: marked });
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
   }
@@ -493,7 +494,7 @@ async function handleTaskAck(req, res, ctx) {
       return sendError(res, `Message #${messageId} not found for agent ${agent}`, 404);
     }
     try {
-      syncA2ATaskFromMeshAck(agent, messageId, targetStatus, result, updated.statusUpdatedAt);
+      await syncA2ATaskFromMeshAckAsync(agent, messageId, targetStatus, result, updated.statusUpdatedAt);
     } catch {}
     ctx.broadcastEvent('task_ack', updated);
     sendJson(res, 200, updated);

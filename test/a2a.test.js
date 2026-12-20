@@ -8,15 +8,20 @@ const {
   JSON_RPC_ERRORS,
   generateAgentCard,
   processA2AMessage,
+  processA2AMessageAsync,
   getA2ATask,
+  getA2ATaskAsync,
+  syncA2ATaskFromMeshAckAsync,
   handleA2AJsonRpc,
   getA2ATasksDir,
+  getA2AMeshIndexDir,
   sanitizeTaskId,
   pruneExpiredTaskFiles,
+  pruneExpiredTaskFilesAsync,
   clearA2ATaskCache
 } = require('../src/bridges/a2a');
 const { createServer, dispatchMessage, sendError } = require('../src/core/server');
-const { enqueueDlq } = require('../src/core/dlq');
+const { enqueueDlq, getPoisonDir } = require('../src/core/dlq');
 const { clearInboxSync } = require('../src/core/mesh');
 const { withIsolatedMeshEnv, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
@@ -568,4 +573,103 @@ test('A2A taskId path traversal rejection and configurable TTL pruning', async (
   assert.ok(pruned >= 1, 'Expired task file should be pruned');
   assert.ok(!fs.existsSync(taskFile), 'Expired task file must be removed from disk');
   assert.strictEqual(getA2ATask(shortLived.taskId), null);
+});
+
+test('A2A async storage: DLQ_POISONED reconciliation, reverse index cleanup on prune, and legacy cold-start fallback', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-async-');
+  clearA2ATaskCache();
+
+  const server = createServer();
+  const testPort = await listenEphemeral(server);
+  t.after(() => closeServer(server));
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${server.authToken}`
+  };
+
+  // 1. Async DLQ_POISONED reconciliation via GET /a2a/tasks/:id and JSON-RPC tasks/get
+  const poisonAgent = 'a2a-poison-' + Date.now();
+  const poisonTask = await processA2AMessageAsync({
+    sender: 'external-a2a',
+    recipient: poisonAgent,
+    text: 'Will become poisoned in DLQ'
+  }, dispatchMessage);
+  clearInboxSync(poisonAgent);
+
+  const poisonDir = getPoisonDir();
+  fs.mkdirSync(poisonDir, { recursive: true, mode: 0o700 });
+  const poisonFile = path.join(poisonDir, `${poisonTask.metadata.meshId}.json`);
+  fs.writeFileSync(poisonFile, JSON.stringify({
+    id: poisonTask.metadata.meshId,
+    to: poisonAgent,
+    from: 'external-a2a',
+    failureReason: 'poison pill max retries exceeded',
+    statusUpdatedAt: new Date().toISOString()
+  }), { mode: 0o600 });
+
+  clearA2ATaskCache();
+  const getRes = await fetch(`http://127.0.0.1:${testPort}/a2a/tasks/${encodeURIComponent(poisonTask.taskId)}`, {
+    headers: { Authorization: `Bearer ${server.authToken}` }
+  });
+  assert.strictEqual(getRes.status, 200);
+  const getBody = await getRes.json();
+  assert.strictEqual(getBody.status, 'FAILED');
+  assert.strictEqual(getBody.result, 'poison pill max retries exceeded');
+
+  // Verify reverse index entry exists with 0o600 mode (on POSIX)
+  const tasksDir = getA2ATasksDir();
+  const indexDir = getA2AMeshIndexDir(tasksDir);
+  const indexFile = path.join(indexDir, `${poisonTask.metadata.meshId}.json`);
+  assert.ok(fs.existsSync(indexFile), 'Reverse index file should exist under by-mesh/');
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(indexDir).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(indexFile).mode & 0o777, 0o600);
+  }
+
+  // 2. Legacy cold-start fallback: remove by-mesh/ and clear cache, then syncA2ATaskFromMeshAckAsync still updates task
+  const legacyAgent = 'a2a-legacy-' + Date.now();
+  const legacyTask = await processA2AMessageAsync({
+    sender: 'external-a2a',
+    recipient: legacyAgent,
+    text: 'Legacy disk layout task'
+  }, dispatchMessage);
+  fs.rmSync(indexDir, { recursive: true, force: true });
+  clearA2ATaskCache();
+
+  const synced = await syncA2ATaskFromMeshAckAsync(
+    legacyAgent,
+    legacyTask.metadata.meshId,
+    'COMPLETED',
+    { recoveredFromLegacy: true }
+  );
+  assert.strictEqual(synced.length, 1);
+  assert.strictEqual(synced[0].status, 'COMPLETED');
+  assert.deepStrictEqual(synced[0].result, { recoveredFromLegacy: true });
+  assert.ok(fs.existsSync(path.join(indexDir, `${legacyTask.metadata.meshId}.json`)), 'Cold-start fallback should rebuild by-mesh index');
+
+  // 3. pruneExpiredTaskFilesAsync removes expired task files and their by-mesh/ reverse index entries
+  const prevTtl = process.env.INTERCOM_A2A_TASK_TTL_MS;
+  process.env.INTERCOM_A2A_TASK_TTL_MS = '30';
+  t.after(() => {
+    if (prevTtl === undefined) delete process.env.INTERCOM_A2A_TASK_TTL_MS;
+    else process.env.INTERCOM_A2A_TASK_TTL_MS = prevTtl;
+  });
+
+  const expAgent = 'a2a-exp-' + Date.now();
+  const expTask = await processA2AMessageAsync({
+    sender: 'ttl-client',
+    recipient: expAgent,
+    text: 'Async expiring task'
+  }, dispatchMessage);
+  const expTaskFile = path.join(tasksDir, `${expTask.taskId}.json`);
+  const expIndexFile = path.join(indexDir, `${expTask.metadata.meshId}.json`);
+  assert.ok(fs.existsSync(expTaskFile));
+  assert.ok(fs.existsSync(expIndexFile));
+
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const prunedAsync = await pruneExpiredTaskFilesAsync(tasksDir, true);
+  assert.ok(prunedAsync >= 1);
+  assert.ok(!fs.existsSync(expTaskFile), 'Expired task file must be removed by pruneExpiredTaskFilesAsync');
+  assert.ok(!fs.existsSync(expIndexFile), 'Expired reverse index entry must be removed by pruneExpiredTaskFilesAsync');
+  assert.strictEqual(await getA2ATaskAsync(expTask.taskId), null);
 });
