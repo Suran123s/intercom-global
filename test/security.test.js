@@ -70,7 +70,7 @@ test('getChannelFile restricts files inside MESH_DIR/channels', (t) => {
   const CHANNELS_DIR = path.join(meshDir, 'channels');
   const file = getChannelFile('../../secret');
   assert.strictEqual(path.dirname(file), path.resolve(CHANNELS_DIR));
-  assert.strictEqual(path.basename(file), 'secret.json');
+  assert.strictEqual(path.basename(file), 'secret.jsonl');
 });
 
 test('PiIntercomClient sanitizes agent name and incoming message sender name', (t) => {

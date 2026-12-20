@@ -24,7 +24,8 @@ const {
   safeRename,
   safeRenameSync,
   safeAtomicWriteFile,
-  safeAtomicWriteFileSync
+  safeAtomicWriteFileSync,
+  isActiveTempFile
 } = require('./safe-fs');
 const { metrics } = require('./metrics');
 
@@ -770,6 +771,42 @@ function migrateLegacyMailboxSync(agentName) {
 }
 
 /**
+ * Asynchronously migrates a legacy monolithic mailbox file (mesh/<agent>.json) to discrete message files
+ * @param {string} agentName
+ * @returns {Promise<number>} count of migrated messages
+ */
+async function migrateLegacyMailboxAsync(agentName) {
+  const clean = sanitizeAgentName(agentName);
+  const legacyFile = getInboxFile(clean);
+  try {
+    await fs.promises.access(legacyFile);
+  } catch {
+    return 0;
+  }
+
+  let count = 0;
+  try {
+    const content = await safeReadFile(legacyFile, 'utf8');
+    const parsed = JSON.parse(content);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      for (const item of parsed) {
+        const env = MessageEnvelope.create({
+          sender: item.from || 'legacy',
+          recipient: clean,
+          type: 'task_dispatch',
+          payload: { message: item.message || '' },
+          timestamp: item.timestamp || new Date().toISOString()
+        });
+        await writeMessage(clean, env);
+        count++;
+      }
+    }
+    await retryNtfsOperation(() => fs.promises.unlink(legacyFile));
+  } catch {}
+  return count;
+}
+
+/**
  * Checks if a message envelope is expired based on ttl or expiresAt
  * @param {object} msg 
  * @param {number} [now=Date.now()] 
@@ -834,24 +871,82 @@ function pruneExpiredInbox(inboxDir, dlqDir = null) {
   return { active, pruned };
 }
 
+const DEFAULT_CHANNEL_MAX_MESSAGES = 1000;
+const DEFAULT_CHANNEL_MAX_BYTES = 1024 * 1024; // 1 MB
+const DEFAULT_CHANNEL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_ARCHIVE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_HANDOFF_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_DLQ_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_DLQ_MAX_COUNT = 1000;
+
+function parsePositiveIntConfig(value, envName, fallback) {
+  const raw = value !== undefined && value !== null ? value : (envName ? process.env[envName] : undefined);
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) return fallback;
+  return num;
+}
+
+function parseNonNegativeIntConfig(value, envName, fallback) {
+  const raw = value !== undefined && value !== null ? value : (envName ? process.env[envName] : undefined);
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
+
+function isSafeFsTempOwnedByLivePid(fileName, ageMs, tempTtlMs) {
+  // Matches safe-fs atomic temp pattern: .<base>.<pid>.<8-hex>.tmp
+  const match = /\.(\d+)\.[a-f0-9]{8}\.tmp$/i.exec(fileName);
+  if (!match) return false;
+  const pid = parseInt(match[1], 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const inFlightGraceMs = Math.max(tempTtlMs, 5000);
+  if (ageMs >= inFlightGraceMs) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+async function computeDirStatsAsync(dirPath) {
+  let files = 0;
+  let bytes = 0;
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return { files, bytes };
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      const sub = await computeDirStatsAsync(fullPath);
+      files += sub.files;
+      bytes += sub.bytes;
+    } else if (entry.isFile()) {
+      files++;
+      try {
+        const st = await fs.promises.stat(fullPath);
+        bytes += st.size;
+      } catch {}
+    }
+  }
+  return { files, bytes };
+}
+
 /**
- * Compacts and prunes empty/dead ephemeral mailboxes and orphaned temporary files in mesh/inbox/
- * @param {object} options
- * @param {boolean} [options.dryRun=false] - If true, calculates actions without modifying files
- * @param {boolean} [options.pruneEmpty=true] - Remove empty mailbox directories
- * @param {boolean} [options.removeEmpty] - Alias for pruneEmpty
- * @param {boolean} [options.pruneTemp=true] - Remove orphaned .tmp files older than tempTtlMs
- * @param {number} [options.tempTtlMs=60000] - Age threshold for orphaned .tmp files (default 60s)
- * @param {string} [options.targetMailbox] - Specific mailbox to compact, or null for all
- * @returns {Promise<{
- *   examined: number,
- *   prunedDirs: number,
- *   prunedEmptyMailboxes: string[],
- *   prunedTempFiles: number,
- *   reclaimedBytes: number,
- *   skippedLocked: string[],
- *   dryRun: boolean
- * }>}
+ * Compacts and prunes all mesh stores:
+ * 1. mesh/inbox/    — orphaned .tmp files, expired envelopes (routed to DLQ), empty mailbox dirs
+ * 2. mesh/channels/ — legacy .json -> .jsonl migration, retention trimming, stale .tmp files
+ * 3. mesh/archive/  — expired <YYYY-MM-DD> archive directories older than archiveRetentionMs
+ * 4. mesh/handoffs/ — terminal handoff files (COMPLETED, REJECTED, TIMED_OUT) older than handoffTtlMs
+ * 5. mesh/dlq/      — dead-letter files older than dlqTtlMs or exceeding dlqMaxCount
+ *
+ * When targetMailbox is specified, only that mailbox in mesh/inbox/ is compacted.
  */
 async function compactMailboxes(options = {}) {
   const dryRun = options.dryRun === true;
@@ -864,142 +959,455 @@ async function compactMailboxes(options = {}) {
   const inboxBase = path.join(meshDir, 'inbox');
   const locksDir = path.join(meshDir, 'locks');
   const dlqDir = path.join(meshDir, 'dlq');
+  const channelsDir = path.join(meshDir, 'channels');
+  const archiveDir = path.join(meshDir, 'archive');
+  const handoffsDir = path.join(meshDir, 'handoffs');
+
   const report = {
     examined: 0,
     prunedDirs: 0,
     prunedEmptyMailboxes: [],
     prunedTempFiles: 0,
+    prunedExpired: 0,
+    compactedChannels: 0,
+    trimmedChannelMessages: 0,
+    prunedArchiveDirs: 0,
+    prunedArchiveFiles: 0,
+    prunedHandoffs: 0,
+    prunedDlqFiles: 0,
     reclaimedBytes: 0,
     skippedLocked: [],
     dryRun
   };
 
-  try {
-    await fs.promises.access(inboxBase);
-  } catch {
-    return report;
-  }
-
-  let dirEntries;
-  if (targetMailbox) {
-    const fullDir = path.join(inboxBase, targetMailbox);
-    try {
-      const s = await fs.promises.stat(fullDir);
-      dirEntries = s.isDirectory() ? [{ name: targetMailbox }] : [];
-    } catch {
-      dirEntries = [];
-    }
-  } else {
-    try {
-      const all = await fs.promises.readdir(inboxBase, { withFileTypes: true });
-      dirEntries = all.filter(d => d.isDirectory());
-    } catch {
-      dirEntries = [];
-    }
-  }
-
   const now = Date.now();
 
-  for (const entry of dirEntries) {
-    const entryName = entry.name;
-    const fullDir = path.join(inboxBase, entryName);
-    report.examined++;
-
-    // Safety: Check if mailbox is currently CAS locked
-    const lockDir = path.join(locksDir, `${entryName}.lock`);
-    const isLocked = await fs.promises.access(lockDir).then(() => true, () => false);
-    if (isLocked) {
-      report.skippedLocked.push(entryName);
-      continue;
-    }
-
-    let files;
-    try {
-      files = await fs.promises.readdir(fullDir);
-    } catch {
-      continue;
-    }
-
-    let activeMessagesCount = 0;
-    let prunedTempInMailbox = 0;
-    let prunedExpiredInMailbox = 0;
-    const messageCandidates = [];
-
-    for (const f of files) {
-      if (f.startsWith('.tmp') || f.endsWith('.tmp')) {
-        if (pruneTemp) {
-          const fullFilePath = path.join(fullDir, f);
-          try {
-            const fileStat = await fs.promises.stat(fullFilePath);
-            if (now - fileStat.mtimeMs > tempTtlMs) {
-              report.prunedTempFiles++;
-              prunedTempInMailbox++;
-              report.reclaimedBytes += fileStat.size;
-              if (!dryRun) {
-                await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
-                invalidateInboxCache(fullDir, fullFilePath);
-              }
-            }
-          } catch {}
-        }
-      } else if (/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) {
-        messageCandidates.push(f);
+  // 1. Compact mesh/inbox/
+  const hasInboxBase = await fs.promises.access(inboxBase).then(() => true, () => false);
+  if (hasInboxBase) {
+    let dirEntries;
+    if (targetMailbox) {
+      const fullDir = path.join(inboxBase, targetMailbox);
+      try {
+        const s = await fs.promises.stat(fullDir);
+        dirEntries = s.isDirectory() ? [{ name: targetMailbox }] : [];
+      } catch {
+        dirEntries = [];
+      }
+    } else {
+      try {
+        const all = await fs.promises.readdir(inboxBase, { withFileTypes: true });
+        dirEntries = all.filter(d => d.isDirectory());
+      } catch {
+        dirEntries = [];
       }
     }
 
-    if (options.pruneExpired !== false && messageCandidates.length > 0) {
-      const BATCH_SIZE = 32;
-      for (let i = 0; i < messageCandidates.length; i += BATCH_SIZE) {
-        const batch = messageCandidates.slice(i, i + BATCH_SIZE);
-        await Promise.all(
-          batch.map(async (f) => {
+    for (const entry of dirEntries) {
+      const entryName = entry.name;
+      const fullDir = path.join(inboxBase, entryName);
+      report.examined++;
+
+      // Safety: Check if mailbox is currently CAS locked
+      const lockDir = path.join(locksDir, `${entryName}.lock`);
+      const isLocked = await fs.promises.access(lockDir).then(() => true, () => false);
+      if (isLocked) {
+        report.skippedLocked.push(entryName);
+        continue;
+      }
+
+      let files;
+      try {
+        files = await fs.promises.readdir(fullDir);
+      } catch {
+        continue;
+      }
+
+      let activeMessagesCount = 0;
+      let prunedTempInMailbox = 0;
+      let prunedExpiredInMailbox = 0;
+      const messageCandidates = [];
+
+      for (const f of files) {
+        if (f.startsWith('.tmp') || f.endsWith('.tmp')) {
+          if (pruneTemp) {
             const fullFilePath = path.join(fullDir, f);
+            // Never unlink an in-flight atomic write temporary file
+            if (isActiveTempFile(fullFilePath)) continue;
             try {
-              const raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
-              const msg = JSON.parse(raw);
-              if (isEnvelopeExpired(msg, now)) {
+              const fileStat = await fs.promises.stat(fullFilePath);
+              const ageMs = now - fileStat.mtimeMs;
+              if (ageMs > tempTtlMs && !isSafeFsTempOwnedByLivePid(f, ageMs, tempTtlMs)) {
                 if (!dryRun) {
-                  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-                  msg.deadLetterReason = 'EXPIRED_TTL';
-                  await atomicWriteFile(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2), { baseDir: meshDir });
-                  metrics.recordDlqEnqueue('EXPIRED_TTL');
+                  // Re-check active temp set immediately before unlink to close async race window
+                  if (isActiveTempFile(fullFilePath)) continue;
                   await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
                   invalidateInboxCache(fullDir, fullFilePath);
                 }
-                prunedExpiredInMailbox++;
-                report.prunedExpired = (report.prunedExpired || 0) + 1;
-                return;
+                report.prunedTempFiles++;
+                prunedTempInMailbox++;
+                report.reclaimedBytes += fileStat.size;
               }
             } catch {}
-            activeMessagesCount++;
-          })
-        );
+          }
+        } else if (/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) {
+          messageCandidates.push(f);
+        }
       }
-    } else {
-      activeMessagesCount += messageCandidates.length;
+
+      if (options.pruneExpired !== false && messageCandidates.length > 0) {
+        const BATCH_SIZE = 32;
+        for (let i = 0; i < messageCandidates.length; i += BATCH_SIZE) {
+          const batch = messageCandidates.slice(i, i + BATCH_SIZE);
+          await Promise.all(
+            batch.map(async (f) => {
+              const fullFilePath = path.join(fullDir, f);
+              try {
+                const raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
+                const msg = JSON.parse(raw);
+                if (isEnvelopeExpired(msg, now)) {
+                  if (!dryRun) {
+                    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+                    msg.deadLetterReason = 'EXPIRED_TTL';
+                    await atomicWriteFile(path.join(dlqDir, `expired_${f}`), JSON.stringify(msg, null, 2), { baseDir: meshDir });
+                    metrics.recordDlqEnqueue('EXPIRED_TTL');
+                    await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                    invalidateInboxCache(fullDir, fullFilePath);
+                  }
+                  prunedExpiredInMailbox++;
+                  report.prunedExpired++;
+                  return;
+                }
+              } catch {}
+              activeMessagesCount++;
+            })
+          );
+        }
+      } else {
+        activeMessagesCount += messageCandidates.length;
+      }
+
+      // Prune empty mailbox directories if 0 active messages remain
+      if (pruneEmpty && activeMessagesCount === 0) {
+        const isEmptyNow = dryRun
+          ? (files.length - prunedTempInMailbox - prunedExpiredInMailbox === 0)
+          : true;
+        if (isEmptyNow) {
+          if (!dryRun) {
+            let remainingFiles = [];
+            try {
+              remainingFiles = await fs.promises.readdir(fullDir);
+            } catch {}
+
+            if (remainingFiles.length === 0) {
+              report.prunedEmptyMailboxes.push(entryName);
+              try {
+                await retryNtfsOperation(() => fs.promises.rmdir(fullDir));
+                inboxDirCache.delete(fullDir);
+              } catch {}
+            }
+          } else {
+            report.prunedEmptyMailboxes.push(entryName);
+          }
+        }
+      }
+    }
+  }
+
+  // Unified global store compaction (skipped when compacting a single targetMailbox)
+  if (!targetMailbox) {
+    // 2. Compact mesh/channels/
+    if (options.compactChannels !== false) {
+      const hasChannelsDir = await fs.promises.access(channelsDir).then(() => true, () => false);
+      if (hasChannelsDir) {
+        const channelRetention = {
+          maxMessages: parsePositiveIntConfig(options.channelMaxMessages, 'INTERCOM_CHANNEL_MAX_MESSAGES', DEFAULT_CHANNEL_MAX_MESSAGES),
+          maxBytes: parsePositiveIntConfig(options.channelMaxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES),
+          maxAgeMs: parseNonNegativeIntConfig(options.channelMaxAgeMs, 'INTERCOM_CHANNEL_MAX_AGE_MS', DEFAULT_CHANNEL_MAX_AGE_MS),
+          now
+        };
+
+        let chanFiles = [];
+        try {
+          chanFiles = await fs.promises.readdir(channelsDir);
+        } catch {}
+
+        const channelNames = new Set();
+        for (const f of chanFiles) {
+          if (f.startsWith('.tmp') || f.endsWith('.tmp')) {
+            if (pruneTemp) {
+              const fullFilePath = path.join(channelsDir, f);
+              if (isActiveTempFile(fullFilePath)) continue;
+              try {
+                const st = await fs.promises.stat(fullFilePath);
+                const ageMs = now - st.mtimeMs;
+                if (ageMs > tempTtlMs && !isSafeFsTempOwnedByLivePid(f, ageMs, tempTtlMs)) {
+                  if (!dryRun) {
+                    if (isActiveTempFile(fullFilePath)) continue;
+                    await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                  }
+                  report.prunedTempFiles++;
+                  report.reclaimedBytes += st.size;
+                }
+              } catch {}
+            }
+          } else if (f.endsWith('.jsonl')) {
+            channelNames.add(f.slice(0, -6));
+          } else if (f.endsWith('.json')) {
+            channelNames.add(f.slice(0, -5));
+          }
+        }
+
+        for (const clean of channelNames) {
+          const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
+          const lockDir = path.join(locksDir, `${lockKey}.lock`);
+          const isLocked = await fs.promises.access(lockDir).then(() => true, () => false);
+          if (isLocked) {
+            report.skippedLocked.push(`#${clean}`);
+            continue;
+          }
+
+          const jsonlFile = path.join(channelsDir, `${clean}.jsonl`);
+          const legacyFile = path.join(channelsDir, `${clean}.json`);
+          const hasJsonl = await fs.promises.access(jsonlFile).then(() => true, () => false);
+          const hasLegacy = await fs.promises.access(legacyFile).then(() => true, () => false);
+
+          let existingBytes = 0;
+          const allMessages = [];
+          try {
+            if (hasLegacy) {
+              const legacyStat = await fs.promises.stat(legacyFile);
+              existingBytes += legacyStat.size;
+              const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
+              allMessages.push(...parseChannelLogContent(raw));
+            }
+            if (hasJsonl) {
+              const jsonlStat = await fs.promises.stat(jsonlFile);
+              existingBytes += jsonlStat.size;
+              const raw = await retryNtfsOperation(() => safeReadFile(jsonlFile, 'utf8', { baseDir: meshDir }));
+              allMessages.push(...parseChannelLogContent(raw));
+            }
+          } catch {
+            continue;
+          }
+
+          const { kept, trimmedCount, serialized } = trimChannelMessages(allMessages, channelRetention);
+          const needsMigration = hasLegacy;
+          const needsTrim = trimmedCount > 0;
+
+          if (needsMigration || needsTrim) {
+            const newBytes = Buffer.byteLength(serialized, 'utf8');
+            const reclaimed = Math.max(0, existingBytes - newBytes);
+            report.compactedChannels++;
+            report.trimmedChannelMessages += trimmedCount;
+            report.reclaimedBytes += reclaimed;
+
+            if (!dryRun) {
+              try {
+                await withLock(lockKey, async () => {
+                  await atomicWriteFile(jsonlFile, serialized, { baseDir: meshDir });
+                  if (hasLegacy) {
+                    try {
+                      await retryNtfsOperation(() => fs.promises.unlink(legacyFile));
+                    } catch {}
+                  }
+                }, { ttlMs: 3000, timeoutMs: 2000, meshDir });
+              } catch {
+                // Skip if lock contended during compaction
+              }
+            }
+          }
+        }
+      }
     }
 
-    // Prune empty mailbox directories if 0 active messages remain
-    if (pruneEmpty && activeMessagesCount === 0) {
-      const isEmptyNow = dryRun
-        ? (files.length - prunedTempInMailbox - prunedExpiredInMailbox === 0)
-        : true;
-      if (isEmptyNow) {
-        if (!dryRun) {
-          let remainingFiles = [];
-          try {
-            remainingFiles = await fs.promises.readdir(fullDir);
-          } catch {}
+    // 3. Compact mesh/archive/<YYYY-MM-DD>/
+    if (options.pruneArchive !== false) {
+      const archiveRetentionMs = parseNonNegativeIntConfig(
+        options.archiveRetentionMs,
+        'INTERCOM_ARCHIVE_RETENTION_MS',
+        DEFAULT_ARCHIVE_RETENTION_MS
+      );
+      const hasArchiveDir = await fs.promises.access(archiveDir).then(() => true, () => false);
+      if (hasArchiveDir) {
+        let entries = [];
+        try {
+          entries = await fs.promises.readdir(archiveDir, { withFileTypes: true });
+        } catch {}
 
-          if (remainingFiles.length === 0) {
-            report.prunedEmptyMailboxes.push(entryName);
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) continue;
+          const dateMs = Date.parse(`${entry.name}T23:59:59.999Z`);
+          if (!Number.isFinite(dateMs)) continue;
+          if (now - dateMs > archiveRetentionMs) {
+            const fullDateDir = path.join(archiveDir, entry.name);
             try {
-              await retryNtfsOperation(() => fs.promises.rmdir(fullDir));
-              inboxDirCache.delete(fullDir);
+              await assertNoSymlinkPath(fullDateDir, meshDir);
+              const stats = await computeDirStatsAsync(fullDateDir);
+              if (!dryRun) {
+                await retryNtfsOperation(() => fs.promises.rm(fullDateDir, { recursive: true, force: true }));
+              }
+              report.prunedArchiveDirs++;
+              report.prunedArchiveFiles += stats.files;
+              report.reclaimedBytes += stats.bytes;
             } catch {}
           }
+        }
+      }
+    }
+
+    // 4. Compact mesh/handoffs/ (terminal handoffs older than handoffTtlMs)
+    if (options.pruneHandoffs !== false) {
+      const handoffTtlMs = parseNonNegativeIntConfig(
+        options.handoffTtlMs,
+        'INTERCOM_HANDOFF_TTL_MS',
+        DEFAULT_HANDOFF_TTL_MS
+      );
+      const hasHandoffsDir = await fs.promises.access(handoffsDir).then(() => true, () => false);
+      if (hasHandoffsDir) {
+        let files = [];
+        try {
+          files = await fs.promises.readdir(handoffsDir);
+        } catch {}
+
+        for (const f of files) {
+          const fullFilePath = path.join(handoffsDir, f);
+          if (f.startsWith('.tmp') || f.endsWith('.tmp')) {
+            if (pruneTemp) {
+              if (isActiveTempFile(fullFilePath)) continue;
+              try {
+                const st = await fs.promises.stat(fullFilePath);
+                const ageMs = now - st.mtimeMs;
+                if (ageMs > tempTtlMs && !isSafeFsTempOwnedByLivePid(f, ageMs, tempTtlMs)) {
+                  if (!dryRun) {
+                    if (isActiveTempFile(fullFilePath)) continue;
+                    await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                  }
+                  report.prunedTempFiles++;
+                  report.reclaimedBytes += st.size;
+                }
+              } catch {}
+            }
+            continue;
+          }
+          if (!f.endsWith('.json')) continue;
+
+          const cleanId = f.slice(0, -5);
+          const lockDir = path.join(locksDir, `handoff_${cleanId}.lock`);
+          const isLocked = await fs.promises.access(lockDir).then(() => true, () => false);
+          if (isLocked) {
+            report.skippedLocked.push(`handoff:${cleanId}`);
+            continue;
+          }
+
+          try {
+            const st = await fs.promises.stat(fullFilePath);
+            const raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
+            const record = JSON.parse(raw);
+            if (!record || !TERMINAL_HANDOFF_STATES.has(record.status)) continue;
+            const refTimeStr = record.completedAt || record.rejectedAt || record.expiresAt || record.createdAt;
+            const refMs = refTimeStr ? Date.parse(refTimeStr) : NaN;
+            const effectiveMs = Number.isFinite(refMs) ? refMs : st.mtimeMs;
+            if (now - effectiveMs > handoffTtlMs) {
+              if (!dryRun) {
+                await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+              }
+              report.prunedHandoffs++;
+              report.reclaimedBytes += st.size;
+            }
+          } catch {}
+        }
+      }
+    }
+
+    // 5. Compact mesh/dlq/ (expired or over max count)
+    if (options.pruneDlq !== false) {
+      const dlqTtlMs = parseNonNegativeIntConfig(options.dlqTtlMs, 'INTERCOM_DLQ_TTL_MS', DEFAULT_DLQ_TTL_MS);
+      const dlqMaxCount = parsePositiveIntConfig(options.dlqMaxCount, 'INTERCOM_DLQ_MAX_COUNT', DEFAULT_DLQ_MAX_COUNT);
+      const hasDlqDir = await fs.promises.access(dlqDir).then(() => true, () => false);
+      if (hasDlqDir) {
+        const dlqLockDir = path.join(locksDir, 'dlq_storage.lock');
+        const isDlqLocked = await fs.promises.access(dlqLockDir).then(() => true, () => false);
+        if (isDlqLocked) {
+          report.skippedLocked.push('dlq');
         } else {
-          report.prunedEmptyMailboxes.push(entryName);
+          let files = [];
+          try {
+            files = await fs.promises.readdir(dlqDir);
+          } catch {}
+
+          const dlqEntries = [];
+          for (const f of files) {
+            const fullFilePath = path.join(dlqDir, f);
+            if (f.startsWith('.tmp') || f.endsWith('.tmp')) {
+              if (pruneTemp) {
+                if (isActiveTempFile(fullFilePath)) continue;
+                try {
+                  const st = await fs.promises.stat(fullFilePath);
+                  const ageMs = now - st.mtimeMs;
+                  if (ageMs > tempTtlMs && !isSafeFsTempOwnedByLivePid(f, ageMs, tempTtlMs)) {
+                    if (!dryRun) {
+                      if (isActiveTempFile(fullFilePath)) continue;
+                      await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                    }
+                    report.prunedTempFiles++;
+                    report.reclaimedBytes += st.size;
+                  }
+                } catch {}
+              }
+              continue;
+            }
+            if (!f.endsWith('.json')) continue;
+            try {
+              const st = await fs.promises.stat(fullFilePath);
+              if (!st.isFile()) continue;
+              let entryTimeMs = st.mtimeMs;
+              try {
+                const raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
+                const parsed = JSON.parse(raw);
+                const parsedMs = parsed && (parsed.enqueuedAt || parsed.timestamp)
+                  ? Date.parse(parsed.enqueuedAt || parsed.timestamp)
+                  : NaN;
+                if (Number.isFinite(parsedMs)) {
+                  entryTimeMs = Math.min(entryTimeMs, parsedMs);
+                }
+              } catch {}
+              dlqEntries.push({ fullFilePath, size: st.size, timeMs: entryTimeMs });
+            } catch {}
+          }
+
+          // Sort oldest first so over-cap pruning drops oldest entries
+          dlqEntries.sort((a, b) => a.timeMs - b.timeMs);
+
+          const survivors = [];
+          for (const item of dlqEntries) {
+            if (now - item.timeMs > dlqTtlMs) {
+              if (!dryRun) {
+                try {
+                  await retryNtfsOperation(() => fs.promises.unlink(item.fullFilePath));
+                } catch {}
+              }
+              report.prunedDlqFiles++;
+              report.reclaimedBytes += item.size;
+            } else {
+              survivors.push(item);
+            }
+          }
+
+          if (survivors.length > dlqMaxCount) {
+            const overflowCount = survivors.length - dlqMaxCount;
+            for (let i = 0; i < overflowCount; i++) {
+              const item = survivors[i];
+              if (!dryRun) {
+                try {
+                  await retryNtfsOperation(() => fs.promises.unlink(item.fullFilePath));
+                } catch {}
+              }
+              report.prunedDlqFiles++;
+              report.reclaimedBytes += item.size;
+            }
+          }
         }
       }
     }
@@ -2408,7 +2816,128 @@ function getChannelFile(channelName, meshDir = getMeshDir()) {
     try { safeMkdirSync(channelsDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }); } catch {}
   }
   const resolvedDir = path.resolve(channelsDir);
+  return path.join(resolvedDir, `${clean}.jsonl`);
+}
+
+function getLegacyChannelFile(channelName, meshDir = getMeshDir()) {
+  const clean = sanitizeName((channelName || '').replace(/^#/, ''));
+  const channelsDir = path.join(meshDir, 'channels');
+  const resolvedDir = path.resolve(channelsDir);
   return path.join(resolvedDir, `${clean}.json`);
+}
+
+function parseChannelLogContent(raw) {
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  const messages = [];
+  const lines = trimmed.split('\n');
+  for (const line of lines) {
+    const l = line.trim();
+    if (!l) continue;
+    try {
+      const obj = JSON.parse(l);
+      if (obj && typeof obj === 'object') {
+        messages.push(obj);
+      }
+    } catch {}
+  }
+  return messages;
+}
+
+function serializeChannelJsonl(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  return messages.map(m => JSON.stringify(m)).join('\n') + '\n';
+}
+
+function trimChannelMessages(messages, options = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const maxMessages = parsePositiveIntConfig(options.maxMessages, 'INTERCOM_CHANNEL_MAX_MESSAGES', DEFAULT_CHANNEL_MAX_MESSAGES);
+  const maxBytes = parsePositiveIntConfig(options.maxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES);
+  const maxAgeMs = parseNonNegativeIntConfig(options.maxAgeMs, 'INTERCOM_CHANNEL_MAX_AGE_MS', DEFAULT_CHANNEL_MAX_AGE_MS);
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+
+  let kept = list;
+  if (maxAgeMs > 0) {
+    kept = kept.filter((m) => {
+      if (!m || !m.timestamp) return true;
+      const ts = Date.parse(m.timestamp);
+      if (!Number.isFinite(ts)) return true;
+      return (now - ts) <= maxAgeMs;
+    });
+  }
+
+  if (kept.length > maxMessages) {
+    kept = kept.slice(-maxMessages);
+  }
+
+  // Enforce maxBytes by dropping oldest lines until serialized byte size <= maxBytes
+  const lines = kept.map(m => JSON.stringify(m));
+  let totalBytes = 0;
+  for (const l of lines) {
+    totalBytes += Buffer.byteLength(l, 'utf8') + 1;
+  }
+
+  let startIdx = 0;
+  while (startIdx < lines.length && totalBytes > maxBytes) {
+    totalBytes -= (Buffer.byteLength(lines[startIdx], 'utf8') + 1);
+    startIdx++;
+  }
+
+  if (startIdx > 0) {
+    kept = kept.slice(startIdx);
+  }
+
+  const trimmedCount = Math.max(0, list.length - kept.length);
+  const serialized = serializeChannelJsonl(kept);
+  return { kept, trimmedCount, serialized };
+}
+
+function parseTimestampFilter(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  const asNum = Number(val);
+  if (Number.isFinite(asNum) && String(val).trim() !== '') return asNum;
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function applyChannelPagination(messages, options = {}) {
+  let result = Array.isArray(messages) ? messages : [];
+  if (!options || typeof options !== 'object') return result;
+
+  const sinceMs = parseTimestampFilter(options.since);
+  const beforeMs = parseTimestampFilter(options.before);
+
+  if (sinceMs !== null) {
+    result = result.filter((m) => {
+      const ts = m && m.timestamp ? Date.parse(m.timestamp) : NaN;
+      return Number.isFinite(ts) && ts > sinceMs;
+    });
+  }
+
+  if (beforeMs !== null) {
+    result = result.filter((m) => {
+      const ts = m && m.timestamp ? Date.parse(m.timestamp) : NaN;
+      return Number.isFinite(ts) && ts < beforeMs;
+    });
+  }
+
+  const rawLimit = options.limit !== undefined && options.limit !== null ? Number(options.limit) : null;
+  if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit > 0) {
+    const limit = Math.floor(rawLimit);
+    if (result.length > limit) {
+      result = result.slice(-limit);
+    }
+  }
+
+  return result;
 }
 
 function writeInbox(agentName, messages) {
@@ -2463,151 +2992,294 @@ async function checkAndMarkReadAsync(agentName) {
   }, { ttlMs: 3000, timeoutMs: 10000 });
 }
 
-function sendChannelMessage(channelName, from, message) {
+function sendChannelMessage(channelName, from, message, options = {}) {
   const normChannel = '#' + (channelName || 'general').replace(/^#/, '');
   const clean = sanitizeName(normChannel.replace(/^#/, ''));
-  const file = getChannelFile(clean);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const file = getChannelFile(clean, meshDir);
+  const legacyFile = getLegacyChannelFile(clean, meshDir);
   const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
 
   return withLockSync(lockKey, () => {
-    let history = [];
-    if (fs.existsSync(file)) {
+    // Transparently migrate legacy .json array file to .jsonl on write
+    if (fs.existsSync(legacyFile)) {
       try {
-        const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8'));
-        history = JSON.parse(raw);
-        if (!Array.isArray(history)) history = [];
-      } catch {
-        history = [];
+        const legacyRaw = retryNtfsOperationSync(() => safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir }));
+        const legacyMessages = parseChannelLogContent(legacyRaw);
+        const existingMessages = fs.existsSync(file)
+          ? parseChannelLogContent(retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir })))
+          : [];
+        const merged = [...legacyMessages, ...existingMessages];
+        atomicWriteFileSync(file, serializeChannelJsonl(merged), { baseDir: meshDir });
+        try { retryNtfsOperationSync(() => fs.unlinkSync(legacyFile)); } catch {}
+      } catch {}
+    }
+
+    const msgObj = {
+      id: `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+      from: from || 'operator',
+      channel: normChannel,
+      message,
+      timestamp: new Date().toISOString()
+    };
+
+    const line = JSON.stringify(msgObj) + '\n';
+    assertNoSymlinkPathSync(file, meshDir);
+    retryNtfsOperationSync(() => fs.appendFileSync(file, line, { encoding: 'utf8', mode: FILE_MODE }));
+
+    // Enforce bounded retention if file exceeds configured byte or message cap
+    const maxBytes = parsePositiveIntConfig(options.maxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES);
+    const maxMessages = parsePositiveIntConfig(options.maxMessages, 'INTERCOM_CHANNEL_MAX_MESSAGES', DEFAULT_CHANNEL_MAX_MESSAGES);
+    const explicitCap = options.maxMessages !== undefined || options.maxBytes !== undefined || options.maxAgeMs !== undefined
+      || process.env.INTERCOM_CHANNEL_MAX_MESSAGES !== undefined || process.env.INTERCOM_CHANNEL_MAX_BYTES !== undefined;
+    try {
+      const st = fs.statSync(file);
+      if (st.size > maxBytes || (explicitCap && st.size > maxMessages * 40)) {
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
+        const all = parseChannelLogContent(raw);
+        const { trimmedCount, serialized } = trimChannelMessages(all, {
+          maxMessages,
+          maxBytes,
+          maxAgeMs: options.maxAgeMs
+        });
+        if (trimmedCount > 0) {
+          atomicWriteFileSync(file, serialized, { baseDir: meshDir });
+        }
+      }
+    } catch {}
+
+    return msgObj;
+  }, { ttlMs: 3000, timeoutMs: 10000, meshDir });
+}
+
+async function sendChannelMessageAsync(channelName, from, message, options = {}) {
+  const normChannel = '#' + (channelName || 'general').replace(/^#/, '');
+  const clean = sanitizeName(normChannel.replace(/^#/, ''));
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const channelsDir = path.join(meshDir, 'channels');
+  await safeMkdir(channelsDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+  const file = path.join(path.resolve(channelsDir), `${clean}.jsonl`);
+  const legacyFile = path.join(path.resolve(channelsDir), `${clean}.json`);
+  const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
+
+  return withLock(lockKey, async () => {
+    // Transparently migrate legacy .json array file to .jsonl on write
+    const hasLegacy = await fs.promises.access(legacyFile).then(() => true, () => false);
+    if (hasLegacy) {
+      try {
+        const legacyRaw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
+        const legacyMessages = parseChannelLogContent(legacyRaw);
+        const hasJsonl = await fs.promises.access(file).then(() => true, () => false);
+        const existingMessages = hasJsonl
+          ? parseChannelLogContent(await retryNtfsOperation(() => safeReadFile(file, 'utf8', { baseDir: meshDir })))
+          : [];
+        const merged = [...legacyMessages, ...existingMessages];
+        await atomicWriteFile(file, serializeChannelJsonl(merged), { baseDir: meshDir });
+        try { await retryNtfsOperation(() => fs.promises.unlink(legacyFile)); } catch {}
+      } catch {}
+    }
+
+    const msgObj = {
+      id: `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+      from: from || 'operator',
+      channel: normChannel,
+      message,
+      timestamp: new Date().toISOString()
+    };
+
+    const line = JSON.stringify(msgObj) + '\n';
+    await assertNoSymlinkPath(file, meshDir);
+    await retryNtfsOperation(() => fs.promises.appendFile(file, line, { encoding: 'utf8', mode: FILE_MODE }));
+
+    // Enforce bounded retention if file exceeds configured byte or message cap
+    const maxBytes = parsePositiveIntConfig(options.maxBytes, 'INTERCOM_CHANNEL_MAX_BYTES', DEFAULT_CHANNEL_MAX_BYTES);
+    const maxMessages = parsePositiveIntConfig(options.maxMessages, 'INTERCOM_CHANNEL_MAX_MESSAGES', DEFAULT_CHANNEL_MAX_MESSAGES);
+    const explicitCap = options.maxMessages !== undefined || options.maxBytes !== undefined || options.maxAgeMs !== undefined
+      || process.env.INTERCOM_CHANNEL_MAX_MESSAGES !== undefined || process.env.INTERCOM_CHANNEL_MAX_BYTES !== undefined;
+    try {
+      const st = await fs.promises.stat(file);
+      if (st.size > maxBytes || (explicitCap && st.size > maxMessages * 40)) {
+        const raw = await retryNtfsOperation(() => safeReadFile(file, 'utf8', { baseDir: meshDir }));
+        const all = parseChannelLogContent(raw);
+        const { trimmedCount, serialized } = trimChannelMessages(all, {
+          maxMessages,
+          maxBytes,
+          maxAgeMs: options.maxAgeMs
+        });
+        if (trimmedCount > 0) {
+          await atomicWriteFile(file, serialized, { baseDir: meshDir });
+        }
+      }
+    } catch {}
+
+    return msgObj;
+  }, { ttlMs: 3000, timeoutMs: 10000, meshDir });
+}
+
+function readChannel(channelName, options = {}) {
+  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const file = getChannelFile(clean, meshDir);
+  const legacyFile = getLegacyChannelFile(clean, meshDir);
+  const messages = [];
+
+  if (fs.existsSync(legacyFile)) {
+    try {
+      const raw = retryNtfsOperationSync(() => safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir }));
+      messages.push(...parseChannelLogContent(raw));
+    } catch {}
+  }
+  if (fs.existsSync(file)) {
+    try {
+      const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
+      messages.push(...parseChannelLogContent(raw));
+    } catch {}
+  }
+
+  return applyChannelPagination(messages, options);
+}
+
+async function readChannelAsync(channelName, options = {}) {
+  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const channelsDir = path.join(meshDir, 'channels');
+  const file = path.join(path.resolve(channelsDir), `${clean}.jsonl`);
+  const legacyFile = path.join(path.resolve(channelsDir), `${clean}.json`);
+  const messages = [];
+
+  try {
+    const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
+    messages.push(...parseChannelLogContent(raw));
+  } catch {}
+  try {
+    const raw = await retryNtfsOperation(() => safeReadFile(file, 'utf8', { baseDir: meshDir }));
+    messages.push(...parseChannelLogContent(raw));
+  } catch {}
+
+  return applyChannelPagination(messages, options);
+}
+
+function clearChannel(channelName, options = {}) {
+  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const file = getChannelFile(clean, meshDir);
+  const legacyFile = getLegacyChannelFile(clean, meshDir);
+  if (!fs.existsSync(file) && !fs.existsSync(legacyFile)) return true;
+  const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
+
+  return withLockSync(lockKey, () => {
+    let ok = true;
+    for (const target of [file, legacyFile]) {
+      if (fs.existsSync(target)) {
+        try {
+          retryNtfsOperationSync(() => fs.unlinkSync(target));
+        } catch {
+          ok = false;
+        }
       }
     }
-
-    const msgObj = {
-      id: `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
-      from: from || 'operator',
-      channel: normChannel,
-      message,
-      timestamp: new Date().toISOString()
-    };
-
-    history.push(msgObj);
-    atomicWriteFileSync(file, JSON.stringify(history, null, 2));
-
-    return msgObj;
-  }, { ttlMs: 3000, timeoutMs: 10000 });
+    return ok;
+  }, { meshDir });
 }
 
-async function sendChannelMessageAsync(channelName, from, message) {
-  const normChannel = '#' + (channelName || 'general').replace(/^#/, '');
-  const clean = sanitizeName(normChannel.replace(/^#/, ''));
-  const channelsDir = path.join(getMeshDir(), 'channels');
-  await fs.promises.mkdir(channelsDir, { recursive: true });
-  const file = path.join(path.resolve(channelsDir), `${clean}.json`);
-
-  return withLock(`channel_${clean}`, async () => {
-    let history = [];
-    try {
-      const raw = await retryNtfsOperation(() => fs.promises.readFile(file, 'utf8'));
-      history = JSON.parse(raw);
-      if (!Array.isArray(history)) history = [];
-    } catch {
-      history = [];
-    }
-
-    const msgObj = {
-      id: `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
-      from: from || 'operator',
-      channel: normChannel,
-      message,
-      timestamp: new Date().toISOString()
-    };
-
-    history.push(msgObj);
-    await atomicWriteFile(file, JSON.stringify(history, null, 2));
-
-    return msgObj;
-  }, { ttlMs: 3000, timeoutMs: 10000 });
-}
-
-function readChannel(channelName) {
-  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
-  const file = getChannelFile(clean);
-  if (!fs.existsSync(file)) return [];
-  try {
-    const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8'));
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
-}
-
-async function readChannelAsync(channelName) {
-  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
-  const channelsDir = path.join(getMeshDir(), 'channels');
-  const file = path.join(path.resolve(channelsDir), `${clean}.json`);
-  try {
-    const raw = await retryNtfsOperation(() => fs.promises.readFile(file, 'utf8'));
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
-}
-
-function clearChannel(channelName) {
-  const clean = sanitizeName((channelName || 'general').replace(/^#/, ''));
-  const file = getChannelFile(clean);
-  if (!fs.existsSync(file)) return true;
-  const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-
-  return withLockSync(lockKey, () => {
-    try {
-      retryNtfsOperationSync(() => fs.unlinkSync(file));
-      return true;
-    } catch {
-      return false;
-    }
-  });
-}
-
-function listChannels() {
-  const channelsDir = path.join(getMeshDir(), 'channels');
+function listChannels(options = {}) {
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const includeMessages = Boolean(options && options.includeMessages);
+  const channelsDir = path.join(meshDir, 'channels');
   if (!fs.existsSync(channelsDir)) return [];
   try {
     const files = fs.readdirSync(channelsDir);
-    return files.filter(f => f.endsWith('.json') && !f.startsWith('.tmp_')).map(f => {
-      const name = '#' + f.replace('.json', '');
-      try {
-        const content = JSON.parse(fs.readFileSync(path.join(channelsDir, f), 'utf8'));
-        return { name, total: Array.isArray(content) ? content.length : 0, messages: content };
-      } catch {
-        return { name, total: 0, messages: [] };
+    const channelMap = new Map();
+    for (const f of files) {
+      if (f.startsWith('.tmp') || f.endsWith('.tmp')) continue;
+      if (f.endsWith('.jsonl')) {
+        const clean = f.slice(0, -6);
+        channelMap.set(clean, { ...(channelMap.get(clean) || {}), jsonl: f });
+      } else if (f.endsWith('.json')) {
+        const clean = f.slice(0, -5);
+        channelMap.set(clean, { ...(channelMap.get(clean) || {}), json: f });
       }
-    });
+    }
+
+    const result = [];
+    for (const [clean, entry] of channelMap.entries()) {
+      const name = '#' + clean;
+      let bytes = 0;
+      const messages = [];
+      for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+        const fullPath = path.join(channelsDir, fname);
+        try {
+          bytes += fs.statSync(fullPath).size;
+          const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir });
+          messages.push(...parseChannelLogContent(raw));
+        } catch {}
+      }
+      const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
+      const summary = {
+        name,
+        total: messages.length,
+        bytes,
+        lastTimestamp
+      };
+      if (includeMessages) {
+        summary.messages = messages;
+      }
+      result.push(summary);
+    }
+    return result;
   } catch {
     return [];
   }
 }
 
-async function listChannelsAsync() {
-  const channelsDir = path.join(getMeshDir(), 'channels');
+async function listChannelsAsync(options = {}) {
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const includeMessages = Boolean(options && options.includeMessages);
+  const channelsDir = path.join(meshDir, 'channels');
   let files;
   try {
     files = await fs.promises.readdir(channelsDir);
   } catch {
     return [];
   }
-  const jsonFiles = files.filter(f => f.endsWith('.json') && !f.startsWith('.tmp_'));
+
+  const channelMap = new Map();
+  for (const f of files) {
+    if (f.startsWith('.tmp') || f.endsWith('.tmp')) continue;
+    if (f.endsWith('.jsonl')) {
+      const clean = f.slice(0, -6);
+      channelMap.set(clean, { ...(channelMap.get(clean) || {}), jsonl: f });
+    } else if (f.endsWith('.json')) {
+      const clean = f.slice(0, -5);
+      channelMap.set(clean, { ...(channelMap.get(clean) || {}), json: f });
+    }
+  }
+
   return Promise.all(
-    jsonFiles.map(async (f) => {
-      const name = '#' + f.replace('.json', '');
-      try {
-        const raw = await fs.promises.readFile(path.join(channelsDir, f), 'utf8');
-        const content = JSON.parse(raw);
-        return { name, total: Array.isArray(content) ? content.length : 0, messages: content };
-      } catch {
-        return { name, total: 0, messages: [] };
+    Array.from(channelMap.entries()).map(async ([clean, entry]) => {
+      const name = '#' + clean;
+      let bytes = 0;
+      const messages = [];
+      for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+        const fullPath = path.join(channelsDir, fname);
+        try {
+          const st = await fs.promises.stat(fullPath);
+          bytes += st.size;
+          const raw = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
+          messages.push(...parseChannelLogContent(raw));
+        } catch {}
       }
+      const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
+      const summary = {
+        name,
+        total: messages.length,
+        bytes,
+        lastTimestamp
+      };
+      if (includeMessages) {
+        summary.messages = messages;
+      }
+      return summary;
     })
   );
 }
@@ -3010,6 +3682,7 @@ module.exports = {
   writeMessagesBatch,
   writeMessagesBatchSync,
   migrateLegacyMailboxSync,
+  migrateLegacyMailboxAsync,
   compactMailboxes,
   readInbox,
   readInboxAsync,
@@ -3072,6 +3745,10 @@ module.exports = {
   safeWriteJson,
   getInboxFile,
   getChannelFile,
+  getLegacyChannelFile,
+  DEFAULT_CHANNEL_MAX_MESSAGES,
+  DEFAULT_CHANNEL_MAX_BYTES,
+  DEFAULT_CHANNEL_MAX_AGE_MS,
   writeInbox,
   checkAndMarkRead,
   checkAndMarkReadAsync,

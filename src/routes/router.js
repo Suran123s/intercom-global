@@ -1,6 +1,6 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
-const { readInbox, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { readInboxAsync, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
 const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const { generateAgentCard, processA2AMessage, getA2ATask } = require('../bridges/a2a');
@@ -239,13 +239,43 @@ async function handleEventsStream(req, res, ctx) {
     return ctx.handleSseConnect(req, res, ctx.parsedUrl);
   }
 
+  // Prune dead or already-ended sockets before checking connection limit
+  if (ctx.sseClients) {
+    for (const client of Array.from(ctx.sseClients)) {
+      if (!client || client.destroyed || client.writableEnded || (client.socket && client.socket.destroyed)) {
+        ctx.sseClients.delete(client);
+      }
+    }
+  }
+
+  const rawMax = ctx.maxSseClients !== undefined && ctx.maxSseClients !== null
+    ? ctx.maxSseClients
+    : process.env.INTERCOM_MAX_SSE_CLIENTS;
+  const parsedMax = Number(rawMax);
+  const maxSseClients = (Number.isFinite(parsedMax) && parsedMax > 0 && Number.isInteger(parsedMax)) ? parsedMax : 100;
+
+  if (ctx.sseClients && ctx.sseClients.size >= maxSseClients) {
+    res.writeHead(429, getSecurityHeaders({
+      'Content-Type': 'application/json',
+      'Retry-After': '5'
+    }));
+    return res.end(JSON.stringify({
+      error: `Too Many Requests: SSE connection limit (${maxSseClients}) reached`
+    }));
+  }
+
   res.writeHead(200, getSecurityHeaders({
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-store, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no'
   }));
-  res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
+  try {
+    res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
+  } catch {
+    try { res.destroy(); } catch {}
+    return;
+  }
   ctx.sseClients.add(res);
 
   let cleaned = false;
@@ -255,15 +285,21 @@ async function handleEventsStream(req, res, ctx) {
     ctx.sseClients.delete(res);
     req.removeListener('close', cleanup);
     req.removeListener('error', cleanup);
+    req.removeListener('timeout', cleanup);
     res.removeListener('close', cleanup);
     res.removeListener('error', cleanup);
+    res.removeListener('timeout', cleanup);
+    res.removeListener('finish', cleanup);
     try { if (!res.writableEnded) res.end(); } catch {}
   };
 
   req.on('close', cleanup);
   req.on('error', cleanup);
+  req.on('timeout', cleanup);
   res.on('close', cleanup);
   res.on('error', cleanup);
+  res.on('timeout', cleanup);
+  res.on('finish', cleanup);
 }
 
 // 5. Standard Intercom REST Send
@@ -314,7 +350,8 @@ async function handleChannelSend(req, res, ctx) {
 // 8. List Pub/Sub Channels
 async function handleListChannels(req, res, ctx) {
   try {
-    const channels = await listChannelsAsync();
+    const includeMessages = ctx.parsedUrl.searchParams.get('includeMessages') === 'true';
+    const channels = await listChannelsAsync({ includeMessages });
     sendJson(res, 200, channels);
   } catch (err) {
     sendError(res, err, 500);
@@ -334,7 +371,20 @@ async function handleReadChannel(req, res, ctx) {
     return sendError(res, 'Invalid channel name', 400);
   }
   try {
-    const messages = await readChannelAsync(channel);
+    const readOptions = {};
+    const limitParam = ctx.parsedUrl.searchParams.get('limit');
+    if (limitParam !== null && limitParam !== '') {
+      const parsedLimit = Number(limitParam);
+      if (Number.isFinite(parsedLimit) && parsedLimit > 0) {
+        readOptions.limit = Math.floor(parsedLimit);
+      }
+    }
+    const beforeParam = ctx.parsedUrl.searchParams.get('before');
+    if (beforeParam) readOptions.before = beforeParam;
+    const sinceParam = ctx.parsedUrl.searchParams.get('since');
+    if (sinceParam) readOptions.since = sinceParam;
+
+    const messages = await readChannelAsync(channel, readOptions);
     sendJson(res, 200, messages);
   } catch (err) {
     sendError(res, err, 400);
@@ -349,7 +399,7 @@ async function handleReadInbox(req, res, ctx) {
   }
   try {
     const cleanAgent = validateAgentName(agent);
-    const messages = await readInbox(cleanAgent);
+    const messages = await readInboxAsync(cleanAgent);
     const serialized = messages.map(m => (m && typeof m.toJSON === 'function' ? m.toJSON() : m));
     sendJson(res, 200, serialized);
   } catch (err) {

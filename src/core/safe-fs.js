@@ -11,6 +11,14 @@ const O_NOFOLLOW = (!IS_WIN && fs.constants && typeof fs.constants.O_NOFOLLOW ==
   ? fs.constants.O_NOFOLLOW
   : 0;
 
+// Tracks in-flight atomic write temporary file paths so concurrent compaction never unlinks them
+const activeTempFiles = new Set();
+
+function isActiveTempFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  return activeTempFiles.has(path.resolve(filePath));
+}
+
 const CONTROL_CHARS_REGEX = /[\x00-\x1f\x7f]/;
 const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
 
@@ -524,10 +532,12 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
   const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
+  const resolvedTmpPath = path.resolve(tmpPath);
 
   await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir });
   await assertNoSymlinkPath(targetPath, baseDir);
 
+  activeTempFiles.add(resolvedTmpPath);
   try {
     await retryNtfsOperation(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -567,6 +577,7 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
     });
     await retryNtfsOperation(() => safeRename(tmpPath, targetPath, { baseDir }));
   } finally {
+    activeTempFiles.delete(resolvedTmpPath);
     try {
       if (fs.existsSync(tmpPath)) {
         await retryNtfsOperation(() => fs.promises.unlink(tmpPath));
@@ -591,10 +602,12 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
   const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
+  const resolvedTmpPath = path.resolve(tmpPath);
 
   safeMkdirSync(dir, { recursive: true, mode: DIR_MODE, baseDir });
   assertNoSymlinkPathSync(targetPath, baseDir);
 
+  activeTempFiles.add(resolvedTmpPath);
   try {
     retryNtfsOperationSync(() => {
       if (IS_WIN || !O_NOFOLLOW) {
@@ -623,6 +636,7 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
     });
     retryNtfsOperationSync(() => safeRenameSync(tmpPath, targetPath, { baseDir }));
   } finally {
+    activeTempFiles.delete(resolvedTmpPath);
     try {
       if (fs.existsSync(tmpPath)) {
         retryNtfsOperationSync(() => fs.unlinkSync(tmpPath));
@@ -651,5 +665,6 @@ module.exports = {
   safeRename,
   safeRenameSync,
   safeAtomicWriteFile,
-  safeAtomicWriteFileSync
+  safeAtomicWriteFileSync,
+  isActiveTempFile
 };
