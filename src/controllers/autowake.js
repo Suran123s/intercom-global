@@ -83,7 +83,9 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
         try { socket.end(); } catch {}
         done({ delivered: true, method: 'pi-intercom-ipc', target: targetName });
       }, 400);
+      if (typeof endTimer.unref === 'function') endTimer.unref();
     }, 150);
+    if (typeof registerTimer.unref === 'function') registerTimer.unref();
   });
 
   // Safety timeout in case pipe hangs
@@ -91,9 +93,11 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
     try { socket.destroy(); } catch {}
     done({ delivered: false, method: 'pi-intercom-ipc', reason: 'Connection timed out' });
   }, 2500);
+  if (typeof socketTimeout.unref === 'function') socketTimeout.unref();
 
   socket.on('error', (err) => {
     if (socketTimeout) { clearTimeout(socketTimeout); socketTimeout = null; }
+    try { socket.destroy(); } catch {}
     if (!isRetry) {
       const spawned = piIntercom.tryAutoSpawnPiBroker();
       if (spawned) {
@@ -103,6 +107,7 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
           retryPending = false;
           wakePiAgent(targetName, message, callback, true);
         }, 1000);
+        if (typeof retryTimer.unref === 'function') retryTimer.unref();
         return;
       }
     }
@@ -173,8 +178,10 @@ function wakeOpenCodeAgent(targetName, message, callback) {
           signal: AbortSignal.timeout(1500)
         });
         if (!promptRes.ok) {
+          try { await promptRes.body?.cancel(); } catch {}
           throw new Error(`HTTP ${promptRes.status}`);
         }
+        try { await promptRes.text(); } catch {}
         return activeSession;
       })
       .then((sess) => {
@@ -219,8 +226,12 @@ function wakeHermesAgent(targetName, message, callback) {
       }),
       signal: AbortSignal.timeout(1500)
     })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      .then(async (res) => {
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch {}
+          throw new Error(`HTTP ${res.status}`);
+        }
+        try { await res.text(); } catch {}
         console.log(`⚡ [AUTOWAKE HERMES] Dispatched prompt to Hermes Gateway API (${baseUrl}).`);
         if (callback) callback({ delivered: true, method: 'hermes-gateway', url: baseUrl });
       })
