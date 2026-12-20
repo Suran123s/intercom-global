@@ -24,7 +24,12 @@
   "scripts": {
     "test": "node --test \"test/*.test.js\" \"test/unit/*.test.js\" \"test/helpers/*.test.js\"",
     "test:unit": "node --test \"test/unit/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage \"test/*.test.js\" \"test/unit/*.test.js\" \"test/helpers/*.test.js\"",
+    "coverage": "npm run test:coverage",
     "test:all": "npm test && node test/empirical_adversarial_m2.js && node test/empirical_adversarial_m3.js && node test/e2e-opencode-hermes.js",
+    "bench:sse": "node benchmark/sse_fanout.js",
+    "benchmark:sse": "node benchmark/sse_fanout.js",
+    "benchmark": "node benchmark/sse_fanout.js && node test/channels-benchmark.js",
     "start": "node bin/intercom.js daemon start",
     "daemon": "node bin/intercom.js daemon",
     "doctor": "node bin/intercom.js doctor",
