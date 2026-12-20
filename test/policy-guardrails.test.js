@@ -10,9 +10,16 @@ const { writeMessage, writeInbox } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const {
   spawnAgent,
+  getProfiles,
   isEndpointReady,
   resolveCommandInvocation
 } = require('../src/controllers/spawner');
+const {
+  validateAllowedCommand,
+  validateSpawnArgs,
+  DEFAULT_ALLOWED_BRIDGE_COMMANDS,
+  DEFAULT_ALLOWED_SPAWN_COMMANDS
+} = require('../src/core/policy');
 const {
   wakeOpenCodeAgent,
   wakeHermesAgent,
@@ -84,7 +91,11 @@ test('SessionBridge blocks untrusted senders and newline injection, and sanitize
 
   delete require.cache[require.resolve('../src/bridges/session-bridge')];
   const { startSessionBridge } = require('../src/bridges/session-bridge');
-  const bridge = startSessionBridge(agent, session, 'node', ['-v'], { meshDir, pollIntervalMs: 60000 });
+  const bridge = startSessionBridge(agent, session, 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
   t.after(() => bridge.stop());
 
   await bridge.pollOnce();
@@ -115,7 +126,8 @@ test('spawnAgent blocks prototype keys, unallowlisted binaries, and non-loopback
       args: ['serve'],
       checkEndpoint: 'http://169.254.169.254/latest/meta-data'
     }
-  }, null, 2));
+  }, null, 2), { mode: 0o600 });
+  fs.chmodSync(configPath, 0o600);
 
   const evilRes = await spawnAgent('evilbin');
   assert.strictEqual(evilRes.success, false);
@@ -239,4 +251,212 @@ test('wakeCloudAgent requires explicit opt-in or caller token, enforces rate lim
   assert.match(rateLimited.reason, /rate limit/i);
   assert.ok(!rateLimited.reason.includes('super-secret-devin-key-12345'));
   assert.strictEqual(fetchCalls, 2);
+});
+
+test('validateAllowedCommand, startSessionBridge, and spawnAgent reject path-prefixed commands and return bare executable names', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-path-spoof-');
+  const configPath = path.join(path.dirname(meshDir), 'agents.config.json');
+  const { startSessionBridge } = require('../src/bridges/session-bridge');
+
+  const spoofedCommands = [
+    '/tmp/untrusted/opencode',
+    './hermes',
+    'subdir/opencode',
+    'C:\\evil\\opencode.exe',
+    'C:opencode.exe',
+    '\\evil\\hermes'
+  ];
+
+  for (const cmd of spoofedCommands) {
+    const bridgeCheck = validateAllowedCommand(cmd, { baseAllowlist: DEFAULT_ALLOWED_BRIDGE_COMMANDS });
+    assert.strictEqual(bridgeCheck.ok, false, `Expected bridge command ${cmd} to be rejected`);
+    assert.match(bridgeCheck.reason, /path-prefixed|bare allowlisted command/i);
+
+    const spawnCheck = validateAllowedCommand(cmd, { baseAllowlist: DEFAULT_ALLOWED_SPAWN_COMMANDS });
+    assert.strictEqual(spawnCheck.ok, false, `Expected spawn command ${cmd} to be rejected`);
+
+    assert.throws(
+      () => startSessionBridge('agent', 's1', cmd, []),
+      /path-prefixed|bare allowlisted command/i,
+      `startSessionBridge must reject ${cmd}`
+    );
+  }
+
+  // Valid bare command returns verified bare executable name
+  const validCheck = validateAllowedCommand('  OpenCode  ', { baseAllowlist: DEFAULT_ALLOWED_SPAWN_COMMANDS });
+  assert.strictEqual(validCheck.ok, true);
+  assert.strictEqual(validCheck.command, 'opencode');
+  assert.strictEqual(validCheck.basename, 'opencode');
+
+  // Spoofed path in agents.config.json is rejected by spawnAgent
+  fs.writeFileSync(configPath, JSON.stringify({
+    spoofed: {
+      name: 'Spoofed OpenCode',
+      command: '/tmp/untrusted/opencode',
+      args: ['serve'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    },
+    spoofedfb: {
+      name: 'Spoofed Fallback',
+      command: 'opencode',
+      fallbackCommand: './opencode',
+      args: ['serve'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    }
+  }, null, 2), { mode: 0o600 });
+  fs.chmodSync(configPath, 0o600);
+
+  const spoofRes = await spawnAgent('spoofed');
+  assert.strictEqual(spoofRes.success, false);
+  assert.match(spoofRes.error, /path-prefixed|bare allowlisted command/i);
+
+  const spoofFbRes = await spawnAgent('spoofedfb');
+  assert.strictEqual(spoofFbRes.success, false);
+  assert.match(spoofFbRes.error, /path-prefixed|bare allowlisted command/i);
+});
+
+test('getProfiles enforces assertSafeConfigFile: quiet on ENOENT, warns & falls back on symlink/writable, loads 0o600 file', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-safe-config-');
+  const configPath = path.join(path.dirname(meshDir), 'agents.config.json');
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  t.after(() => { console.warn = origWarn; });
+
+  // 1. Missing file (ENOENT) -> falls back quietly to DEFAULT_PROFILES
+  const missingProfiles = getProfiles();
+  assert.ok(missingProfiles.opencode);
+  assert.strictEqual(missingProfiles.customagent, undefined);
+  assert.strictEqual(warnings.length, 0, 'Missing agents.config.json should not emit a warning');
+
+  const customPayload = JSON.stringify({
+    customagent: {
+      name: 'Custom Agent',
+      command: 'opencode',
+      args: ['serve']
+    }
+  }, null, 2);
+
+  // 2. Valid regular file with 0o600 permissions -> loads custom profiles without warning
+  fs.writeFileSync(configPath, customPayload, { mode: 0o600 });
+  fs.chmodSync(configPath, 0o600);
+  const validProfiles = getProfiles();
+  assert.ok(validProfiles.customagent, 'Valid 0o600 agents.config.json should load custom profiles');
+  assert.strictEqual(warnings.length, 0);
+
+  if (process.platform !== 'win32') {
+    // 3. Group-writable file (0o660) -> rejected with warning, falls back to DEFAULT_PROFILES
+    fs.chmodSync(configPath, 0o660);
+    const groupWritableProfiles = getProfiles();
+    assert.strictEqual(groupWritableProfiles.customagent, undefined);
+    assert.ok(groupWritableProfiles.opencode);
+    assert.ok(warnings.some((w) => /group-writable/i.test(w)), 'Expected group-writable warning');
+
+    // 4. World-writable file (0o666) -> rejected with warning
+    warnings.length = 0;
+    fs.chmodSync(configPath, 0o666);
+    const worldWritableProfiles = getProfiles();
+    assert.strictEqual(worldWritableProfiles.customagent, undefined);
+    assert.ok(warnings.some((w) => /world-writable/i.test(w)), 'Expected world-writable warning');
+
+    // 5. Symlink -> rejected with warning
+    warnings.length = 0;
+    fs.unlinkSync(configPath);
+    const targetFile = path.join(root, 'real-agents.config.json');
+    fs.writeFileSync(targetFile, customPayload, { mode: 0o600 });
+    fs.chmodSync(targetFile, 0o600);
+    fs.symlinkSync(targetFile, configPath);
+    const symlinkProfiles = getProfiles();
+    assert.strictEqual(symlinkProfiles.customagent, undefined);
+    assert.ok(warnings.some((w) => /symlinks are rejected/i.test(w)), 'Expected symlink warning');
+
+    // 6. Broken symlink -> rejected with warning (not treated as quiet ENOENT)
+    warnings.length = 0;
+    fs.unlinkSync(targetFile);
+    const brokenSymlinkProfiles = getProfiles();
+    assert.strictEqual(brokenSymlinkProfiles.customagent, undefined);
+    assert.ok(warnings.some((w) => /symlinks are rejected/i.test(w)), 'Expected broken symlink warning');
+  }
+});
+
+test('default bridge allowlist rejects node/node.exe and validateSpawnArgs blocks Node evaluation/loader/inspect flags', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-node-guard-');
+  const configPath = path.join(path.dirname(meshDir), 'agents.config.json');
+  const prevBridgeAllow = process.env.INTERCOM_ALLOWED_BRIDGE_COMMANDS;
+  t.after(() => {
+    if (prevBridgeAllow === undefined) delete process.env.INTERCOM_ALLOWED_BRIDGE_COMMANDS;
+    else process.env.INTERCOM_ALLOWED_BRIDGE_COMMANDS = prevBridgeAllow;
+  });
+  delete process.env.INTERCOM_ALLOWED_BRIDGE_COMMANDS;
+
+  const { startSessionBridge } = require('../src/bridges/session-bridge');
+
+  // 1. node and node.exe are not allowed by default in bridge commands
+  assert.strictEqual(DEFAULT_ALLOWED_BRIDGE_COMMANDS.has('node'), false);
+  assert.strictEqual(DEFAULT_ALLOWED_BRIDGE_COMMANDS.has('node.exe'), false);
+  assert.throws(() => startSessionBridge('agent', 's1', 'node', ['-v']), /not in the allowlist/i);
+  assert.throws(() => startSessionBridge('agent', 's1', 'node.exe', ['-v']), /not in the allowlist/i);
+
+  // 2. Blocked Node.js flags (both separate and =-prefixed forms) for node and node.exe
+  const forbiddenFlagCases = [
+    ['-e', 'console.log(1)'],
+    ['--eval', 'console.log(1)'],
+    ['--eval=console.log(1)'],
+    ['-p', '1+1'],
+    ['--print', '1+1'],
+    ['--print=1+1'],
+    ['-r', './preload.js'],
+    ['--require', './preload.js'],
+    ['--require=./preload.js'],
+    ['--import', './preload.mjs'],
+    ['--import=./preload.mjs'],
+    ['--loader', './loader.mjs'],
+    ['--loader=./loader.mjs'],
+    ['--experimental-loader', './loader.mjs'],
+    ['--experimental-loader=./loader.mjs'],
+    ['--input-type', 'module'],
+    ['--input-type=module'],
+    ['--test'],
+    ['--run', 'script'],
+    ['--inspect'],
+    ['--inspect=127.0.0.1:9229'],
+    ['--inspect-brk'],
+    ['--inspect-brk=0.0.0.0:9229']
+  ];
+
+  for (const badArgs of forbiddenFlagCases) {
+    const nodeRes = validateSpawnArgs(badArgs, { command: 'node' });
+    assert.strictEqual(nodeRes.ok, false, `Expected validateSpawnArgs(${JSON.stringify(badArgs)}, { command: 'node' }) to fail`);
+    assert.match(nodeRes.reason, /Node\.js flag/i);
+
+    const nodeExeRes = validateSpawnArgs(badArgs, { command: 'node.exe' });
+    assert.strictEqual(nodeExeRes.ok, false, `Expected validateSpawnArgs(${JSON.stringify(badArgs)}, { command: 'node.exe' }) to fail`);
+
+    // Even when node is explicitly opted in, startSessionBridge must block forbidden flags
+    assert.throws(
+      () => startSessionBridge('agent', 's1', 'node', badArgs, { allowedCommands: ['node'] }),
+      /Node\.js flag/i,
+      `startSessionBridge with opted-in node must reject ${JSON.stringify(badArgs)}`
+    );
+  }
+
+  // 3. Benign args pass for opted-in node, and non-node commands are not blocked by Node-specific flags
+  assert.strictEqual(validateSpawnArgs(['script.js', '--port', '3000'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['-v'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['-p', '4096', '--run', 'task'], { command: 'opencode' }).ok, true);
+
+  // 4. spawnAgent with opted-in node rejects Node evaluation flags
+  fs.writeFileSync(configPath, JSON.stringify({
+    nodeeval: {
+      name: 'Node Eval Agent',
+      command: 'node',
+      args: ['-e', 'process.exit(0)'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    }
+  }, null, 2), { mode: 0o600 });
+  fs.chmodSync(configPath, 0o600);
+
+  const evalSpawnRes = await spawnAgent('nodeeval', { allowedCommands: ['node'] });
+  assert.strictEqual(evalSpawnRes.success, false);
+  assert.match(evalSpawnRes.error, /Node\.js flag/i);
 });

@@ -46,8 +46,6 @@ const DEFAULT_ALLOWED_SPAWN_COMMANDS = new Set([
 ]);
 
 const DEFAULT_ALLOWED_BRIDGE_COMMANDS = new Set([
-  'node',
-  'node.exe',
   'opencode',
   'opencode.cmd',
   'opencode.exe',
@@ -68,6 +66,23 @@ const DEFAULT_ALLOWED_BRIDGE_COMMANDS = new Set([
   'gemini.exe',
   'aider',
   'aider.exe'
+]);
+
+const NODE_FORBIDDEN_FLAGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--input-type',
+  '--test',
+  '--run',
+  '--inspect',
+  '--inspect-brk'
 ]);
 
 const DEFAULT_TRUSTED_SENDERS = new Set([
@@ -150,6 +165,12 @@ function validateAllowedCommand(command, options = {}) {
       reason: `Policy guardrail rejected ${context}: path traversal segments ("..") are not permitted in executable paths`
     };
   }
+  if (/[\\/:]/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Policy guardrail rejected ${context}: path-prefixed executables are not permitted; specify a bare allowlisted command name resolved from PATH`
+    };
+  }
 
   const base = normalizeCommandBasename(trimmed);
   if (!base) {
@@ -178,15 +199,17 @@ function validateAllowedCommand(command, options = {}) {
     };
   }
 
-  return { ok: true, command: trimmed, basename: base };
+  return { ok: true, command: base, basename: base };
 }
 
 /**
  * Validates an argument array for spawning child processes.
  * @param {unknown} args
+ * @param {object} [options]
+ * @param {string} [options.command]
  * @returns {{ ok: boolean, args?: string[], reason?: string }}
  */
-function validateSpawnArgs(args) {
+function validateSpawnArgs(args, options = {}) {
   if (args === undefined || args === null) {
     return { ok: true, args: [] };
   }
@@ -196,6 +219,11 @@ function validateSpawnArgs(args) {
       reason: 'Policy guardrail rejected spawn args: args must be an array of strings'
     };
   }
+  const cmdBase = options && typeof options.command === 'string'
+    ? normalizeCommandBasename(options.command)
+    : '';
+  const isNodeCommand = cmdBase === 'node' || cmdBase === 'node.exe';
+
   const sanitized = [];
   for (const arg of args) {
     if (typeof arg !== 'string') {
@@ -209,6 +237,16 @@ function validateSpawnArgs(args) {
         ok: false,
         reason: 'Policy guardrail rejected spawn args: argument contains illegal control characters'
       };
+    }
+    if (isNodeCommand) {
+      const eqIdx = arg.indexOf('=');
+      const flagName = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
+      if (NODE_FORBIDDEN_FLAGS.has(flagName)) {
+        return {
+          ok: false,
+          reason: `Policy guardrail rejected spawn args: Node.js flag "${flagName}" is not permitted`
+        };
+      }
     }
     sanitized.push(arg);
   }
@@ -511,7 +549,7 @@ function assertSafeConfigFile(filePath, options = {}) {
   try {
     st = fs.lstatSync(filePath);
   } catch (err) {
-    return { ok: false, reason: `Unable to stat config file "${filePath}": ${err.message}` };
+    return { ok: false, code: err && err.code, reason: `Unable to stat config file "${filePath}": ${err.message}` };
   }
   if (st.isSymbolicLink()) {
     return { ok: false, reason: `Unsafe config file "${filePath}": symlinks are rejected` };
@@ -538,6 +576,7 @@ module.exports = {
   FORBIDDEN_SHELL_BASENAMES,
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
+  NODE_FORBIDDEN_FLAGS,
   DEFAULT_TRUSTED_SENDERS,
   validateAllowedCommand,
   validateSpawnArgs,
