@@ -274,6 +274,38 @@ async function assertNoSymlinkPath(targetPath, baseDir = null) {
  * @param {string} dirPath
  * @param {object} [options]
  */
+async function tightenDirMode(dirPath, mode = DIR_MODE) {
+  if (IS_WIN) return;
+  try {
+    const st = await fs.promises.lstat(dirPath);
+    if (st.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected at directory: "${dirPath}"`);
+    }
+    if (st.isDirectory() && (st.mode & 0o777) !== mode) {
+      await fs.promises.chmod(dirPath, mode);
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+}
+
+function tightenDirModeSync(dirPath, mode = DIR_MODE) {
+  if (IS_WIN) return;
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (st.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected at directory: "${dirPath}"`);
+    }
+    if (st.isDirectory() && (st.mode & 0o777) !== mode) {
+      fs.chmodSync(dirPath, mode);
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+}
+
 async function safeMkdir(dirPath, options = {}) {
   const recursive = options.recursive !== undefined ? Boolean(options.recursive) : true;
   const mode = options.mode !== undefined ? options.mode : DIR_MODE;
@@ -284,6 +316,7 @@ async function safeMkdir(dirPath, options = {}) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await fs.promises.mkdir(dirPath, { recursive: true, mode });
+        await tightenDirMode(dirPath, mode);
         return;
       } catch (err) {
         if (err && err.code === 'ENOENT' && attempt < 2) {
@@ -294,6 +327,7 @@ async function safeMkdir(dirPath, options = {}) {
     }
   } else {
     await fs.promises.mkdir(dirPath, { mode });
+    await tightenDirMode(dirPath, mode);
   }
 }
 
@@ -313,6 +347,7 @@ function safeMkdirSync(dirPath, options = {}) {
   } else {
     fs.mkdirSync(dirPath, { mode });
   }
+  tightenDirModeSync(dirPath, mode);
 }
 
 /**
@@ -505,6 +540,10 @@ async function safeAtomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
             try {
               handle = await fs.promises.open(tmpPath, flags, mode);
               await handle.writeFile(data, encoding);
+              await handle.sync();
+              if (!IS_WIN) {
+                await handle.chmod(mode);
+              }
             } catch (err) {
               if (err && err.code === 'ELOOP') {
                 throw new SecurityError(`Symlink rejected during atomic temp write: "${tmpPath}"`);
@@ -566,6 +605,10 @@ function safeAtomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
         try {
           fd = fs.openSync(tmpPath, flags, mode);
           fs.writeFileSync(fd, data, encoding);
+          fs.fsyncSync(fd);
+          if (!IS_WIN) {
+            fs.fchmodSync(fd, mode);
+          }
         } catch (err) {
           if (err && err.code === 'ELOOP') {
             throw new SecurityError(`Symlink rejected during atomic temp write: "${tmpPath}"`);
