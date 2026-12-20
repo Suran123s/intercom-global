@@ -491,6 +491,78 @@ function safeWriteFileSync(filePath, data, encodingOrOpts = 'utf8') {
 }
 
 /**
+ * Safely appends data to a file with owner-only mode (0o600), symlink verification, and O_NOFOLLOW on POSIX.
+ * @param {string} filePath
+ * @param {string|Buffer} data
+ * @param {string|object} [encodingOrOpts='utf8']
+ */
+async function safeAppendFile(filePath, data, encodingOrOpts = 'utf8') {
+  const opts = typeof encodingOrOpts === 'string' ? { encoding: encodingOrOpts } : (encodingOrOpts || {});
+  const encoding = opts.encoding || 'utf8';
+  const mode = opts.mode !== undefined ? opts.mode : FILE_MODE;
+  const baseDir = opts.baseDir || null;
+
+  await assertNoSymlinkPath(filePath, baseDir);
+
+  if (IS_WIN || !O_NOFOLLOW) {
+    await fs.promises.appendFile(filePath, data, { encoding, mode });
+    return;
+  }
+
+  let handle;
+  try {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW;
+    handle = await fs.promises.open(filePath, flags, mode);
+    await handle.writeFile(data, encoding);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new SecurityError(`Symlink rejected during append: "${filePath}"`);
+    }
+    throw err;
+  } finally {
+    if (handle) {
+      try { await handle.close(); } catch {}
+    }
+  }
+}
+
+/**
+ * Synchronous variant of safeAppendFile with owner-only mode (0o600) and O_NOFOLLOW on POSIX.
+ * @param {string} filePath
+ * @param {string|Buffer} data
+ * @param {string|object} [encodingOrOpts='utf8']
+ */
+function safeAppendFileSync(filePath, data, encodingOrOpts = 'utf8') {
+  const opts = typeof encodingOrOpts === 'string' ? { encoding: encodingOrOpts } : (encodingOrOpts || {});
+  const encoding = opts.encoding || 'utf8';
+  const mode = opts.mode !== undefined ? opts.mode : FILE_MODE;
+  const baseDir = opts.baseDir || null;
+
+  assertNoSymlinkPathSync(filePath, baseDir);
+
+  if (IS_WIN || !O_NOFOLLOW) {
+    fs.appendFileSync(filePath, data, { encoding, mode });
+    return;
+  }
+
+  let fd;
+  try {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW;
+    fd = fs.openSync(filePath, flags, mode);
+    fs.writeFileSync(fd, data, encoding);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new SecurityError(`Symlink rejected during append: "${filePath}"`);
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
  * Safely renames srcPath to destPath after symlink verification on both paths.
  * @param {string} srcPath
  * @param {string} destPath
@@ -662,6 +734,8 @@ module.exports = {
   safeReadFileSync,
   safeWriteFile,
   safeWriteFileSync,
+  safeAppendFile,
+  safeAppendFileSync,
   safeRename,
   safeRenameSync,
   safeAtomicWriteFile,

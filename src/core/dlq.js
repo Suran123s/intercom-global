@@ -23,7 +23,9 @@ const {
   validateAgentName,
   resolveSafePath,
   sanitizeName,
+  safeMkdir,
   safeMkdirSync,
+  safeReadFile,
   safeReadFileSync,
   DIR_MODE,
   SecurityError
@@ -270,18 +272,19 @@ function getDlq() {
  * @returns {Promise<Array<object>>}
  */
 async function getDlqAsync() {
+  const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
   const dlqFile = getDlqFile();
   const items = [];
   const seenIds = new Set();
 
   try {
-    await fs.promises.mkdir(dlqDir, { recursive: true });
+    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
     const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
     for (const f of files) {
       if (!f.endsWith('.json') || f.startsWith('.tmp')) continue;
       try {
-        const content = await fs.promises.readFile(path.join(dlqDir, f), 'utf8');
+        const content = await safeReadFile(path.join(dlqDir, f), 'utf8', { baseDir: dlqDir });
         const parsed = JSON.parse(content);
         if (parsed && parsed.id) {
           items.push(parsed);
@@ -292,7 +295,7 @@ async function getDlqAsync() {
   } catch {}
 
   try {
-    const content = await fs.promises.readFile(dlqFile, 'utf8');
+    const content = await safeReadFile(dlqFile, 'utf8', { baseDir: meshDir });
     const legacy = JSON.parse(content);
     if (Array.isArray(legacy)) {
       for (const item of legacy) {
@@ -376,9 +379,10 @@ function clearDlq() {
  * Asynchronously clears all dead-letter messages under async directory CAS lock.
  */
 async function clearDlqAsync() {
+  const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
   const dlqFile = getDlqFile();
-  await fs.promises.mkdir(dlqDir, { recursive: true }).catch(() => {});
+  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }).catch(() => {});
 
   await withDlqLockAsync(async () => {
     try {
@@ -602,21 +606,23 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
     if (discreteUpdated) {
       return discreteUpdated;
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
     // Fall through to legacy check if agentName is non-discrete (e.g. contains '#')
   }
 
   const cleanLegacy = sanitizeName(agentName);
+  const meshDir = getMeshDir();
   const legacyFile = getInboxFile(cleanLegacy);
   try {
-    await fs.promises.access(legacyFile);
+    await fs.promises.lstat(legacyFile);
   } catch {
     return null;
   }
 
   return withLockAsync(`legacy_${cleanLegacy}`, async () => {
     try {
-      const raw = await retryNtfsOperation(() => fs.promises.readFile(legacyFile, 'utf8'));
+      const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
       const list = JSON.parse(raw);
       if (!Array.isArray(list)) return null;
       let updatedMsg = null;
@@ -628,10 +634,11 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
         return m;
       });
       if (updatedMsg) {
-        await atomicWriteFile(legacyFile, JSON.stringify(nextList, null, 2));
+        await atomicWriteFile(legacyFile, JSON.stringify(nextList, null, 2), { baseDir: meshDir });
       }
       return updatedMsg;
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
       return null;
     }
   }, { ttlMs: 5000, timeoutMs: 10000 });

@@ -18,6 +18,7 @@ const {
 } = require('../core/mesh');
 const { MessageEnvelope } = require('../core/message');
 const { verifyBearerToken } = require('../core/auth');
+const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MiB strict frame cap
 const DEFAULT_REPLY_TTL_MS = 5 * 60 * 1000;
@@ -48,21 +49,13 @@ function loadOrCreateBrokerSecret(options = {}) {
 
   const secretPath = resolveBrokerSecretPath(options);
   try {
-    if (fs.existsSync(secretPath)) {
-      const existing = fs.readFileSync(secretPath, 'utf8').trim();
-      if (existing) return existing;
-    }
+    const existing = safeReadFileSync(secretPath, 'utf8').trim();
+    if (existing) return existing;
   } catch {}
 
   const generated = crypto.randomBytes(32).toString('hex');
   try {
-    fs.mkdirSync(path.dirname(secretPath), { recursive: true, mode: DIR_MODE });
-    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: FILE_MODE });
-    try {
-      fs.chmodSync(secretPath, FILE_MODE);
-    } catch {
-      // Best-effort on platforms where POSIX chmod is unsupported
-    }
+    safeAtomicWriteFileSync(secretPath, generated, { encoding: 'utf8', mode: FILE_MODE });
   } catch {
     // Keep generated secret in memory so bridge remains fail-closed
   }

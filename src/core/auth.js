@@ -3,6 +3,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { getMeshDir, getPort } = require('../config');
+const {
+  FILE_MODE,
+  assertNoSymlinkPathSync,
+  safeReadFileSync,
+  safeAtomicWriteFileSync
+} = require('./safe-fs');
 
 const BASE_SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -26,19 +32,12 @@ function getPortTokenPath(port, meshDir = getMeshDir()) {
 }
 
 function writeOwnerOnlyFileSync(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // Best-effort on platforms where POSIX chmod is unsupported
-  }
+  safeAtomicWriteFileSync(filePath, content, { encoding: 'utf8', mode: FILE_MODE });
 }
 
 function readTokenFileSync(filePath) {
   try {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    const raw = safeReadFileSync(filePath, 'utf8').trim();
     return raw || null;
   } catch {
     return null;
@@ -47,8 +46,8 @@ function readTokenFileSync(filePath) {
 
 function unlinkIfMatchesSync(filePath, expectedToken) {
   try {
-    if (!fs.existsSync(filePath)) return;
-    const current = fs.readFileSync(filePath, 'utf8').trim();
+    assertNoSymlinkPathSync(filePath);
+    const current = safeReadFileSync(filePath, 'utf8').trim();
     if (!expectedToken || current === expectedToken) {
       fs.unlinkSync(filePath);
     }
