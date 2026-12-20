@@ -457,10 +457,16 @@ async function runAll() {
 }
 
 if (require.main === module) {
-  runAll().catch(err => {
-    console.error('Fatal test harness execution error:', err);
-    process.exit(1);
-  });
+  runAll()
+    .then(({ failed }) => {
+      if (failed > 0) {
+        process.exitCode = 1;
+      }
+    })
+    .catch(err => {
+      console.error('Fatal test harness execution error:', err);
+      process.exit(1);
+    });
 }
 
 module.exports = { runAll, RESULTS };
