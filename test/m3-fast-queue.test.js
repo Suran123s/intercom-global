@@ -9,6 +9,7 @@
 
 const { test, describe, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('child_process');
 const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
@@ -198,5 +199,66 @@ describe('Milestone 3 Suite 5: Fast-Path Queue & Subscription Filtering (#67, #6
 
     assert.equal(SubscriptionFilter.matches(msg3, { sender: complexPattern }), true);
     assert.equal(SubscriptionFilter.matches(msg4, { sender: complexPattern }), false);
+  });
+
+  // #67: Fresh-Process Cold-Start Regression Test
+  test('#67: Cold-start import caches metrics.js eagerly and first in-memory dispatch completes under 5.0ms', () => {
+    const fastQueuePath = path.resolve(__dirname, '../src/core/fast-queue.js');
+    const metricsPath = path.resolve(__dirname, '../src/core/metrics.js');
+    const meshPath = path.resolve(__dirname, '../src/core/mesh.js');
+
+    const childScript = `
+      const [fastQueuePath, metricsPath, meshPath] = process.argv.slice(1);
+      const { FastQueue } = require(fastQueuePath);
+      const metricsCachedOnImport = Boolean(require.cache[require.resolve(metricsPath)]);
+      const meshCachedOnImport = Boolean(require.cache[require.resolve(meshPath)]);
+
+      (async () => {
+        const fq = new FastQueue({ maxQueueDepth: 100 });
+        fq.registerLocalAgent('cold_worker');
+        let received = null;
+        fq.subscribe('cold_worker', null, (msg) => {
+          received = msg;
+        });
+
+        const start = process.hrtime.bigint();
+        const result = await fq.dispatch('cold_worker', {
+          sender: 'coordinator',
+          type: 'task_dispatch',
+          payload: { coldStart: true }
+        });
+        const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
+
+        process.stdout.write(JSON.stringify({
+          metricsCachedOnImport,
+          meshCachedOnImport,
+          mode: result.mode,
+          received: Boolean(received && received.payload && received.payload.coldStart),
+          durationMs
+        }));
+      })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+    `;
+
+    const stdout = execFileSync(
+      process.execPath,
+      ['-e', childScript, fastQueuePath, metricsPath, meshPath],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, INTERCOM_MESH_DIR: tempDir }
+      }
+    );
+
+    const outcome = JSON.parse(stdout);
+    assert.equal(outcome.metricsCachedOnImport, true, 'src/core/metrics.js must be cached when fast-queue.js is imported');
+    assert.equal(outcome.meshCachedOnImport, false, 'src/core/mesh.js should not be pre-imported before dispatch');
+    assert.equal(outcome.mode, 'fast-path-memory');
+    assert.equal(outcome.received, true);
+    assert.ok(
+      outcome.durationMs < 5.0,
+      `Cold-start first in-memory dispatch took ${outcome.durationMs.toFixed(3)}ms, expected < 5.0ms`
+    );
   });
 });
