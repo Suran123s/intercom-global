@@ -768,4 +768,228 @@ describe("Intercom Global TUI — Wave 6 Minimalist UX & Full Mouse Clickability
       assert.ok(zenThread.includes("[ ↵ Send ]"), "Zen Mode thread renders composer box");
     });
   });
+
+  describe("12. Overlay Hitbox Isolation, Wheel Routing, Stateful SGR & Narrow Top Bar", () => {
+    it("Registers z=10 overlay_noop hitboxes on dropdown chrome and blocks click-through to background", async () => {
+      tui.setState({
+        activeNav: 1,
+        selectedAgent: "jules",
+        targetDropdownOpen: true,
+        selectedMessageIndex: -1,
+        threadMessages: {
+          "peer:jules": [
+            { from: "jules", message: "Background message 1", timestamp: "2026-11-25T10:00:00Z", read: false },
+            { from: "jules", message: "Background message 2", timestamp: "2026-11-25T10:01:00Z", read: false },
+            { from: "jules", message: "Background message 3", timestamp: "2026-11-25T10:02:00Z", read: false }
+          ]
+        }
+      });
+
+      tui.renderFrame(90, 22);
+      const noopHits = tui.getHitboxes().filter((h) => h.action === "overlay_noop" && h.z === 10);
+      assert.ok(noopHits.length >= 4, "Target dropdown borders, PEERS/CHANNELS headers, and divider must register z=10 overlay_noop hitboxes");
+
+      // Clicking a non-action overlay chrome row must keep dropdown open and NOT select a background message
+      const chromeHit = noopHits[0];
+      const topHit = tui.hitTest(chromeHit.row, chromeHit.startCol + 1);
+      assert.equal(topHit.action, "overlay_noop");
+      assert.equal(topHit.z, 10);
+      await tui.handleHit(chromeHit.row, chromeHit.startCol + 1);
+      assert.equal(tui.getState().targetDropdownOpen, true, "Clicking overlay chrome must keep dropdown open");
+      assert.equal(tui.getState().selectedMessageIndex, -1, "Clicking overlay chrome must not leak to background messages");
+    });
+
+    it("Outside clicks dismiss Target Dropdown and Slash Menu without triggering background controls", async () => {
+      // 1. Target Dropdown open -> clicking Row 1 [ ☰ Menu ] dismisses dropdown without opening sidebar
+      tui.setState({ activeNav: 0, rightSidebarOpen: false, targetDropdownOpen: true });
+      tui.renderFrame(100, 30);
+      const menuHit = tui.getHitboxes().find((h) => h.action === "toggle_sidebar");
+      assert.ok(menuHit);
+      await tui.handleHit(menuHit.row, menuHit.startCol + 1);
+      assert.equal(tui.getState().targetDropdownOpen, false, "Outside click must dismiss target dropdown");
+      assert.equal(tui.getState().rightSidebarOpen, false, "Outside click must NOT leak to toggle_sidebar");
+
+      // 2. Slash Menu open -> clicking Row 1 [ + New ] dismisses slash menu without opening a new tab
+      tui.setState({ activeNav: 0, composerBuffer: "/", slashMenuDismissed: false });
+      tui.renderFrame(100, 30);
+      assert.equal(tui.getState().slashMenuOpen, true);
+      const newHit = tui.getHitboxes().find((h) => h.action === "new_subtab");
+      assert.ok(newHit);
+      await tui.handleHit(newHit.row, newHit.startCol + 1);
+      assert.equal(tui.getState().slashMenuOpen, false, "Outside click must dismiss slash menu");
+      assert.equal(tui.getState().subTabs.length, 1, "Outside click must NOT leak to new_subtab");
+    });
+
+    it("Routes mouse wheel events to open Target Dropdown and Slash Menu without scrolling background", async () => {
+      // Populate enough thread messages so maxScroll > 4
+      const manyMsgs = Array.from({ length: 12 }, (_, i) => ({
+        from: "jules",
+        message: `Scrollable message ${i + 1}`,
+        timestamp: `2026-11-25T10:${String(i).padStart(2, "0")}:00Z`,
+        read: false
+      }));
+      // Target Dropdown wheel routing
+      tui.setState({
+        activeNav: 1,
+        selectedAgent: "jules",
+        targetDropdownOpen: true,
+        targetDropdownIndex: 0,
+        scrollOffset: 4,
+        threadMessages: { "peer:jules": manyMsgs }
+      });
+      await tui.handleMouseWheel(65); // Wheel down
+      assert.equal(tui.getState().targetDropdownIndex, 1, "Wheel down must advance targetDropdownIndex");
+      assert.equal(tui.getState().scrollOffset, 4, "Wheel must not scroll background thread while target dropdown is open");
+      await tui.handleMouseWheel(64 | 4); // Shift+Wheel up
+      assert.equal(tui.getState().targetDropdownIndex, 0, "Modifier-flagged wheel up must decrement targetDropdownIndex");
+
+      // Slash Menu wheel routing
+      tui.setState({ activeNav: 0, targetDropdownOpen: false, composerBuffer: "/", slashMenuDismissed: false, slashSelectedIndex: 0, scrollOffset: 2 });
+      await tui.handleMouseWheel(65); // Wheel down
+      assert.equal(tui.getState().slashSelectedIndex, 1, "Wheel down must advance slashSelectedIndex");
+      assert.equal(tui.getState().scrollOffset, 2, "Wheel must not scroll background while slash menu is open");
+      await tui.handleMouseWheel(64); // Wheel up
+      assert.equal(tui.getState().slashSelectedIndex, 0, "Wheel up must decrement slashSelectedIndex");
+    });
+
+    it("Decodes coalesced, split-chunk, and modifier-flagged SGR 1006 events, filters motion, and resets ?1003l", () => {
+      const src = fs.readFileSync(TUI_PATH, "utf8");
+      assert.match(src, /\\x1b\[\?1003l/, "Teardown must disable ?1003l allMotion tracking");
+
+      tui.resetSgrBuffer();
+      // Coalesced batch in single chunk
+      const batch = tui.decodeSgrChunk("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<65;12;6M");
+      assert.equal(batch.length, 3);
+      assert.deepEqual(batch[0], { rawBtn: 0, col: 10, row: 5, isRelease: false });
+      assert.deepEqual(batch[1], { rawBtn: 0, col: 10, row: 5, isRelease: true });
+      assert.deepEqual(batch[2], { rawBtn: 65, col: 12, row: 6, isRelease: false });
+
+      // Split SGR sequence across 3 chunks
+      assert.deepEqual(tui.decodeSgrChunk("\x1b[<16"), []);
+      assert.deepEqual(tui.decodeSgrChunk(";25;"), []);
+      const splitDone = tui.decodeSgrChunk("8M");
+      assert.equal(splitDone.length, 1);
+      assert.deepEqual(splitDone[0], { rawBtn: 16, col: 25, row: 8, isRelease: false });
+
+      // Malformed / non-SGR escape garbage must not stall subsequent SGR events
+      assert.deepEqual(tui.decodeSgrChunk("\x1b[Ahello"), []);
+      const afterGarbage = tui.decodeSgrChunk("\x1b[<0;3;4M");
+      assert.equal(afterGarbage.length, 1);
+      assert.deepEqual(afterGarbage[0], { rawBtn: 0, col: 3, row: 4, isRelease: false });
+
+      // Modifier-flagged left click (Ctrl=16 -> rawBtn=16) dispatches; motion (32) and release are ignored
+      tui.setState({ activeNav: 0, rightSidebarOpen: false });
+      tui.renderFrame(100, 30);
+      const menuHit = tui.getHitboxes().find((h) => h.action === "toggle_sidebar");
+      assert.equal(tui.dispatchSgrEvent({ rawBtn: 32, col: menuHit.startCol, row: menuHit.row, isRelease: false }), false, "Motion bit 32 must be ignored for clicks");
+      assert.equal(tui.dispatchSgrEvent({ rawBtn: 0, col: menuHit.startCol, row: menuHit.row, isRelease: true }), false, "Release events must be ignored");
+      assert.equal(tui.dispatchSgrEvent({ rawBtn: 16, col: menuHit.startCol, row: menuHit.row, isRelease: false }), true, "Ctrl+Left click (rawBtn=16) must dispatch");
+      assert.equal(tui.getState().rightSidebarOpen, true, "Modifier-flagged left click must trigger toggle_sidebar");
+    });
+
+    it("Aligns toggle_sidebar hitbox accurately on narrow 22-column top bar", () => {
+      tui.setState({ rightSidebarOpen: true });
+      tui.clearHitboxes();
+      const topLine = stripAnsi(tui.renderTopBar(22));
+      assert.equal(tui.stringWidth(topLine), 22);
+      const menuHit = tui.getHitboxes().find((h) => h.action === "toggle_sidebar");
+      assert.ok(menuHit, "22-col top bar must register toggle_sidebar hitbox");
+      assert.equal(topLine.slice(menuHit.startCol - 1, menuHit.endCol), "[ ☰·Open ]", "Menu hitbox must match exact rendered columns at 22 cols");
+
+      // Ultra-narrow (< menuW) must not throw RangeError and must clamp hitbox to cols
+      tui.clearHitboxes();
+      const ultraNarrow = stripAnsi(tui.renderTopBar(8));
+      assert.equal(tui.stringWidth(ultraNarrow), 8);
+      const ultraHit = tui.getHitboxes().find((h) => h.action === "toggle_sidebar");
+      if (ultraHit) {
+        assert.ok(ultraHit.endCol <= 8, "Ultra-narrow hitbox must clamp endCol to cols");
+      }
+    });
+  });
+
+  describe("13. Terminal Resize Listeners & Responsive Narrow-Viewport Layout", () => {
+    it("Registers resize listeners on screen, stdout, and SIGWINCH and cleans them up in destroyScreen", () => {
+      const beforeStdout = process.stdout.listenerCount("resize");
+      const beforeSigwinch = process.listenerCount("SIGWINCH");
+
+      tui.registerResizeListeners();
+      assert.equal(process.stdout.listenerCount("resize"), beforeStdout + 1, "Must register stdout resize listener");
+      assert.equal(process.listenerCount("SIGWINCH"), beforeSigwinch + 1, "Must register SIGWINCH listener");
+
+      tui.destroyScreen();
+      assert.equal(process.stdout.listenerCount("resize"), beforeStdout, "destroyScreen must remove stdout resize listener");
+      assert.equal(process.listenerCount("SIGWINCH"), beforeSigwinch, "destroyScreen must remove SIGWINCH listener");
+    });
+
+    it("Renders exact-sized compact fallback below 36x12 (30x10) across views and Zen mode without overflow", () => {
+      for (const zenMode of [false, true]) {
+        for (const activeNav of [0, 1, 2, 3, 4, 5, 6, 7]) {
+          tui.setState({ activeNav, zenMode, rightSidebarOpen: true });
+          const frame = tui.renderFrame(30, 10);
+          assert.equal(frame.length, 10, `30x10 frame must have exact 10 rows (nav=${activeNav}, zen=${zenMode})`);
+          for (const line of frame) {
+            assert.equal(tui.stringWidth(line), 30, `30x10 row must have exact width 30 (nav=${activeNav}, zen=${zenMode})`);
+          }
+          const plain = frame.map(stripAnsi).join("\n");
+          assert.ok(plain.includes("30x10"), "Fallback view must report current terminal dimensions");
+        }
+      }
+    });
+
+    it("Fits cards, borders, dropdowns, and Settings ON/OFF pills cleanly at 36-40 columns", () => {
+      // Settings view at 40x24 must keep ON/OFF toggle pills visible
+      tui.setState({
+        activeNav: 5,
+        rightSidebarOpen: false,
+        settings: { showCornerStats: true, readReceipts: false, showTimestamps: true, darkTheme: true, sidebarDefaultOpen: false }
+      });
+      const settingsFrame = tui.renderFrame(40, 24);
+      assert.equal(settingsFrame.length, 24);
+      for (const line of settingsFrame) {
+        assert.equal(tui.stringWidth(line), 40, "40-col Settings row must fit exact 40 cols");
+      }
+      const settingsPlain = settingsFrame.map(stripAnsi).join("\n");
+      assert.ok(settingsPlain.includes(" ON "), "40-col Settings view must keep ON toggle pill visible");
+      assert.ok(settingsPlain.includes(" OFF "), "40-col Settings view must keep OFF toggle pill visible");
+
+      // All views at 36x20 (even with rightSidebarOpen: true -> auto-collapsed below 44 cols) must keep borders intact
+      for (const activeNav of [0, 1, 2, 3, 4, 5, 6, 7]) {
+        tui.setState({ activeNav, rightSidebarOpen: true, targetDropdownOpen: activeNav === 0 });
+        const frame = tui.renderFrame(36, 20);
+        assert.equal(frame.length, 20);
+        for (const line of frame) {
+          assert.equal(tui.stringWidth(line), 36, `36-col row must fit exact 36 cols (nav=${activeNav})`);
+        }
+        const plainLines = frame.map(stripAnsi);
+        const topBorder = plainLines.find((l) => l.includes("╭"));
+        if (topBorder) {
+          assert.ok(topBorder.includes("╮"), `36-col top border must not clip closing ╮ (nav=${activeNav})`);
+        }
+      }
+    });
+
+    it("Keeps PEERS visible in sidebar at 80x14 and fits narrow 16-col sidebar labels without clipping", () => {
+      tui.setState({
+        activeNav: 0,
+        rightSidebarOpen: true,
+        agentList: ["antigravity", "opencode", "jules"],
+        channelList: ["general", "alerts"]
+      });
+
+      // 80x14 -> sH = 12, PEERS header and at least one peer must remain visible
+      const shortFrame = tui.renderFrame(80, 14).map(stripAnsi);
+      assert.equal(shortFrame.length, 14);
+      const shortText = shortFrame.join("\n");
+      assert.ok(shortText.includes("PEERS"), "80x14 sidebar must keep PEERS section visible");
+      assert.ok(shortText.includes("antigravity"), "80x14 sidebar must render at least one peer under PEERS");
+
+      // Narrow 16-col sidebar (inner=14) uses compact brackets so [Settings] and [Activity] do not clip
+      const narrowSb = tui.renderSidebar(16, 20, 2, 80).map(stripAnsi);
+      for (const row of narrowSb) {
+        assert.equal(tui.stringWidth(row), 16, "16-col sidebar row must have exact width 16");
+      }
+      assert.ok(narrowSb.some((r) => r.includes("[Settings]")), "16-col sidebar must render [Settings] without clipping");
+      assert.ok(narrowSb.some((r) => r.includes("[Activity]")), "16-col sidebar must render [Activity] without clipping");
+    });
+  });
 });
