@@ -12,6 +12,8 @@ const {
   sanitizeName,
   readInbox,
   readInboxSync,
+  readInboxAsync,
+  updateDiscreteEnvelopeAsync,
   writeMessage,
   writeMessageSync,
   writeMessagesBatch,
@@ -26,13 +28,25 @@ const {
   SecurityError,
   safeReadFile,
   safeWriteFile,
+  safeAppendFile,
+  safeAppendFileSync,
   safeRename,
   safeMkdir
 } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const { registerAgent } = require('../src/core/registry');
-const { enqueueDlq, getDlqMessage, deleteDlqMessage, updateMessageStatus, VALID_MESSAGE_STATUSES } = require('../src/core/dlq');
-const { PiIntercomClient } = require('../src/bridges/pi-intercom');
+const {
+  enqueueDlq,
+  getDlqAsync,
+  clearDlqAsync,
+  getDlqMessage,
+  deleteDlqMessage,
+  updateMessageStatus,
+  updateMessageStatusAsync,
+  VALID_MESSAGE_STATUSES
+} = require('../src/core/dlq');
+const { PiIntercomClient, loadOrCreateBrokerSecret } = require('../src/bridges/pi-intercom');
+const { saveCacheAtomic } = require('../src/live-scraper');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 const { SessionLedgerSync } = require('../src/core/session-sync');
 const { recordSubagentUse } = require('../src/core/governance');
@@ -696,4 +710,143 @@ test('updateMessageStatus enforces status allowlist and rejects arbitrary XSS st
       (err) => err && err.statusCode === 400
     );
   }
+});
+
+test('Safe FS: readInboxAsync, updateDiscreteEnvelopeAsync, updateMessageStatusAsync, and HTTP inbox reject symlinks', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-async-symlink-');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const outsidePayload = [{ id: 'leak-1', sender: 'ext', recipient: 'victim', payload: { secret: 'do-not-leak' } }];
+  const outsideFile = path.join(outsideDir, '1700000000000_leak-1.json');
+  fs.writeFileSync(outsideFile, JSON.stringify({ id: 'leak-1', sender: 'ext', recipient: 'victim', payload: { secret: 'do-not-leak' } }), 'utf8');
+  const outsideLegacy = path.join(outsideDir, 'legacy.json');
+  fs.writeFileSync(outsideLegacy, JSON.stringify(outsidePayload), 'utf8');
+
+  const inboxBase = path.join(meshDir, 'inbox');
+  fs.mkdirSync(inboxBase, { recursive: true, mode: 0o700 });
+
+  // Missing inbox still returns empty array cleanly
+  assert.deepStrictEqual(await readInboxAsync('nonexistent_agent', { meshDir }), []);
+
+  // 1. Directory symlink
+  const dirLink = path.join(inboxBase, 'evil_dir_async');
+  fs.symlinkSync(outsideDir, dirLink, 'dir');
+  await assert.rejects(() => readInboxAsync('evil_dir_async', { meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => updateDiscreteEnvelopeAsync('evil_dir_async', 'leak-1', (m) => m, { meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => updateMessageStatusAsync('evil_dir_async', 'leak-1', 'COMPLETED'), (err) => err instanceof SecurityError);
+
+  // 2. Discrete file symlink
+  const fileAgentDir = path.join(inboxBase, 'evil_file_async');
+  fs.mkdirSync(fileAgentDir, { recursive: true, mode: 0o700 });
+  const fileLink = path.join(fileAgentDir, '1700000000000_leak-1.json');
+  fs.symlinkSync(outsideFile, fileLink, 'file');
+  await assert.rejects(() => readInboxAsync('evil_file_async', { meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => updateDiscreteEnvelopeAsync('evil_file_async', 'leak-1', (m) => ({ ...m, read: true }), { meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => updateMessageStatusAsync('evil_file_async', 'leak-1', 'COMPLETED'), (err) => err instanceof SecurityError);
+
+  // 3. Legacy file symlink
+  const legacyLink = path.join(meshDir, 'evil_legacy_async.json');
+  fs.symlinkSync(outsideLegacy, legacyLink, 'file');
+  await assert.rejects(() => readInboxAsync('evil_legacy_async', { meshDir }), (err) => err instanceof SecurityError);
+
+  // 4. Live HTTP GET /api/intercom/inbox rejects all three with HTTP 400 and leaks nothing
+  const daemon = new IntercomDaemon({ port: 0, compactIntervalMs: 0 });
+  t.after(async () => { await daemon.stop(); });
+  await daemon.start();
+  const headers = { Authorization: `Bearer ${daemon.authToken}` };
+
+  for (const agent of ['evil_dir_async', 'evil_file_async', 'evil_legacy_async']) {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/inbox?agent=${agent}`, { headers });
+    assert.strictEqual(res.status, 400, `GET /api/intercom/inbox?agent=${agent} must return 400 on symlink`);
+    const body = await res.text();
+    assert.ok(!body.includes('do-not-leak'), 'HTTP error response must never leak out-of-jail payload');
+  }
+
+  // Verify outside file was never modified
+  assert.strictEqual(JSON.parse(fs.readFileSync(outsideFile, 'utf8')).read, undefined);
+});
+
+test('Safe FS: safeAppendFile and safeAppendFileSync enforce O_NOFOLLOW and 0o600 mode', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-append-');
+  const outsideFile = path.join(root, 'outside.log');
+  fs.writeFileSync(outsideFile, 'untouched\n', 'utf8');
+
+  const logFile = path.join(meshDir, 'channels', 'append-test.jsonl');
+  fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+
+  safeAppendFileSync(logFile, '{"line":1}\n', { baseDir: meshDir });
+  await safeAppendFile(logFile, '{"line":2}\n', { baseDir: meshDir });
+
+  assert.strictEqual(fs.readFileSync(logFile, 'utf8'), '{"line":1}\n{"line":2}\n');
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(logFile).mode & 0o777, 0o600);
+  }
+
+  const symlinkLog = path.join(meshDir, 'channels', 'symlink-append.jsonl');
+  fs.symlinkSync(outsideFile, symlinkLog, 'file');
+
+  assert.throws(
+    () => safeAppendFileSync(symlinkLog, 'pwned\n', { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => safeAppendFile(symlinkLog, 'pwned\n', { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  assert.strictEqual(fs.readFileSync(outsideFile, 'utf8'), 'untouched\n');
+});
+
+test('Safe FS: getDlqAsync, clearDlqAsync, saveCacheAtomic, and loadOrCreateBrokerSecret enforce modes and symlink checks', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-secondary-');
+  const outsideFile = path.join(root, 'outside-secret.json');
+  fs.writeFileSync(outsideFile, JSON.stringify({ id: 'stolen', secret: 'keep-safe' }), 'utf8');
+
+  // 1. DLQ async dir creation mode 0o700 and symlink skipping
+  const dlqItems = await getDlqAsync();
+  assert.deepStrictEqual(dlqItems, []);
+  const dlqDir = path.join(meshDir, 'dlq');
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(dlqDir).mode & 0o777, 0o700);
+  }
+  const dlqSymlink = path.join(dlqDir, 'linked.json');
+  fs.symlinkSync(outsideFile, dlqSymlink, 'file');
+  const dlqAfterLink = await getDlqAsync();
+  assert.strictEqual(dlqAfterLink.find(i => i.id === 'stolen'), undefined, 'getDlqAsync must not read symlinked DLQ files');
+  fs.unlinkSync(dlqSymlink);
+  await clearDlqAsync();
+
+  // 2. saveCacheAtomic enforces 0o700/0o600 and rejects symlink targets
+  const cachePath = path.join(root, 'cache-dir', 'purified.json');
+  assert.strictEqual(saveCacheAtomic(cachePath, { ok: true }), true);
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(path.dirname(cachePath)).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(cachePath).mode & 0o777, 0o600);
+  }
+  const cacheLink = path.join(root, 'cache-dir', 'linked-cache.json');
+  fs.symlinkSync(outsideFile, cacheLink, 'file');
+  assert.strictEqual(saveCacheAtomic(cacheLink, { overwritten: true }), false);
+  assert.strictEqual(JSON.parse(fs.readFileSync(outsideFile, 'utf8')).secret, 'keep-safe');
+
+  // 3. loadOrCreateBrokerSecret enforces 0o700/0o600 on external path and refuses symlink read/write
+  const prevToken = process.env.PI_INTERCOM_TOKEN;
+  delete process.env.PI_INTERCOM_TOKEN;
+  t.after(() => {
+    if (prevToken === undefined) delete process.env.PI_INTERCOM_TOKEN;
+    else process.env.PI_INTERCOM_TOKEN = prevToken;
+  });
+
+  const extSecretPath = path.join(root, 'ext-broker', 'broker.secret');
+  const secret1 = loadOrCreateBrokerSecret({ secretFile: extSecretPath });
+  assert.match(secret1, /^[0-9a-f]{64}$/);
+  assert.strictEqual(loadOrCreateBrokerSecret({ secretFile: extSecretPath }), secret1);
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(path.dirname(extSecretPath)).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(extSecretPath).mode & 0o777, 0o600);
+  }
+
+  const symlinkSecret = path.join(root, 'ext-broker', 'linked.secret');
+  fs.symlinkSync(outsideFile, symlinkSecret, 'file');
+  const fallbackSecret = loadOrCreateBrokerSecret({ secretFile: symlinkSecret });
+  assert.match(fallbackSecret, /^[0-9a-f]{64}$/);
+  assert.strictEqual(JSON.parse(fs.readFileSync(outsideFile, 'utf8')).secret, 'keep-safe');
 });
