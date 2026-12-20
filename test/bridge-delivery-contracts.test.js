@@ -112,29 +112,34 @@ test('Tombstone pruning removes expired entries and enforces maxEntries bound cl
 test('PiIntercomClient maintains activeSessions, scopes startMeshSyncLoop, and gates ack on writeFrame success', async (t) => {
   const { meshDir } = withIsolatedMeshEnv(t, 'intercom-pi-scope-');
 
-  const client = new PiIntercomClient({ name: 'antigravity', logger: () => {} });
+  const client = new PiIntercomClient({
+    name: 'antigravity',
+    allowedPeers: ['pi-worker'],
+    meshDir,
+    logger: () => {}
+  });
   t.after(() => client.disconnect());
 
-  // 1. Track sessions across sessions, session_joined, session_left
-  client.handleMessage({
+  // 1. Track sessions across authenticated sessions, session_joined, session_left frames
+  client.handleMessage(client._signFrame({
     type: 'sessions',
     sessions: [
       { id: client.sessionId, name: 'antigravity', model: 'bridge' },
       { id: 'pi-1', name: 'pi-worker', model: 'pi' }
     ]
-  });
+  }));
   assert.strictEqual(client.activeSessions.length, 2);
 
-  client.handleMessage({
+  client.handleMessage(client._signFrame({
     type: 'session_joined',
     session: { id: 'pi-2', name: 'pi-helper', model: 'pi' }
-  });
+  }));
   assert.strictEqual(client.activeSessions.length, 3);
 
-  client.handleMessage({
+  client.handleMessage(client._signFrame({
     type: 'session_left',
     sessionId: 'pi-2'
-  });
+  }));
   assert.strictEqual(client.activeSessions.length, 2);
   assert.ok(!client.activeSessions.some(s => s.id === 'pi-2'));
 

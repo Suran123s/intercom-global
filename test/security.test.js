@@ -74,14 +74,23 @@ test('getChannelFile restricts files inside MESH_DIR/channels', (t) => {
 });
 
 test('PiIntercomClient sanitizes agent name and incoming message sender name', (t) => {
-  withIsolatedMeshEnv(t, 'intercom-sec-pi-');
-  const client = new PiIntercomClient({ name: '../../malicious-agent' });
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-pi-');
+  const client = new PiIntercomClient({ name: '../../malicious-agent', meshDir, logger: () => {} });
   assert.strictEqual(client.name, 'malicious-agent');
+
+  // Register authenticated session for the sanitized sender
+  client.handleMessage(client._signFrame({
+    type: 'sessions',
+    sessions: [
+      { id: 'pi-attacker-1', name: 'attacker', model: 'pi' }
+    ]
+  }));
 
   const testMsg = {
     type: 'message',
-    from: { name: '../../attacker' },
-    message: { content: { text: 'test payload' } }
+    from: { id: 'pi-attacker-1', name: '../../attacker' },
+    message: { content: { text: 'test payload' } },
+    auth: { token: client.brokerToken }
   };
 
   client.sendMessage = () => {};

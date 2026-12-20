@@ -58,9 +58,11 @@ class Interrupter {
    */
   async interruptAgent(target, reason, options = {}) {
     const cleanTarget = validateAgentName(target);
+    const hasExplicitSender = options.sender !== undefined && options.sender !== null && String(options.sender).trim() !== '';
+    const cleanSender = hasExplicitSender ? validateAgentName(String(options.sender)) : 'supervisor';
     const mode = options.mode || 'auto';
     const timestamp = new Date().toISOString();
-    const details = { target: cleanTarget, reason, timestamp, tiersAttempted: [], tiersExecuted: [] };
+    const details = { target: cleanTarget, sender: cleanSender, reason, timestamp, tiersAttempted: [], tiersExecuted: [] };
 
     // --- Tier 1: PTY / Terminal Mode (Stdin Preemption) ---
     if (mode === 'pty' || (mode === 'auto' && options.childProcess && options.childProcess.stdin && !options.isJsonRpc)) {
@@ -104,7 +106,7 @@ class Interrupter {
     let httpSuccess = false;
     if (!options.skipHttp && (mode === 'auto' || mode === 'jsonrpc')) {
       details.tiersAttempted.push('out_of_band_http_daemon');
-      httpSuccess = await this.sendHttpInterrupt(cleanTarget, reason, options);
+      httpSuccess = await this.sendHttpInterrupt(cleanTarget, reason, { ...options, sender: cleanSender });
       if (httpSuccess) {
         details.tiersExecuted.push('out_of_band_http_daemon');
         // The daemon delegates to interrupter with { mode: 'mesh', skipHttp: true },
@@ -125,7 +127,7 @@ class Interrupter {
         // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
         if (!httpSuccess) {
           const interruptEnvelope = MessageEnvelope.create({
-            sender: options.sender || 'supervisor',
+            sender: cleanSender,
             recipient: cleanTarget,
             type: 'interrupt',
             priority: 'CRITICAL',
@@ -149,6 +151,7 @@ class Interrupter {
         const flagFile = path.join(dir, `${cleanTarget}.flag`);
         const flagContent = JSON.stringify({
           target: cleanTarget,
+          sender: cleanSender,
           reason,
           timestamp,
           active: true

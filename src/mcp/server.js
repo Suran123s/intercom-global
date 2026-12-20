@@ -1,5 +1,6 @@
 // src/mcp/server.js - Model Context Protocol (MCP) Stdio Server for Intercom Tools
 const fs = require('fs');
+const path = require('path');
 const util = require('util');
 const { Server } = require("@modelcontextprotocol/sdk/server/index.js");
 const { StdioServerTransport } = require("@modelcontextprotocol/sdk/server/stdio.js");
@@ -15,8 +16,11 @@ const {
   clearInbox,
   getInboxFile,
   sanitizeName,
+  validateAgentName,
   withLock,
-  atomicWriteFile
+  atomicWriteFile,
+  DIR_MODE,
+  FILE_MODE
 } = require('../core/mesh');
 const {
   getAgentState,
@@ -33,7 +37,7 @@ const MCP_TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          sender: { type: "string", description: "Sending agent or user identifier" },
+          sender: { type: "string", description: "Sending agent identifier (must match bound caller identity if provided)" },
           recipient: { type: "string", description: "Target receiving agent identifier" },
           message: { type: "string", description: "Task description, instruction, or data payload" },
           type: {
@@ -49,7 +53,7 @@ const MCP_TOOLS = [
           correlationId: { type: "string", description: "Correlation UUID linking task to response" },
           parentId: { type: "string", description: "Supervisor session UUID" }
         },
-        required: ["sender", "recipient", "message"]
+        required: ["recipient", "message"]
       }
     },
     {
@@ -58,11 +62,10 @@ const MCP_TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          agent: { type: "string", description: "Your agent identifier" },
+          agent: { type: "string", description: "Target agent identifier (defaults to bound caller identity)" },
           limit: { type: "number", description: "Maximum messages to return (default: 50)" },
           ack: { type: "boolean", description: "Automatically acknowledge and archive read messages (default: false)" }
-        },
-        required: ["agent"]
+        }
       }
     },
     {
@@ -116,7 +119,7 @@ const MCP_TOOLS = [
           to: { type: "string" },
           message: { type: "string" }
         },
-        required: ["from", "to", "message"]
+        required: ["to", "message"]
       }
     },
     {
@@ -140,8 +143,7 @@ const MCP_TOOLS = [
         properties: {
           forAgent: { type: "string" },
           timeoutSeconds: { type: "number" }
-        },
-        required: ["forAgent"]
+        }
       }
     },
     {
@@ -151,8 +153,7 @@ const MCP_TOOLS = [
         type: "object",
         properties: {
           forAgent: { type: "string" }
-        },
-        required: ["forAgent"]
+        }
       }
     },
     {
@@ -162,8 +163,7 @@ const MCP_TOOLS = [
         type: "object",
         properties: {
           agent: { type: "string" }
-        },
-        required: ["agent"]
+        }
       }
     },
     {
@@ -178,33 +178,215 @@ const MCP_TOOLS = [
     }
 ];
 
-function startMcpServer() {
-  // CRITICAL INVARIANT: Isolate stdout strictly for MCP JSON-RPC protocol
-  const redirectToStderr = (...logArgs) => console.error(...logArgs);
-  console.log = redirectToStderr;
-  console.info = redirectToStderr;
-  console.debug = redirectToStderr;
-  console.dir = (obj, opts) => console.error(util.inspect(obj, opts));
-  console.table = redirectToStderr;
-  console.trace = redirectToStderr;
+function resolveBoundPrincipal(options = {}) {
+  const candidates = [
+    options.agentId,
+    options.agentName,
+    process.env.INTERCOM_AGENT_ID,
+    process.env.INTERCOM_AGENT_NAME
+  ];
+  let raw = null;
+  for (const candidate of candidates) {
+    if (candidate !== undefined && candidate !== null && String(candidate).trim() !== '') {
+      raw = String(candidate);
+      break;
+    }
+  }
+  if (!raw) {
+    return {
+      principal: null,
+      error: 'MCP caller identity is not bound. Set INTERCOM_AGENT_ID or INTERCOM_AGENT_NAME.'
+    };
+  }
+  try {
+    const clean = validateAgentName(raw);
+    return { principal: clean, error: null };
+  } catch (err) {
+    return {
+      principal: null,
+      error: `Invalid bound MCP caller identity: ${err.message}`
+    };
+  }
+}
 
-  const server = new Server(
-    { name: "intercom-global", version: "2.0.0" },
-    { capabilities: { tools: {} } }
-  );
+function getDefaultAclPath(meshDir = getMeshDir()) {
+  return path.join(meshDir, 'mcp-acl.json');
+}
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: MCP_TOOLS
-  }));
+function writeMcpAclFile(filePath, aclData) {
+  const targetPath = filePath || getDefaultAclPath();
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: DIR_MODE });
+  const content = JSON.stringify(aclData, null, 2);
+  fs.writeFileSync(targetPath, content, { encoding: 'utf8', mode: FILE_MODE });
+  try {
+    fs.chmodSync(targetPath, FILE_MODE);
+  } catch {
+    // Best-effort on platforms where POSIX chmod is unsupported
+  }
+  return targetPath;
+}
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+function normalizeAclRule(rule) {
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return null;
+  const caller = typeof rule.caller === 'string' ? rule.caller.trim() : '';
+  if (!caller) return null;
+
+  const rawActions = Array.isArray(rule.actions)
+    ? rule.actions
+    : (typeof rule.action === 'string' ? [rule.action] : []);
+  const actions = rawActions
+    .filter(a => typeof a === 'string' && a.trim() !== '')
+    .map(a => a.trim().toLowerCase());
+
+  const rawTargets = Array.isArray(rule.targets)
+    ? rule.targets
+    : (typeof rule.target === 'string' ? [rule.target] : []);
+  const targets = rawTargets
+    .filter(t => typeof t === 'string' && t.trim() !== '')
+    .map(t => t.trim());
+
+  if (actions.length === 0 || targets.length === 0) return null;
+  return { caller, actions, targets };
+}
+
+function normalizeAclConfig(raw) {
+  const rules = [];
+  if (!raw || typeof raw !== 'object') {
+    return { rules };
+  }
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const normalized = normalizeAclRule(item);
+      if (normalized) rules.push(normalized);
+    }
+    return { rules };
+  }
+
+  if (Array.isArray(raw.rules)) {
+    for (const item of raw.rules) {
+      const normalized = normalizeAclRule(item);
+      if (normalized) rules.push(normalized);
+    }
+    return { rules };
+  }
+
+  // Shorthand map format: { "supervisor": { "read": ["worker-1"], "interrupt": ["*"] } }
+  for (const [caller, actionMap] of Object.entries(raw)) {
+    if (!actionMap || typeof actionMap !== 'object' || Array.isArray(actionMap)) continue;
+    for (const [action, targetsVal] of Object.entries(actionMap)) {
+      const targets = Array.isArray(targetsVal)
+        ? targetsVal
+        : (typeof targetsVal === 'string' ? [targetsVal] : []);
+      const normalized = normalizeAclRule({ caller, actions: [action], targets });
+      if (normalized) rules.push(normalized);
+    }
+  }
+  return { rules };
+}
+
+function loadMcpAcl(options = {}) {
+  const auditLogger = typeof options.auditLogger === 'function' ? options.auditLogger : (...a) => console.error(...a);
+  if (options.acl !== undefined && options.acl !== null) {
+    return normalizeAclConfig(options.acl);
+  }
+
+  const inlineAcl = process.env.INTERCOM_MCP_ACL && process.env.INTERCOM_MCP_ACL.trim();
+  if (inlineAcl) {
+    try {
+      return normalizeAclConfig(JSON.parse(inlineAcl));
+    } catch (err) {
+      auditLogger(`[MCP AUDIT ERROR] Failed to parse INTERCOM_MCP_ACL: ${err.message}`);
+      return { rules: [] };
+    }
+  }
+
+  const explicitAclFile = (typeof options.aclFile === 'string' && options.aclFile.trim())
+    ? options.aclFile.trim()
+    : (process.env.INTERCOM_MCP_ACL_FILE && process.env.INTERCOM_MCP_ACL_FILE.trim());
+  const aclPath = explicitAclFile || getDefaultAclPath(options.meshDir || getMeshDir());
+
+  if (!fs.existsSync(aclPath)) {
+    return { rules: [] };
+  }
+
+  try {
+    const raw = fs.readFileSync(aclPath, 'utf8');
+    return normalizeAclConfig(JSON.parse(raw));
+  } catch (err) {
+    auditLogger(`[MCP AUDIT ERROR] Failed to load MCP ACL file "${aclPath}": ${err.message}`);
+    return { rules: [] };
+  }
+}
+
+function isAclAuthorized(acl, caller, action, target) {
+  if (!caller || !target || !action) return false;
+  if (caller === target) return true;
+
+  const rules = (acl && Array.isArray(acl.rules)) ? acl.rules : [];
+  const normalizedAction = String(action).trim().toLowerCase();
+  const acceptedActions = new Set(['*', normalizedAction]);
+  if (normalizedAction === 'watch') acceptedActions.add('read');
+  if (normalizedAction === 'ack') acceptedActions.add('clear');
+
+  for (const rule of rules) {
+    const callerMatch = rule.caller === '*' || rule.caller === caller;
+    if (!callerMatch) continue;
+    const actionMatch = rule.actions.some(a => acceptedActions.has(a));
+    if (!actionMatch) continue;
+    const targetMatch = rule.targets.includes('*') || rule.targets.includes(target);
+    if (targetMatch) return true;
+  }
+
+  return false;
+}
+
+function createMcpToolHandler(options = {}) {
+  const auditLogger = typeof options.auditLogger === 'function' ? options.auditLogger : (...a) => console.error(...a);
+  const { principal: boundPrincipal, error: principalError } = resolveBoundPrincipal(options);
+
+  const deny = (tool, action, target, reason) => {
+    auditLogger(
+      `[MCP AUDIT DENY] caller=${boundPrincipal || 'UNBOUND'} tool=${tool} action=${action} target=${target || 'none'} reason=${reason}`
+    );
+    return {
+      isError: true,
+      content: [{
+        type: "text",
+        text: `Authorization denied: ${reason}`
+      }]
+    };
+  };
+
+  const getAcl = () => loadMcpAcl({ ...options, auditLogger });
+
+  const handler = async (request) => {
     const { name } = request.params;
     const args = request.params.arguments || {};
 
+    if (!boundPrincipal) {
+      return deny(name, 'authenticate', args.agent || args.forAgent || args.target || args.targetAgent || args.recipient || args.to, principalError);
+    }
+
     try {
       if (name === "send_message" || name === "intercom_send") {
-        const sender = args.sender || args.from;
-        const recipient = args.recipient || args.to;
+        const rawProvidedSender = name === "send_message"
+          ? (args.sender !== undefined ? args.sender : args.from)
+          : (args.from !== undefined ? args.from : args.sender);
+        if (rawProvidedSender !== undefined && rawProvidedSender !== null && String(rawProvidedSender).trim() !== '') {
+          const providedSender = String(rawProvidedSender).trim();
+          if (providedSender !== boundPrincipal) {
+            return deny(
+              name,
+              'send',
+              args.recipient || args.to,
+              `caller "${boundPrincipal}" cannot spoof sender "${providedSender}"`
+            );
+          }
+        }
+
+        const sender = boundPrincipal;
+        const recipient = validateAgentName(args.recipient || args.to);
         const message = args.message;
         const type = args.type || 'task_dispatch';
         const priority = args.priority || 'NORMAL';
@@ -280,9 +462,22 @@ function startMcpServer() {
       }
 
       if (name === "receive_messages") {
-        const agent = args.agent;
+        const rawTarget = args.agent;
+        const agent = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '')
+          ? validateAgentName(String(rawTarget))
+          : boundPrincipal;
         const limit = (typeof args.limit === 'number' && args.limit > 0) ? Math.floor(args.limit) : 50;
         const shouldAck = args.ack === true;
+
+        if (agent !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'read', agent)) {
+            return deny(name, 'read', agent, `caller "${boundPrincipal}" is not authorized to read inbox "${agent}"`);
+          }
+          if (shouldAck && !isAclAuthorized(acl, boundPrincipal, 'ack', agent)) {
+            return deny(name, 'ack', agent, `caller "${boundPrincipal}" is not authorized to acknowledge messages in inbox "${agent}"`);
+          }
+        }
 
         const envelopes = await readInbox(agent, { limit });
         const sliced = envelopes.slice(0, limit);
@@ -337,11 +532,18 @@ function startMcpServer() {
       }
 
       if (name === "interrupt_agent") {
-        const target = args.target;
+        const target = validateAgentName(args.target);
         const reason = args.reason;
         const mode = args.mode || 'auto';
 
-        const result = await interruptAgent(target, reason, { mode });
+        if (target !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', target)) {
+            return deny(name, 'interrupt', target, `caller "${boundPrincipal}" is not authorized to interrupt "${target}"`);
+          }
+        }
+
+        const result = await interruptAgent(target, reason, { mode, sender: boundPrincipal });
         return {
           content: [{
             type: "text",
@@ -389,7 +591,18 @@ function startMcpServer() {
       }
 
       if (name === "intercom_watch") {
-        const forAgent = args.forAgent;
+        const rawTarget = args.forAgent !== undefined ? args.forAgent : args.agent;
+        const forAgent = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '')
+          ? validateAgentName(String(rawTarget))
+          : boundPrincipal;
+
+        if (forAgent !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'watch', forAgent)) {
+            return deny(name, 'watch', forAgent, `caller "${boundPrincipal}" is not authorized to watch inbox "${forAgent}"`);
+          }
+        }
+
         const timeoutMs = (args.timeoutSeconds || 30) * 1000;
         const msgs = await waitForUnread(forAgent, timeoutMs);
         return {
@@ -401,9 +614,17 @@ function startMcpServer() {
       }
 
       if (name === "intercom_wake") {
-        const target = args.targetAgent || args.target;
+        const target = validateAgentName(args.targetAgent || args.target);
         const reason = args.reason || "Wake requested";
-        const result = await interruptAgent(target, reason, { mode: 'mesh' });
+
+        if (target !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', target)) {
+            return deny(name, 'interrupt', target, `caller "${boundPrincipal}" is not authorized to wake/interrupt "${target}"`);
+          }
+        }
+
+        const result = await interruptAgent(target, reason, { mode: 'mesh', sender: boundPrincipal });
         return {
           content: [{
             type: "text",
@@ -413,7 +634,18 @@ function startMcpServer() {
       }
 
       if (name === "intercom_read") {
-        const forAgent = args.forAgent || args.agent;
+        const rawTarget = args.forAgent !== undefined ? args.forAgent : args.agent;
+        const forAgent = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '')
+          ? validateAgentName(String(rawTarget))
+          : boundPrincipal;
+
+        if (forAgent !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'read', forAgent)) {
+            return deny(name, 'read', forAgent, `caller "${boundPrincipal}" is not authorized to read inbox "${forAgent}"`);
+          }
+        }
+
         const envelopes = await readInbox(forAgent);
         const formatted = envelopes.map(e => {
           const raw = (e && typeof e.toJSON === 'function') ? e.toJSON() : e;
@@ -431,7 +663,18 @@ function startMcpServer() {
       }
 
       if (name === "intercom_clear") {
-        const agent = args.agent || args.forAgent;
+        const rawTarget = args.agent !== undefined ? args.agent : args.forAgent;
+        const agent = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '')
+          ? validateAgentName(String(rawTarget))
+          : boundPrincipal;
+
+        if (agent !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'clear', agent)) {
+            return deny(name, 'clear', agent, `caller "${boundPrincipal}" is not authorized to clear inbox "${agent}"`);
+          }
+        }
+
         const count = await clearInbox(agent);
         return {
           content: [{
@@ -466,16 +709,58 @@ function startMcpServer() {
         content: [{ type: "text", text: `Error executing ${name}: ${err.message}` }]
       };
     }
-  });
+  };
 
-  const transport = new StdioServerTransport();
-  server.connect(transport).catch((err) => {
-    console.error("Fatal MCP Server Error:", err);
-  });
+  return { handler, boundPrincipal, principalError };
+}
+
+function startMcpServer(options = {}) {
+  // CRITICAL INVARIANT: Isolate stdout strictly for MCP JSON-RPC protocol
+  const redirectToStderr = (...logArgs) => console.error(...logArgs);
+  console.log = redirectToStderr;
+  console.info = redirectToStderr;
+  console.debug = redirectToStderr;
+  console.dir = (obj, opts) => console.error(util.inspect(obj, opts));
+  console.table = redirectToStderr;
+  console.trace = redirectToStderr;
+
+  const { handler, boundPrincipal, principalError } = createMcpToolHandler(options);
+  if (principalError) {
+    console.error(`[MCP AUDIT DENY] startup caller=UNBOUND reason=${principalError}`);
+    if (options.strictStartup === true) {
+      throw new Error(principalError);
+    }
+  }
+
+  const server = new Server(
+    { name: "intercom-global", version: "2.0.0" },
+    { capabilities: { tools: {} } }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: MCP_TOOLS
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, handler);
+
+  if (options.connect !== false) {
+    const transport = new StdioServerTransport();
+    server.connect(transport).catch((err) => {
+      console.error("Fatal MCP Server Error:", err);
+    });
+  }
+
+  return { server, boundPrincipal, principalError };
 }
 
 module.exports = {
   startMcpServer,
+  createMcpToolHandler,
+  resolveBoundPrincipal,
+  loadMcpAcl,
+  isAclAuthorized,
+  writeMcpAclFile,
+  getDefaultAclPath,
   MCP_TOOLS
 };
 
