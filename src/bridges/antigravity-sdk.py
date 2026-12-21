@@ -1,9 +1,16 @@
 # src/bridges/antigravity-sdk.py - Antigravity Python SDK Bridge
-import os
-import re
-import sys
+import errno
 import json
+import math
+import os
+import random
+import re
+import stat
+import sys
 import tempfile
+import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 SAFE_AGENT_REGEX = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -11,6 +18,21 @@ DOS_DEVICE_REGEX = re.compile(
     r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$",
     re.IGNORECASE,
 )
+
+RECLAIM_GUARD_TTL_MS = 2000
+DEFAULT_LOCK_TTL_MS = 3000
+DEFAULT_WITH_LOCK_TTL_MS = 5000
+DEFAULT_LOCK_TIMEOUT_MS = 10000
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+class SecurityError(ValueError):
+    """Raised when a path escapes mesh containment or traverses a symlink."""
+
+
+class LockTimeoutError(TimeoutError):
+    """Raised when a CAS directory advisory lock cannot be acquired before timeout."""
 
 
 def validate_agent_name(agent_name: str) -> str:
@@ -52,21 +74,468 @@ def _is_contained_path(target: Path, base_dir: Path) -> bool:
         return False
 
 
-def _safe_read_json(file_path: Path, base_dir: Path):
-    """Verify containment and read JSON file using O_NOFOLLOW on POSIX."""
-    if not _is_contained_path(file_path, base_dir):
-        raise ValueError(f"Unsafe path rejected: {file_path}")
+def _assert_contained_non_symlink(target: Path, base_dir: Path, label: str = "path") -> None:
+    """Validate target is strictly inside base_dir and neither target nor any ancestor segment is a symlink."""
+    if not _is_contained_path(target, base_dir):
+        raise SecurityError(f"Unsafe or symlinked {label} rejected: {target}")
+    try:
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode):
+            raise SecurityError(f"Symlink rejected at {label}: {target}")
+    except FileNotFoundError:
+        pass
+
+
+def _safe_read_text(file_path: Path, base_dir: Path) -> str:
+    """Verify containment and read UTF-8 text file using O_NOFOLLOW on POSIX."""
+    _assert_contained_non_symlink(file_path, base_dir, "file")
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(file_path), flags)
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise SecurityError(f"Symlink rejected at file: {file_path}") from err
+        raise
     try:
         f = os.fdopen(fd, "r", encoding="utf-8")
     except Exception:
         os.close(fd)
         raise
     with f:
-        return json.load(f)
+        return f.read()
+
+
+def _atomic_write_text(file_path: Path, content: str, base_dir: Path) -> None:
+    """Atomically write UTF-8 text to file_path inside base_dir without following symlinks."""
+    _assert_contained_non_symlink(file_path.parent, base_dir, "parent directory")
+    _assert_contained_non_symlink(file_path, base_dir, "target file")
+    tmp_fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{file_path.name}.",
+        suffix=".tmp",
+        dir=str(file_path.parent),
+    )
+    try:
+        if sys.platform != "win32":
+            try:
+                os.fchmod(tmp_fd, FILE_MODE)
+            except OSError:
+                pass
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
+            tf.write(content)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        _assert_contained_non_symlink(file_path, base_dir, "target file")
+        os.replace(tmp_path, file_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _is_finite_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _parse_lock_metadata(meta_raw):
+    if not isinstance(meta_raw, str) or not meta_raw.strip():
+        return None
+    try:
+        meta = json.loads(meta_raw)
+        if not isinstance(meta, dict):
+            return None
+        if not _is_finite_number(meta.get("createdAt")):
+            return None
+        return meta
+    except Exception:
+        return None
+
+
+def _evaluate_lock_stale(meta_raw, dir_stat, ttl_ms: int) -> bool:
+    now_ms = _now_ms()
+    if meta_raw is not None:
+        meta = _parse_lock_metadata(meta_raw)
+        if meta is not None:
+            age = now_ms - meta["createdAt"]
+            meta_ttl = meta.get("ttlMs")
+            effective_ttl = meta_ttl if (_is_finite_number(meta_ttl) and meta_ttl > 0) else ttl_ms
+            if age > effective_ttl:
+                return True
+            owner_pid = meta.get("ownerPid")
+            if (
+                sys.platform != "win32"
+                and isinstance(owner_pid, int)
+                and not isinstance(owner_pid, bool)
+                and owner_pid > 0
+                and owner_pid != os.getpid()
+            ):
+                try:
+                    os.kill(owner_pid, 0)
+                except ProcessLookupError:
+                    return True
+                except PermissionError:
+                    pass
+                except OSError as err:
+                    if err.errno == errno.ESRCH:
+                        return True
+            return False
+        # Corrupt, empty, or malformed metadata.json falls through to bounded directory-age grace window
+
+    if dir_stat is None:
+        return False
+    grace_ms = min(1000, max(250, ttl_ms))
+    dir_age = now_ms - (dir_stat.st_mtime * 1000.0)
+    return dir_age > grace_ms
+
+
+def _create_lock_metadata(clean_name: str, ttl_ms: int, token: str) -> str:
+    return json.dumps(
+        {
+            "ownerPid": os.getpid(),
+            "createdAt": _now_ms(),
+            "ttlMs": ttl_ms,
+            "resourceName": clean_name,
+            "token": token,
+        },
+        indent=2,
+    )
+
+
+def _retry_fs_op(fn, max_retries: int = 3):
+    for attempt in range(max_retries):
+        try:
+            return fn()
+        except OSError as err:
+            transient = err.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+            if not transient or attempt == max_retries - 1:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def _cleanup_lock_dir(target_dir: Path) -> None:
+    try:
+        for entry in os.listdir(target_dir):
+            try:
+                _retry_fs_op(lambda e=entry: os.unlink(target_dir / e))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        _retry_fs_op(lambda: os.rmdir(target_dir))
+    except OSError:
+        pass
+
+
+def _try_acquire_reclaim_guard(lock_dir: Path, mesh_dir: Path):
+    guard_dir = Path(f"{lock_dir}.reclaim")
+    _assert_contained_non_symlink(guard_dir, mesh_dir, "reclaim guard directory")
+    try:
+        os.mkdir(guard_dir, DIR_MODE)
+        return guard_dir
+    except FileExistsError:
+        try:
+            st = os.lstat(guard_dir)
+            if stat.S_ISLNK(st.st_mode):
+                raise SecurityError(f"Symlink rejected at reclaim guard directory: {guard_dir}")
+            age = _now_ms() - (st.st_mtime * 1000.0)
+            if age > RECLAIM_GUARD_TTL_MS:
+                expired_guard = Path(
+                    f"{guard_dir}.expired.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                )
+                _assert_contained_non_symlink(expired_guard, mesh_dir, "expired reclaim guard")
+                os.rename(guard_dir, expired_guard)
+                _cleanup_lock_dir(expired_guard)
+                try:
+                    os.mkdir(guard_dir, DIR_MODE)
+                    return guard_dir
+                except OSError:
+                    return None
+        except SecurityError:
+            raise
+        except OSError:
+            pass
+        return None
+    except OSError:
+        return None
+
+
+def _release_reclaim_guard(guard_dir) -> None:
+    if not guard_dir:
+        return
+    try:
+        _retry_fs_op(lambda: os.rmdir(guard_dir), max_retries=3)
+    except OSError:
+        pass
+
+
+def _inspect_lock_state(lock_dir: Path, meta_file: Path, mesh_dir: Path) -> dict:
+    _assert_contained_non_symlink(lock_dir, mesh_dir, "lock directory")
+    dir_stat = os.lstat(lock_dir)
+    if stat.S_ISLNK(dir_stat.st_mode):
+        raise SecurityError(f"Symlink rejected at lock directory: {lock_dir}")
+    meta_raw = None
+    try:
+        meta_raw = _safe_read_text(meta_file, mesh_dir)
+    except SecurityError:
+        raise
+    except FileNotFoundError:
+        meta_raw = None
+    parsed_meta = _parse_lock_metadata(meta_raw) if meta_raw is not None else None
+    token = (
+        parsed_meta["token"]
+        if parsed_meta is not None and isinstance(parsed_meta.get("token"), str)
+        else None
+    )
+    return {
+        "dir_stat": dir_stat,
+        "meta_raw": meta_raw,
+        "token": token,
+        "corrupt_or_missing": parsed_meta is None,
+    }
+
+
+def _lock_identity_matches(observed: dict, current: dict) -> bool:
+    if not observed or not current:
+        return False
+    obs_stat = observed.get("dir_stat")
+    cur_stat = current.get("dir_stat")
+    if obs_stat and cur_stat and obs_stat.st_ino and cur_stat.st_ino:
+        if obs_stat.st_ino != cur_stat.st_ino:
+            return False
+    if observed.get("corrupt_or_missing"):
+        return bool(current.get("corrupt_or_missing"))
+    return current.get("token") == observed.get("token")
+
+
+def _verify_lock_ownership(meta_file: Path, lock_dir: Path, token: str, mesh_dir: Path) -> bool:
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        _assert_contained_non_symlink(lock_dir, mesh_dir, "lock directory")
+        dir_stat = os.lstat(lock_dir)
+        if stat.S_ISLNK(dir_stat.st_mode):
+            return False
+        raw = _safe_read_text(meta_file, mesh_dir)
+        meta = json.loads(raw)
+        if not isinstance(meta, dict):
+            return False
+        meta_token = meta.get("token")
+        if not isinstance(meta_token, str) or not meta_token:
+            return False
+        return meta_token == token
+    except Exception:
+        return False
+
+
+def acquire_lock(
+    resource_name: str,
+    ttl_ms: int = DEFAULT_LOCK_TTL_MS,
+    timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    mesh_dir: Path = None,
+) -> dict:
+    """Acquire a Node-compatible CAS directory advisory lock under mesh/locks/<resource>.lock."""
+    clean_name = validate_agent_name(resource_name)
+    active_mesh_dir = Path(mesh_dir) if mesh_dir is not None else get_mesh_dir()
+    if active_mesh_dir.is_symlink():
+        raise SecurityError(f"Symlink rejected at mesh directory: {active_mesh_dir}")
+    if not active_mesh_dir.exists():
+        active_mesh_dir.mkdir(parents=True, exist_ok=True)
+
+    locks_dir = active_mesh_dir / "locks"
+    _assert_contained_non_symlink(locks_dir, active_mesh_dir, "locks directory")
+    if not locks_dir.exists():
+        try:
+            os.mkdir(locks_dir, DIR_MODE)
+        except FileExistsError:
+            pass
+    _assert_contained_non_symlink(locks_dir, active_mesh_dir, "locks directory")
+    locks_stat = os.lstat(locks_dir)
+    if not stat.S_ISDIR(locks_stat.st_mode):
+        raise SecurityError(f"Non-directory rejected at locks directory: {locks_dir}")
+
+    lock_dir = locks_dir / f"{clean_name}.lock"
+    meta_file = lock_dir / "metadata.json"
+    _assert_contained_non_symlink(lock_dir, active_mesh_dir, "lock directory")
+    _assert_contained_non_symlink(meta_file, active_mesh_dir, "lock metadata")
+
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    token = str(uuid.uuid4())
+
+    while True:
+        _assert_contained_non_symlink(locks_dir, active_mesh_dir, "locks directory")
+        _assert_contained_non_symlink(lock_dir, active_mesh_dir, "lock directory")
+        try:
+            os.mkdir(lock_dir, DIR_MODE)
+            try:
+                _atomic_write_text(
+                    meta_file,
+                    _create_lock_metadata(clean_name, ttl_ms, token),
+                    active_mesh_dir,
+                )
+            except Exception:
+                _cleanup_lock_dir(lock_dir)
+                raise
+            return {
+                "lockDir": lock_dir,
+                "meshDir": active_mesh_dir,
+                "resourceName": clean_name,
+                "token": token,
+                "ownerPid": os.getpid(),
+            }
+        except SecurityError:
+            raise
+        except FileExistsError:
+            observed = None
+            is_stale = False
+            try:
+                observed = _inspect_lock_state(lock_dir, meta_file, active_mesh_dir)
+                is_stale = _evaluate_lock_stale(
+                    observed["meta_raw"], observed["dir_stat"], ttl_ms
+                )
+            except SecurityError:
+                raise
+            except OSError:
+                pass
+
+            if is_stale and observed is not None:
+                guard_dir = _try_acquire_reclaim_guard(lock_dir, active_mesh_dir)
+                if guard_dir is not None:
+                    try:
+                        current = _inspect_lock_state(lock_dir, meta_file, active_mesh_dir)
+                        if _lock_identity_matches(observed, current) and _evaluate_lock_stale(
+                            current["meta_raw"], current["dir_stat"], ttl_ms
+                        ):
+                            stale_purge_dir = Path(
+                                f"{lock_dir}.stale.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                            )
+                            _assert_contained_non_symlink(
+                                stale_purge_dir, active_mesh_dir, "stale purge directory"
+                            )
+                            _assert_contained_non_symlink(
+                                lock_dir, active_mesh_dir, "lock directory"
+                            )
+                            os.rename(lock_dir, stale_purge_dir)
+                            _cleanup_lock_dir(stale_purge_dir)
+                    except SecurityError:
+                        raise
+                    except OSError:
+                        pass
+                    finally:
+                        _release_reclaim_guard(guard_dir)
+                    if time.monotonic() < deadline:
+                        continue
+
+            if time.monotonic() >= deadline:
+                break
+            jitter_s = random.randint(15, 39) / 1000.0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(jitter_s, remaining))
+
+    raise LockTimeoutError(
+        f'Lock acquisition timed out after {timeout_ms}ms for resource "{resource_name}"'
+    )
+
+
+def release_lock(lock_handle) -> None:
+    """Release a CAS advisory lock using .reclaim guard and fail-closed token verification."""
+    if not isinstance(lock_handle, dict):
+        return
+    lock_dir = lock_handle.get("lockDir")
+    token = lock_handle.get("token")
+    if not lock_dir or not token:
+        return
+    lock_dir = Path(lock_dir)
+    mesh_dir = Path(lock_handle.get("meshDir") or lock_dir.parent.parent)
+    meta_file = lock_dir / "metadata.json"
+
+    try:
+        _assert_contained_non_symlink(lock_dir, mesh_dir, "lock directory")
+    except SecurityError:
+        return
+
+    if not lock_dir.exists():
+        return
+
+    guard_dir = None
+    guard_deadline = time.monotonic() + 0.5
+    while time.monotonic() < guard_deadline:
+        try:
+            guard_dir = _try_acquire_reclaim_guard(lock_dir, mesh_dir)
+        except SecurityError:
+            return
+        if guard_dir is not None:
+            break
+        if not lock_dir.exists():
+            return
+        time.sleep(0.01)
+    if guard_dir is None:
+        return
+
+    try:
+        if not _verify_lock_ownership(meta_file, lock_dir, token, mesh_dir):
+            return
+
+        releasing_dir = Path(
+            f"{lock_dir}.releasing.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        )
+        _assert_contained_non_symlink(releasing_dir, mesh_dir, "releasing lock directory")
+        try:
+            _retry_fs_op(lambda: os.rename(lock_dir, releasing_dir), max_retries=3)
+            _cleanup_lock_dir(releasing_dir)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if not _verify_lock_ownership(meta_file, lock_dir, token, mesh_dir):
+                return
+            _cleanup_lock_dir(lock_dir)
+    except Exception:
+        # Lock already removed, stolen, or released
+        pass
+    finally:
+        _release_reclaim_guard(guard_dir)
+
+
+@contextmanager
+def with_lock(
+    resource_name: str,
+    ttl_ms: int = DEFAULT_WITH_LOCK_TTL_MS,
+    timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    mesh_dir: Path = None,
+):
+    """Context manager executing a critical section under a Node-compatible CAS advisory lock."""
+    lock_handle = acquire_lock(
+        resource_name,
+        ttl_ms=ttl_ms,
+        timeout_ms=timeout_ms,
+        mesh_dir=mesh_dir,
+    )
+    try:
+        yield lock_handle
+    finally:
+        release_lock(lock_handle)
+
+
+def _safe_read_json(file_path: Path, base_dir: Path):
+    """Verify containment and read JSON file using O_NOFOLLOW on POSIX."""
+    return json.loads(_safe_read_text(file_path, base_dir))
 
 # Ensure UTF-8 stdout on Windows
 if sys.platform == "win32":
@@ -142,7 +611,11 @@ except ImportError:
     sdk_available = False
 
 
-def check_inbox(agent_name="antigravity"):
+def check_inbox(
+    agent_name="antigravity",
+    lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS,
+    lock_ttl_ms=DEFAULT_WITH_LOCK_TTL_MS,
+):
     unread = []
     seen_ids = set()
     mesh_dir = get_mesh_dir()
@@ -216,36 +689,49 @@ def check_inbox(agent_name="antigravity"):
     legacy_file = mesh_dir / f"{clean_agent}.json"
     if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
-            data = _safe_read_json(legacy_file, mesh_dir)
-            if isinstance(data, list):
-                modified = False
-                for m in data:
-                    if isinstance(m, dict) and not m.get("read", False):
-                        m_id = m.get("id") or m.get("messageId")
-                        if not m_id or m_id not in seen_ids:
-                            unread.append(m)
-                            if m_id:
-                                seen_ids.add(m_id)
-                        m["read"] = True
-                        modified = True
-                if modified:
-                    tmp_fd, tmp_path = tempfile.mkstemp(
-                        prefix=f".{legacy_file.name}.",
-                        suffix=".tmp",
-                        dir=str(legacy_file.parent)
-                    )
-                    try:
-                        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
-                            json.dump(data, tf, indent=2)
-                        if not _is_contained_path(legacy_file, mesh_dir):
-                            raise ValueError(f"Unsafe legacy_file target rejected: {legacy_file}")
-                        os.replace(tmp_path, legacy_file)
-                    finally:
-                        if os.path.exists(tmp_path):
+            with with_lock(
+                f"legacy_inbox_{clean_agent}",
+                ttl_ms=lock_ttl_ms,
+                timeout_ms=lock_timeout_ms,
+                mesh_dir=mesh_dir,
+            ):
+                if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
+                    data = _safe_read_json(legacy_file, mesh_dir)
+                    if isinstance(data, list):
+                        modified = False
+                        legacy_unread = []
+                        legacy_seen = set()
+                        for m in data:
+                            if isinstance(m, dict) and not m.get("read", False):
+                                m_id = m.get("id") or m.get("messageId")
+                                if not m_id or (m_id not in seen_ids and m_id not in legacy_seen):
+                                    legacy_unread.append(m)
+                                    if m_id:
+                                        legacy_seen.add(m_id)
+                                m["read"] = True
+                                modified = True
+                        if modified:
+                            tmp_fd, tmp_path = tempfile.mkstemp(
+                                prefix=f".{legacy_file.name}.",
+                                suffix=".tmp",
+                                dir=str(legacy_file.parent),
+                            )
                             try:
-                                os.unlink(tmp_path)
-                            except OSError:
-                                pass
+                                with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
+                                    json.dump(data, tf, indent=2)
+                                if not _is_contained_path(legacy_file, mesh_dir):
+                                    raise SecurityError(
+                                        f"Unsafe legacy_file target rejected: {legacy_file}"
+                                    )
+                                os.replace(tmp_path, legacy_file)
+                            finally:
+                                if os.path.exists(tmp_path):
+                                    try:
+                                        os.unlink(tmp_path)
+                                    except OSError:
+                                        pass
+                        unread.extend(legacy_unread)
+                        seen_ids.update(legacy_seen)
         except Exception:
             pass
 
