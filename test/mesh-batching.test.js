@@ -137,7 +137,7 @@ test('#44: LruCache enforces maximum entry bounds and updates recency on access'
   assert.strictEqual(cache.getStats().misses, 1);
 });
 
-test('#44: Global Mesh cache statistics and reset operations', (t) => {
+test('#44: Global Mesh cache statistics and reset operations', async (t) => {
   withIsolatedMeshEnv(t, 'intercom-batch-4-');
   clearMeshCache();
   const statsBefore = getMeshCacheStats();
@@ -159,5 +159,5 @@ test('#44: Global Mesh cache statistics and reset operations', (t) => {
   assert.strictEqual(statsCleared.inboxDirCache.size, 0);
   assert.strictEqual(statsCleared.fileEnvelopeCache.size, 0);
 
-  clearInbox(testAgent);
+  await clearInbox(testAgent);
 });

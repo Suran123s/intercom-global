@@ -33,7 +33,7 @@ test('mesh mailbox read, write, and checkAndMarkRead', async (t) => {
   assert.strictEqual(secondCheck.length, 0);
 
   // Clear inbox
-  clearInbox(testAgent);
+  await clearInbox(testAgent);
   assert.deepStrictEqual(readInbox(testAgent), []);
 });
 

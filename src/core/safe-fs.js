@@ -856,5 +856,6 @@ module.exports = {
   safeRenameSync,
   safeAtomicWriteFile,
   safeAtomicWriteFileSync,
+  activeTempFiles,
   isActiveTempFile
 };

@@ -9,9 +9,14 @@ const {
   writeMessage,
   readInbox,
   readInboxSync,
+  readInboxAsync,
+  ackMessage,
+  checkAndMarkReadAsync,
+  updateDiscreteEnvelopeAsync,
   acquireLock,
   releaseLock,
   clearInbox,
+  clearInboxSync,
   getInboxDir
 } = require('../src/core/mesh');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
@@ -141,4 +146,90 @@ test('Tier 2 Concurrency: CAS Advisory directory locking under heavy multi-proce
   }
 
   assert.strictEqual(executionLog.length, workerCount * 2);
+});
+
+test('Tier 2 Concurrency: ackMessage (archive & unlink) serialized against checkAndMarkReadAsync & updateDiscreteEnvelopeAsync prevents resurrection', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-concurrency-ack-cas-');
+
+  for (const unlinkMode of [false, true]) {
+    const recipient = `ack_cas_${unlinkMode ? 'unlink' : 'archive'}_${Date.now()}`;
+    const total = 15;
+    const msgIds = [];
+
+    for (let i = 0; i < total; i++) {
+      const env = MessageEnvelope.create({
+        sender: 'coordinator',
+        recipient,
+        type: 'task_dispatch',
+        payload: { message: `task-${i}` }
+      });
+      await writeMessage(recipient, env, { meshDir });
+      msgIds.push(env.id);
+    }
+
+    // Interleave concurrent checkAndMarkReadAsync, updateDiscreteEnvelopeAsync, and ackMessage
+    const ops = [];
+    for (const id of msgIds) {
+      ops.push(checkAndMarkReadAsync(recipient, { meshDir }));
+      ops.push(updateDiscreteEnvelopeAsync(recipient, id, (env) => {
+        env.status = 'IN_PROGRESS';
+        return env;
+      }, { meshDir }));
+      ops.push(ackMessage(recipient, id, { meshDir, unlink: unlinkMode }));
+    }
+
+    const results = await Promise.all(ops);
+    // Every ackMessage should have succeeded exactly once
+    const ackResults = results.filter((_, idx) => idx % 3 === 2);
+    assert.strictEqual(ackResults.every((r) => r === true), true, `All ackMessage calls must succeed (unlink=${unlinkMode})`);
+
+    // Zero messages should have resurrected in inbox
+    const remaining = await readInboxAsync(recipient, { meshDir });
+    assert.strictEqual(remaining.length, 0, `No acknowledged message may resurrect (unlink=${unlinkMode})`);
+  }
+});
+
+test('Tier 2 Concurrency: clearInbox & clearInboxSync serialized against checkAndMarkReadAsync & updateDiscreteEnvelopeAsync prevent resurrection and deadlock', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-concurrency-clear-cas-');
+  const recipient = `clear_cas_${Date.now()}`;
+  const msgIds = [];
+
+  for (let i = 0; i < 20; i++) {
+    const env = MessageEnvelope.create({
+      sender: 'coordinator',
+      recipient,
+      type: 'task_dispatch',
+      payload: { message: `clear-task-${i}` }
+    });
+    await writeMessage(recipient, env, { meshDir });
+    msgIds.push(env.id);
+  }
+
+  // Run checkAndMarkReadAsync, updateDiscreteEnvelopeAsync, and clearInbox concurrently
+  await Promise.all([
+    checkAndMarkReadAsync(recipient, { meshDir }),
+    ...msgIds.slice(0, 5).map((id) => updateDiscreteEnvelopeAsync(recipient, id, (env) => {
+      env.status = 'CLAIMED';
+      return env;
+    }, { meshDir })),
+    clearInbox(recipient, { meshDir })
+  ]);
+
+  // After clearInbox completes, subsequent clear or read must see an empty inbox (no resurrection)
+  const remaining = await readInboxAsync(recipient, { meshDir });
+  assert.strictEqual(remaining.length, 0, 'Cleared inbox must remain empty after concurrent read-mark/update');
+
+  // Verify clearInboxSync also acquires the CAS lock cleanly and empties the mailbox
+  for (let i = 0; i < 5; i++) {
+    const env = MessageEnvelope.create({
+      sender: 'coordinator',
+      recipient,
+      type: 'task_dispatch',
+      payload: { message: `sync-clear-${i}` }
+    });
+    await writeMessage(recipient, env, { meshDir });
+  }
+  const removedSync = clearInboxSync(recipient, { meshDir });
+  assert.strictEqual(removedSync, 5);
+  assert.strictEqual((await readInboxAsync(recipient, { meshDir })).length, 0);
 });

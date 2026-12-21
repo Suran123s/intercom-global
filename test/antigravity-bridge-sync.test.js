@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const {
   syncDualMailboxes,
   syncDualMailboxesSync,
@@ -11,7 +12,14 @@ const {
   routeMessageToAntigravity,
   readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
-const { recordAckTombstone } = require('../src/core/mesh');
+const {
+  recordAckTombstone,
+  ackMessage,
+  writeMessage,
+  readInboxAsync,
+  isMessageTombstonedSync
+} = require('../src/core/mesh');
+const { MessageEnvelope } = require('../src/core/message');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 test('#47: syncDualMailboxes reconciles asymmetric messages between inboxes', async (t) => {
@@ -229,4 +237,245 @@ test('syncDualMailboxes & syncDualMailboxesSync cleanly skip symlinked .agents a
 
     process.chdir(prevCwd);
   }
+});
+
+test('Concurrent ackMessage and syncDualMailboxes never resurrect messages and prune tombstoned global files', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-race-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+
+  // 1. Concurrent ackMessage + syncDualMailboxes burst
+  for (let i = 0; i < 8; i++) {
+    const env = MessageEnvelope.create({
+      sender: 'supervisor',
+      recipient: 'antigravity',
+      type: 'task_dispatch',
+      payload: { message: `race-msg-${i}` }
+    });
+    await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: true });
+
+    const [acked, syncReport] = await Promise.all([
+      ackMessage('antigravity', env.id, { meshDir }),
+      syncDualMailboxes({ meshDir, workspaceRoot })
+    ]);
+    assert.strictEqual(acked, true, `ackMessage should succeed for iteration ${i}`);
+    assert.strictEqual(syncReport.copiedToGlobal, 0, `syncDualMailboxes must never resurrect acked message (iter ${i})`);
+  }
+
+  assert.strictEqual((await readInboxAsync('antigravity', { meshDir })).length, 0);
+  assert.strictEqual(fs.readdirSync(globalDir).filter((f) => f.endsWith('.json')).length, 0);
+  assert.strictEqual(fs.readdirSync(workspaceDir).filter((f) => f.endsWith('.json')).length, 0);
+
+  // 2. Pre-existing tombstoned global file is pruned by both syncDualMailboxes and syncDualMailboxesSync
+  const tombstonedGlobalId = 'global-tombstone-prune-1';
+  await recordAckTombstone('antigravity', tombstonedGlobalId, { meshDir });
+  const globalFile1 = `${Date.now()}_${tombstonedGlobalId}.json`;
+  fs.writeFileSync(path.join(globalDir, globalFile1), JSON.stringify({ id: tombstonedGlobalId, payload: { message: 'stale' } }), 'utf8');
+
+  const asyncPruneReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.ok(asyncPruneReport.prunedTombstoned >= 1, 'Async sync must prune tombstoned global file');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, globalFile1)), false);
+
+  const globalFile2 = `${Date.now() + 1}_${tombstonedGlobalId}.json`;
+  fs.writeFileSync(path.join(globalDir, globalFile2), JSON.stringify({ id: tombstonedGlobalId, payload: { message: 'stale-sync' } }), 'utf8');
+
+  const syncPruneReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.ok(syncPruneReport.prunedTombstoned >= 1, 'Sync variant must prune tombstoned global file');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, globalFile2)), false);
+});
+
+test('Cross-workspace readAntigravityInboxSync and Python check_inbox omit tombstoned messages', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-readers-');
+  const workspaceA = path.join(root, 'workspace-a');
+  const workspaceB = path.join(root, 'workspace-b');
+  fs.mkdirSync(workspaceA, { recursive: true });
+  fs.mkdirSync(workspaceB, { recursive: true });
+
+  const prevCwd = process.cwd();
+  t.after(() => process.chdir(prevCwd));
+
+  // Deliver in workspaceA so workspaceA has a local mirror copy
+  process.chdir(workspaceA);
+  const env = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'cross-workspace-ack' }
+  });
+  await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: true });
+
+  // Acknowledge from workspaceB (so workspaceA's mirror file remains on disk!)
+  process.chdir(workspaceB);
+  const acked = await ackMessage('antigravity', env.id, { meshDir });
+  assert.strictEqual(acked, true);
+
+  // Switch back to workspaceA where the unpruned mirror still exists
+  process.chdir(workspaceA);
+  const wsAInbox = path.join(workspaceA, '.agents', 'mesh', 'inbox', 'antigravity');
+  assert.strictEqual(fs.readdirSync(wsAInbox).filter((f) => f.endsWith('.json')).length, 1, 'Workspace A mirror should still exist on disk');
+
+  // Node reader must omit the tombstoned message
+  const nodeMsgs = readAntigravityInboxSync({ meshDir, workspaceRoot: workspaceA });
+  assert.strictEqual(nodeMsgs.some((m) => m.id === env.id), false, 'readAntigravityInboxSync must omit tombstoned message');
+
+  // Python SDK reader must also omit the tombstoned message
+  const sdkPath = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+  const pyCode = [
+    'import importlib.util, json, sys',
+    `spec = importlib.util.spec_from_file_location("ag_sdk", ${JSON.stringify(sdkPath)})`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'msgs = mod.check_inbox("antigravity")',
+    'print(json.dumps([m.get("id") for m in msgs]))'
+  ].join('\n');
+  const pyOut = execFileSync('python3', ['-c', pyCode], {
+    cwd: workspaceA,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  const pyIds = JSON.parse(pyOut.trim());
+  assert.strictEqual(pyIds.includes(env.id), false, 'Python check_inbox must omit tombstoned message');
+});
+
+test('syncDualMailboxes and syncDualMailboxesSync strictly use custom options.meshDir without touching HOME', async (t) => {
+  const { root } = withIsolatedMeshEnv(t, 'intercom-ag-custom-mesh-');
+  const customMeshDir = path.join(root, 'custom-mesh');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(customMeshDir, { recursive: true });
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  const prevEnvMesh = process.env.INTERCOM_MESH_DIR;
+  delete process.env.INTERCOM_MESH_DIR;
+  process.chdir(workspaceRoot);
+  t.after(() => {
+    process.chdir(prevCwd);
+    if (prevEnvMesh !== undefined) process.env.INTERCOM_MESH_DIR = prevEnvMesh;
+    else delete process.env.INTERCOM_MESH_DIR;
+  });
+
+  const [customGlobalDir, workspaceDir] = getDualMailboxDirs({ meshDir: customMeshDir, workspaceRoot });
+  assert.strictEqual(customGlobalDir, path.join(customMeshDir, 'inbox', 'antigravity'));
+  fs.mkdirSync(customGlobalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const fileA = `${Date.now()}_custom-mesh-a.json`;
+  fs.writeFileSync(path.join(workspaceDir, fileA), JSON.stringify({ id: 'custom-mesh-a', payload: { message: 'hi' } }), 'utf8');
+
+  const asyncReport = await syncDualMailboxes({ meshDir: customMeshDir, workspaceRoot });
+  assert.strictEqual(asyncReport.copiedToGlobal, 1);
+  assert.strictEqual(fs.existsSync(path.join(customGlobalDir, fileA)), true);
+
+  // Tombstone inside customMeshDir and verify syncDualMailboxesSync prunes strictly inside customMeshDir
+  await recordAckTombstone('antigravity', 'custom-mesh-a', { meshDir: customMeshDir });
+  const syncReport = syncDualMailboxesSync({ meshDir: customMeshDir, workspaceRoot });
+  assert.strictEqual(syncReport.prunedTombstoned, 2, 'Both custom global and workspace copies should be pruned');
+  assert.strictEqual(fs.existsSync(path.join(customGlobalDir, fileA)), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileA)), false);
+});
+
+test('ackMessage skips symlinked workspace ancestors and symlinked mirror files while preserving external targets', async (t) => {
+  const ancestorLevels = [
+    '.agents',
+    path.join('.agents', 'mesh'),
+    path.join('.agents', 'mesh', 'inbox'),
+    path.join('.agents', 'mesh', 'inbox', 'antigravity')
+  ];
+
+  for (const linkLevel of ancestorLevels) {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-ack-sym-');
+    const workspaceRoot = path.join(root, 'workspace');
+    const outsideDir = path.join(root, 'outside');
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const prevCwd = process.cwd();
+    process.chdir(workspaceRoot);
+    t.after(() => process.chdir(prevCwd));
+
+    const env = MessageEnvelope.create({
+      sender: 'supervisor',
+      recipient: 'antigravity',
+      type: 'task_dispatch',
+      payload: { message: 'victim' }
+    });
+    const written = await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: false });
+    const fileName = path.basename(written.path);
+
+    // Build symlinked ancestor pointing to outsideDir containing a victim file with the same name
+    let outsideVictimPath;
+    if (linkLevel === '.agents') {
+      const outsideInbox = path.join(outsideDir, 'mesh', 'inbox', 'antigravity');
+      fs.mkdirSync(outsideInbox, { recursive: true });
+      outsideVictimPath = path.join(outsideInbox, fileName);
+      fs.writeFileSync(outsideVictimPath, 'KEEP_OUTSIDE', 'utf8');
+      fs.symlinkSync(outsideDir, path.join(workspaceRoot, '.agents'));
+    } else if (linkLevel === path.join('.agents', 'mesh')) {
+      fs.mkdirSync(path.join(workspaceRoot, '.agents'), { recursive: true });
+      const outsideInbox = path.join(outsideDir, 'inbox', 'antigravity');
+      fs.mkdirSync(outsideInbox, { recursive: true });
+      outsideVictimPath = path.join(outsideInbox, fileName);
+      fs.writeFileSync(outsideVictimPath, 'KEEP_OUTSIDE', 'utf8');
+      fs.symlinkSync(outsideDir, path.join(workspaceRoot, '.agents', 'mesh'));
+    } else if (linkLevel === path.join('.agents', 'mesh', 'inbox')) {
+      fs.mkdirSync(path.join(workspaceRoot, '.agents', 'mesh'), { recursive: true });
+      const outsideInbox = path.join(outsideDir, 'antigravity');
+      fs.mkdirSync(outsideInbox, { recursive: true });
+      outsideVictimPath = path.join(outsideInbox, fileName);
+      fs.writeFileSync(outsideVictimPath, 'KEEP_OUTSIDE', 'utf8');
+      fs.symlinkSync(outsideDir, path.join(workspaceRoot, '.agents', 'mesh', 'inbox'));
+    } else {
+      fs.mkdirSync(path.join(workspaceRoot, '.agents', 'mesh', 'inbox'), { recursive: true });
+      outsideVictimPath = path.join(outsideDir, fileName);
+      fs.writeFileSync(outsideVictimPath, 'KEEP_OUTSIDE', 'utf8');
+      fs.symlinkSync(outsideDir, path.join(workspaceRoot, '.agents', 'mesh', 'inbox', 'antigravity'));
+    }
+
+    const acked = await ackMessage('antigravity', env.id, { meshDir });
+    assert.strictEqual(acked, true, `ackMessage must still succeed for symlinked ${linkLevel}`);
+    assert.strictEqual(isMessageTombstonedSync('antigravity', env.id, { meshDir }), true);
+    assert.strictEqual(fs.existsSync(outsideVictimPath), true, `External file must never be unlinked via ${linkLevel}`);
+    process.chdir(prevCwd);
+  }
+
+  // Symlinked message file inside a clean workspace inbox alongside a real mirror file for the same ID
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-ack-leaf-sym-');
+  const workspaceRoot = path.join(root, 'workspace');
+  const outsideDir = path.join(root, 'outside');
+  const cleanWorkspaceInbox = path.join(workspaceRoot, '.agents', 'mesh', 'inbox', 'antigravity');
+  fs.mkdirSync(cleanWorkspaceInbox, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const env = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'mixed-mirror' }
+  });
+  const written = await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: false });
+  const exactFileName = path.basename(written.path);
+  const realMirrorName = `${Date.now() + 50}_${env.id}.json`;
+
+  const outsideTarget = path.join(outsideDir, 'keep-me.json');
+  fs.writeFileSync(outsideTarget, JSON.stringify({ keep: true }), 'utf8');
+  const symlinkMirrorPath = path.join(cleanWorkspaceInbox, exactFileName);
+  const realMirrorPath = path.join(cleanWorkspaceInbox, realMirrorName);
+  fs.symlinkSync(outsideTarget, symlinkMirrorPath);
+  fs.writeFileSync(realMirrorPath, JSON.stringify(env.toJSON()), 'utf8');
+
+  const acked = await ackMessage('antigravity', env.id, { meshDir });
+  assert.strictEqual(acked, true);
+  assert.strictEqual(isMessageTombstonedSync('antigravity', env.id, { meshDir }), true);
+  assert.strictEqual(fs.lstatSync(symlinkMirrorPath).isSymbolicLink(), true, 'Symlinked mirror entry must remain untouched');
+  assert.strictEqual(fs.existsSync(outsideTarget), true, 'External symlink target must remain untouched');
+  assert.strictEqual(fs.existsSync(realMirrorPath), false, 'Real mirror file for the same ID should still be removed');
 });
