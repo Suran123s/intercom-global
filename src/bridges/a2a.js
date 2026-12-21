@@ -100,8 +100,15 @@ async function ensureA2ATasksDirAsync() {
   return dir;
 }
 
+const LEGACY_INDEX_COMPLETE_MARKER = '.legacy-index-complete';
+
 function getA2AMeshIndexDir(tasksDir) {
   return path.join(tasksDir, 'by-mesh');
+}
+
+function getLegacyMeshIndexMarkerPath(tasksDir) {
+  const indexDir = getA2AMeshIndexDir(tasksDir);
+  return resolveSafePath(indexDir, LEGACY_INDEX_COMPLETE_MARKER);
 }
 
 function getMeshIndexCacheKey(tasksDir, safeMeshId) {
@@ -224,51 +231,86 @@ async function bootstrapLegacyMeshIndexOnceAsync(tasksDir) {
     try {
       try {
         await fs.promises.lstat(tasksDir);
-      } catch {
-        legacyIndexBootstrappedDirs.add(tasksDir);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          legacyIndexBootstrappedDirs.add(tasksDir);
+        }
         return;
       }
 
       const indexDir = getA2AMeshIndexDir(tasksDir);
+      const markerPath = getLegacyMeshIndexMarkerPath(tasksDir);
       try {
-        await fs.promises.lstat(indexDir);
+        await fs.promises.lstat(markerPath);
         legacyIndexBootstrappedDirs.add(tasksDir);
         return;
       } catch (err) {
         if (err && err.code !== 'ENOENT') {
-          legacyIndexBootstrappedDirs.add(tasksDir);
           return;
         }
       }
 
-      // Legacy layout detected: a2a-tasks exists without by-mesh/. Build reverse index asynchronously once.
+      // Legacy layout or incomplete migration detected: build reverse index asynchronously once.
       let files = [];
       try {
         files = await retryNtfsOperation(() => fs.promises.readdir(tasksDir));
-      } catch {
-        legacyIndexBootstrappedDirs.add(tasksDir);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          legacyIndexBootstrappedDirs.add(tasksDir);
+        }
         return;
       }
 
       const jsonFiles = files.filter((f) => f.endsWith('.json') && !f.startsWith('.'));
-      if (jsonFiles.length === 0) {
-        legacyIndexBootstrappedDirs.add(tasksDir);
+
+      try {
+        await safeMkdir(indexDir, { recursive: true, mode: DIR_MODE, baseDir: tasksDir });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
         return;
       }
 
-      await safeMkdir(indexDir, { recursive: true, mode: DIR_MODE, baseDir: tasksDir });
       for (const f of jsonFiles) {
         const fullPath = path.join(tasksDir, f);
         try {
           const raw = await safeReadFile(fullPath, 'utf8', { baseDir: tasksDir });
           const parsed = JSON.parse(raw);
           if (parsed && parsed.taskId && parsed.metadata && parsed.metadata.meshId && !isTaskExpired(parsed)) {
-            await writeMeshIndexEntryAsync(tasksDir, parsed);
+            const { safeMeshId, filePath: indexFilePath } = resolveMeshIndexFilePath(tasksDir, parsed.metadata.meshId);
+            let indexExists = false;
+            try {
+              await fs.promises.lstat(indexFilePath);
+              indexExists = true;
+            } catch (statErr) {
+              if (statErr && statErr.code !== 'ENOENT') {
+                throw statErr;
+              }
+            }
+            if (indexExists) {
+              const cacheKey = getMeshIndexCacheKey(tasksDir, safeMeshId);
+              if (!meshIdToTaskId.has(cacheKey)) {
+                setMeshIndexCache(tasksDir, parsed);
+              }
+            } else {
+              await writeMeshIndexEntryAsync(tasksDir, parsed);
+            }
           }
         } catch (err) {
           if (err instanceof SecurityError) throw err;
         }
       }
+
+      try {
+        await atomicWriteFile(markerPath, JSON.stringify({ completedAt: new Date().toISOString() }), {
+          baseDir: tasksDir,
+          fsync: false,
+          mode: FILE_MODE
+        });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        return;
+      }
+
       legacyIndexBootstrappedDirs.add(tasksDir);
     } finally {
       legacyBootstrapPromises.delete(tasksDir);
@@ -536,17 +578,33 @@ function scheduleBackgroundPrune(tasksDir, excludeTaskId = null) {
   }
 }
 
+function persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, taskRecord) {
+  atomicWriteFileSync(filePath, JSON.stringify(taskRecord, null, 2), { baseDir: tasksDir, fsync: false, mode: FILE_MODE });
+  writeMeshIndexEntrySync(tasksDir, taskRecord);
+  cacheTask(tasksDir, safeTaskId, taskRecord);
+  setMeshIndexCache(tasksDir, taskRecord);
+  return taskRecord;
+}
+
+async function persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, taskRecord) {
+  await atomicWriteFile(filePath, JSON.stringify(taskRecord, null, 2), {
+    baseDir: tasksDir,
+    fsync: false,
+    mode: FILE_MODE
+  });
+  await writeMeshIndexEntryAsync(tasksDir, taskRecord);
+  cacheTask(tasksDir, safeTaskId, taskRecord);
+  setMeshIndexCache(tasksDir, taskRecord);
+  return taskRecord;
+}
+
 function persistTaskRecord(taskRecord, options = {}) {
   const tasksDir = ensureA2ATasksDir();
   const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
 
   withLockSync(`a2a_task_${safeTaskId}`, () => {
-    atomicWriteFileSync(filePath, JSON.stringify(taskRecord, null, 2), { baseDir: tasksDir, fsync: false, mode: FILE_MODE });
-    writeMeshIndexEntrySync(tasksDir, taskRecord);
+    persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, taskRecord);
   });
-
-  cacheTask(tasksDir, safeTaskId, taskRecord);
-  setMeshIndexCache(tasksDir, taskRecord);
 
   if (options.prune) {
     pruneExpiredTaskFiles(tasksDir, false, { excludeTaskId: safeTaskId });
@@ -560,16 +618,8 @@ async function persistTaskRecordAsync(taskRecord, options = {}) {
   const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
 
   await withLock(`a2a_task_${safeTaskId}`, async () => {
-    await atomicWriteFile(filePath, JSON.stringify(taskRecord, null, 2), {
-      baseDir: tasksDir,
-      fsync: false,
-      mode: FILE_MODE
-    });
-    await writeMeshIndexEntryAsync(tasksDir, taskRecord);
+    await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, taskRecord);
   });
-
-  cacheTask(tasksDir, safeTaskId, taskRecord);
-  setMeshIndexCache(tasksDir, taskRecord);
 
   if (options.prune) {
     scheduleBackgroundPrune(tasksDir, safeTaskId);
@@ -657,7 +707,7 @@ function mapMeshStatusToA2AStatus(meshStatus) {
 }
 
 function applyMeshStatusToTask(taskRecord, meshStatus, result, statusUpdatedAt) {
-  if (!taskRecord || taskRecord.status === 'CANCELED') {
+  if (!taskRecord || TERMINAL_A2A_STATUSES.has(taskRecord.status)) {
     return { changed: false, task: taskRecord };
   }
 
@@ -685,7 +735,7 @@ function applyMeshStatusToTask(taskRecord, meshStatus, result, statusUpdatedAt) 
 }
 
 function reconcileTaskWithMesh(taskRecord) {
-  if (!taskRecord || taskRecord.status === 'CANCELED') {
+  if (!taskRecord || !taskRecord.taskId || TERMINAL_A2A_STATUSES.has(taskRecord.status)) {
     return taskRecord;
   }
   const recipient = taskRecord.recipient;
@@ -710,21 +760,47 @@ function reconcileTaskWithMesh(taskRecord) {
       ? (meshRecord.failureReason || meshRecord.lastError || null)
       : null);
 
-  const { changed, task: updatedTask } = applyMeshStatusToTask(
+  const preview = applyMeshStatusToTask(
     taskRecord,
     meshRecord.status,
     effectiveResult,
     meshRecord.statusUpdatedAt
   );
-
-  if (changed) {
-    return persistTaskRecord(updatedTask);
+  if (!preview.changed) {
+    return taskRecord;
   }
-  return taskRecord;
+
+  const tasksDir = ensureA2ATasksDir();
+  const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
+
+  return withLockSync(`a2a_task_${safeTaskId}`, () => {
+    const latestTask = loadTaskFromDisk(tasksDir, safeTaskId);
+    const currentTask = latestTask || taskRecord;
+    if (latestTask && TERMINAL_A2A_STATUSES.has(latestTask.status)) {
+      cacheTask(tasksDir, safeTaskId, latestTask);
+      return latestTask;
+    }
+
+    const { changed, task: updatedTask } = applyMeshStatusToTask(
+      currentTask,
+      meshRecord.status,
+      effectiveResult,
+      meshRecord.statusUpdatedAt
+    );
+
+    if (changed) {
+      return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, updatedTask);
+    }
+    if (latestTask) {
+      cacheTask(tasksDir, safeTaskId, latestTask);
+      return latestTask;
+    }
+    return currentTask;
+  });
 }
 
 async function reconcileTaskWithMeshAsync(taskRecord) {
-  if (!taskRecord || taskRecord.status === 'CANCELED') {
+  if (!taskRecord || !taskRecord.taskId || TERMINAL_A2A_STATUSES.has(taskRecord.status)) {
     return taskRecord;
   }
   const recipient = taskRecord.recipient;
@@ -749,17 +825,43 @@ async function reconcileTaskWithMeshAsync(taskRecord) {
       ? (meshRecord.failureReason || meshRecord.lastError || null)
       : null);
 
-  const { changed, task: updatedTask } = applyMeshStatusToTask(
+  const preview = applyMeshStatusToTask(
     taskRecord,
     meshRecord.status,
     effectiveResult,
     meshRecord.statusUpdatedAt
   );
-
-  if (changed) {
-    return persistTaskRecordAsync(updatedTask);
+  if (!preview.changed) {
+    return taskRecord;
   }
-  return taskRecord;
+
+  const tasksDir = await ensureA2ATasksDirAsync();
+  const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskRecord.taskId);
+
+  return withLock(`a2a_task_${safeTaskId}`, async () => {
+    const latestTask = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
+    const currentTask = latestTask || taskRecord;
+    if (latestTask && TERMINAL_A2A_STATUSES.has(latestTask.status)) {
+      cacheTask(tasksDir, safeTaskId, latestTask);
+      return latestTask;
+    }
+
+    const { changed, task: updatedTask } = applyMeshStatusToTask(
+      currentTask,
+      meshRecord.status,
+      effectiveResult,
+      meshRecord.statusUpdatedAt
+    );
+
+    if (changed) {
+      return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, updatedTask);
+    }
+    if (latestTask) {
+      cacheTask(tasksDir, safeTaskId, latestTask);
+      return latestTask;
+    }
+    return currentTask;
+  });
 }
 
 function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, statusUpdatedAt = null) {
@@ -767,32 +869,24 @@ function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, status
   const targetMeshId = String(meshId);
   const tasksDir = getA2ATasksDir();
   const updatedTasks = [];
-  const visitedIds = new Set();
+  const candidateIds = new Set();
 
-  const tryUpdateTask = (taskRecord) => {
-    if (!taskRecord || !taskRecord.taskId || visitedIds.has(taskRecord.taskId)) return;
+  const collectCandidate = (taskRecord) => {
+    if (!taskRecord || !taskRecord.taskId) return;
     if (!taskRecord.metadata || String(taskRecord.metadata.meshId) !== targetMeshId) return;
     if (recipient && taskRecord.recipient && String(taskRecord.recipient).toLowerCase() !== String(recipient).toLowerCase()) {
       return;
     }
-    visitedIds.add(taskRecord.taskId);
-    const { changed, task: nextTask } = applyMeshStatusToTask(
-      taskRecord,
-      status,
-      result,
-      statusUpdatedAt || new Date().toISOString()
-    );
-    if (changed) {
-      persistTaskRecord(nextTask);
-      updatedTasks.push(nextTask);
-    }
+    try {
+      candidateIds.add(sanitizeTaskId(String(taskRecord.taskId)));
+    } catch {}
   };
 
   // 1. Check in-memory cache first
   const prefix = `${tasksDir}\0`;
   for (const [key, entry] of tasks.entries()) {
     if (key.startsWith(prefix) && entry && entry.task) {
-      tryUpdateTask(entry.task);
+      collectCandidate(entry.task);
     }
   }
 
@@ -805,10 +899,39 @@ function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, status
         const fullPath = path.join(tasksDir, f);
         try {
           const parsed = JSON.parse(safeReadFileSync(fullPath, 'utf8', { baseDir: tasksDir }));
-          tryUpdateTask(parsed);
+          collectCandidate(parsed);
         } catch {}
       }
     } catch {}
+  }
+
+  for (const safeTaskId of candidateIds) {
+    const { filePath } = resolveTaskFilePath(tasksDir, safeTaskId);
+    const updated = withLockSync(`a2a_task_${safeTaskId}`, () => {
+      const currentTask = loadTaskFromDisk(tasksDir, safeTaskId);
+      if (!currentTask) return null;
+      if (!currentTask.metadata || String(currentTask.metadata.meshId) !== targetMeshId) {
+        return null;
+      }
+      if (recipient && currentTask.recipient && String(currentTask.recipient).toLowerCase() !== String(recipient).toLowerCase()) {
+        return null;
+      }
+      const { changed, task: nextTask } = applyMeshStatusToTask(
+        currentTask,
+        status,
+        result,
+        statusUpdatedAt || new Date().toISOString()
+      );
+      if (changed) {
+        ensureA2ATasksDir();
+        return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, nextTask);
+      }
+      cacheTask(tasksDir, safeTaskId, currentTask);
+      return null;
+    });
+    if (updated) {
+      updatedTasks.push(updated);
+    }
   }
 
   return updatedTasks;
@@ -833,7 +956,7 @@ async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = n
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       if (err && err.code === 'ENOENT') {
-        // One-time cold-start async fallback only if legacy a2a-tasks/ exists without by-mesh/
+        // One-time cold-start async fallback when legacy index migration marker is not yet present
         await bootstrapLegacyMeshIndexOnceAsync(tasksDir);
         taskId = meshIdToTaskId.get(cacheKey) || null;
         if (!taskId) {
@@ -847,47 +970,37 @@ async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = n
 
   if (!taskId) return [];
 
-  const safeTaskId = sanitizeTaskId(taskId);
-  const taskCacheKey = getCacheKey(tasksDir, safeTaskId);
-  let taskRecord = null;
+  const { safeTaskId, filePath } = resolveTaskFilePath(tasksDir, taskId);
 
-  if (tasks.has(taskCacheKey)) {
-    const entry = tasks.get(taskCacheKey);
-    if (entry && entry.task && entry.expiresAt > Date.now() && !isTaskExpired(entry.task)) {
-      taskRecord = entry.task;
-    } else {
-      tasks.delete(taskCacheKey);
+  return withLock(`a2a_task_${safeTaskId}`, async () => {
+    const taskRecord = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
+    if (!taskRecord) {
+      await removeMeshIndexEntryAsync(tasksDir, safeMeshId, safeTaskId);
+      return [];
     }
-  }
 
-  if (!taskRecord) {
-    taskRecord = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
-  }
+    if (!taskRecord.metadata || String(taskRecord.metadata.meshId) !== safeMeshId) {
+      return [];
+    }
+    if (recipient && taskRecord.recipient && String(taskRecord.recipient).toLowerCase() !== String(recipient).toLowerCase()) {
+      return [];
+    }
 
-  if (!taskRecord) {
-    await removeMeshIndexEntryAsync(tasksDir, safeMeshId, safeTaskId);
+    const { changed, task: nextTask } = applyMeshStatusToTask(
+      taskRecord,
+      status,
+      result,
+      statusUpdatedAt || new Date().toISOString()
+    );
+
+    if (changed) {
+      await ensureA2ATasksDirAsync();
+      await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, nextTask);
+      return [nextTask];
+    }
+    cacheTask(tasksDir, safeTaskId, taskRecord);
     return [];
-  }
-
-  if (!taskRecord.metadata || String(taskRecord.metadata.meshId) !== safeMeshId) {
-    return [];
-  }
-  if (recipient && taskRecord.recipient && String(taskRecord.recipient).toLowerCase() !== String(recipient).toLowerCase()) {
-    return [];
-  }
-
-  const { changed, task: nextTask } = applyMeshStatusToTask(
-    taskRecord,
-    status,
-    result,
-    statusUpdatedAt || new Date().toISOString()
-  );
-
-  if (changed) {
-    await persistTaskRecordAsync(nextTask);
-    return [nextTask];
-  }
-  return [];
+  });
 }
 
 function clearA2ATaskCache() {
@@ -1196,53 +1309,95 @@ async function getA2ATaskAsync(taskId) {
 function cancelA2ATask(taskId) {
   if (!taskId) return null;
   const safeTaskId = sanitizeTaskId(taskId);
-  const existing = getA2ATask(safeTaskId);
-  if (!existing) return null;
+  const preChecked = getA2ATask(safeTaskId);
+  if (!preChecked) return null;
 
-  if (existing.status === 'CANCELED') {
-    return existing;
+  if (preChecked.status === 'CANCELED') {
+    return preChecked;
   }
 
-  if (TERMINAL_A2A_STATUSES.has(existing.status)) {
-    const err = new Error(`Task '${safeTaskId}' is already ${existing.status} and cannot be canceled`);
+  if (TERMINAL_A2A_STATUSES.has(preChecked.status)) {
+    const err = new Error(`Task '${safeTaskId}' is already ${preChecked.status} and cannot be canceled`);
     err.statusCode = 409;
     err.rpcCode = JSON_RPC_ERRORS.TASK_NOT_CANCELABLE;
     throw err;
   }
 
-  const canceledTask = {
-    ...existing,
-    status: 'CANCELED',
-    updatedTime: new Date().toISOString()
-  };
+  const tasksDir = ensureA2ATasksDir();
+  const { filePath } = resolveTaskFilePath(tasksDir, safeTaskId);
 
-  return persistTaskRecord(canceledTask);
+  return withLockSync(`a2a_task_${safeTaskId}`, () => {
+    const existing = loadTaskFromDisk(tasksDir, safeTaskId);
+    if (!existing) return null;
+
+    if (existing.status === 'CANCELED') {
+      cacheTask(tasksDir, safeTaskId, existing);
+      return existing;
+    }
+
+    if (TERMINAL_A2A_STATUSES.has(existing.status)) {
+      cacheTask(tasksDir, safeTaskId, existing);
+      const err = new Error(`Task '${safeTaskId}' is already ${existing.status} and cannot be canceled`);
+      err.statusCode = 409;
+      err.rpcCode = JSON_RPC_ERRORS.TASK_NOT_CANCELABLE;
+      throw err;
+    }
+
+    const canceledTask = {
+      ...existing,
+      status: 'CANCELED',
+      updatedTime: new Date().toISOString()
+    };
+
+    return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, canceledTask);
+  });
 }
 
 async function cancelA2ATaskAsync(taskId) {
   if (!taskId) return null;
   const safeTaskId = sanitizeTaskId(taskId);
-  const existing = await getA2ATaskAsync(safeTaskId);
-  if (!existing) return null;
+  const preChecked = await getA2ATaskAsync(safeTaskId);
+  if (!preChecked) return null;
 
-  if (existing.status === 'CANCELED') {
-    return existing;
+  if (preChecked.status === 'CANCELED') {
+    return preChecked;
   }
 
-  if (TERMINAL_A2A_STATUSES.has(existing.status)) {
-    const err = new Error(`Task '${safeTaskId}' is already ${existing.status} and cannot be canceled`);
+  if (TERMINAL_A2A_STATUSES.has(preChecked.status)) {
+    const err = new Error(`Task '${safeTaskId}' is already ${preChecked.status} and cannot be canceled`);
     err.statusCode = 409;
     err.rpcCode = JSON_RPC_ERRORS.TASK_NOT_CANCELABLE;
     throw err;
   }
 
-  const canceledTask = {
-    ...existing,
-    status: 'CANCELED',
-    updatedTime: new Date().toISOString()
-  };
+  const tasksDir = await ensureA2ATasksDirAsync();
+  const { filePath } = resolveTaskFilePath(tasksDir, safeTaskId);
 
-  return persistTaskRecordAsync(canceledTask);
+  return withLock(`a2a_task_${safeTaskId}`, async () => {
+    const existing = await loadTaskFromDiskAsync(tasksDir, safeTaskId);
+    if (!existing) return null;
+
+    if (existing.status === 'CANCELED') {
+      cacheTask(tasksDir, safeTaskId, existing);
+      return existing;
+    }
+
+    if (TERMINAL_A2A_STATUSES.has(existing.status)) {
+      cacheTask(tasksDir, safeTaskId, existing);
+      const err = new Error(`Task '${safeTaskId}' is already ${existing.status} and cannot be canceled`);
+      err.statusCode = 409;
+      err.rpcCode = JSON_RPC_ERRORS.TASK_NOT_CANCELABLE;
+      throw err;
+    }
+
+    const canceledTask = {
+      ...existing,
+      status: 'CANCELED',
+      updatedTime: new Date().toISOString()
+    };
+
+    return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, canceledTask);
+  });
 }
 
 async function handleA2AJsonRpc(payload, dispatchFn) {
