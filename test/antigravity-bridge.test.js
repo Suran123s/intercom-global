@@ -3,13 +3,34 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
+const { spawn, execFileSync } = require('child_process');
 const {
   getAntigravityConfig,
   getDualMailboxDirs,
   routeMessageToAntigravity,
   readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
+const { withLock } = require('../src/core/mesh');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+
+const PY_SDK_PATH = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+
+function runPythonAsync(pyScript, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', ['-B', '-c', pyScript, ...args], {
+      ...options,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
 
 test('antigravity-bridge: getDualMailboxDirs returns user and workspace inboxes', (t) => {
   withIsolatedMeshEnv(t, 'intercom-ag-dirs-');
@@ -83,4 +104,275 @@ test('antigravity-bridge: readAntigravityInboxSync reads and sorts messages', as
   for (const mPath of receipt.dualMailboxes) {
     try { fs.unlinkSync(mPath); } catch {}
   }
+});
+
+test('antigravity-sdk.py: waits for Node legacy_inbox lock and preserves concurrent Node appends', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-py-cas-race-');
+  const legacyFile = path.join(meshDir, 'antigravity.json');
+
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify([
+      {
+        id: 'legacy-1',
+        from: 'node-seed',
+        message: 'Initial legacy message',
+        timestamp: new Date().toISOString(),
+        read: false
+      }
+    ], null, 2),
+    'utf8'
+  );
+
+  const pyScript = `
+import importlib.util, json, sys, time
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+started_ms = int(time.time() * 1000)
+msgs = mod.check_inbox("antigravity", lock_timeout_ms=5000, lock_ttl_ms=5000)
+finished_ms = int(time.time() * 1000)
+print(json.dumps({
+    "startedMs": started_ms,
+    "finishedMs": finished_ms,
+    "ids": [m.get("id") for m in msgs]
+}))
+`;
+
+  let nodeReleasedAt = 0;
+  let pyPromise;
+
+  await withLock('legacy_inbox_antigravity', async () => {
+    // Launch Python while Node holds the CAS directory lock
+    pyPromise = runPythonAsync(pyScript, [PY_SDK_PATH], {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: meshDir }
+    });
+
+    // Hold lock long enough for Python to contend on mesh/locks/legacy_inbox_antigravity.lock
+    await new Promise(resolve => setTimeout(resolve, 200));
+
+    // Append legacy-2-from-node while still holding the lock
+    const list = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+    list.push({
+      id: 'legacy-2-from-node',
+      from: 'node-writer',
+      message: 'Concurrent append under lock',
+      timestamp: new Date().toISOString(),
+      read: false
+    });
+    fs.writeFileSync(legacyFile, JSON.stringify(list, null, 2), 'utf8');
+    nodeReleasedAt = Date.now();
+  }, { meshDir, ttlMs: 5000 });
+
+  const pyResult = await pyPromise;
+  assert.strictEqual(pyResult.code, 0, `Python failed: ${pyResult.stderr}`);
+  const parsedOut = JSON.parse(pyResult.stdout.trim());
+
+  assert.ok(
+    parsedOut.finishedMs >= nodeReleasedAt - 5,
+    `Python should finish after Node releases lock (finishedMs=${parsedOut.finishedMs}, nodeReleasedAt=${nodeReleasedAt})`
+  );
+  assert.ok(parsedOut.ids.includes('legacy-1'), 'Python should return legacy-1');
+  assert.ok(parsedOut.ids.includes('legacy-2-from-node'), 'Python should return legacy-2-from-node');
+
+  const finalLegacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+  const ids = finalLegacy.map(m => m.id);
+  assert.deepStrictEqual(ids, ['legacy-1', 'legacy-2-from-node'], 'Concurrent Node append must be preserved');
+  assert.strictEqual(finalLegacy.every(m => m.read === true), true, 'Both legacy messages should be marked read');
+
+  // Lock directory should be cleanly released
+  const lockDir = path.join(meshDir, 'locks', 'legacy_inbox_antigravity.lock');
+  assert.strictEqual(fs.existsSync(lockDir), false, 'Lock directory should be cleaned up after release');
+});
+
+test('antigravity-sdk.py: lock timeout leaves legacy file untouched and still returns discrete messages', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-py-cas-timeout-');
+  const legacyFile = path.join(meshDir, 'antigravity.json');
+  const discreteInbox = path.join(meshDir, 'inbox', 'antigravity');
+  fs.mkdirSync(discreteInbox, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(discreteInbox, '1700000000001_discrete-1.json'),
+    JSON.stringify({
+      id: 'discrete-1',
+      sender: 'tester',
+      payload: { message: 'Unread discrete message' }
+    }),
+    'utf8'
+  );
+
+  const initialLegacy = [
+    {
+      id: 'legacy-unread-1',
+      from: 'node-writer',
+      message: 'Should remain unread on timeout',
+      read: false
+    }
+  ];
+  fs.writeFileSync(legacyFile, JSON.stringify(initialLegacy, null, 2), 'utf8');
+
+  const pyScript = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+msgs = mod.check_inbox("antigravity", lock_timeout_ms=150, lock_ttl_ms=5000)
+print(json.dumps([m.get("id") for m in msgs]))
+`;
+
+  let pyResult;
+  await withLock('legacy_inbox_antigravity', async () => {
+    pyResult = await runPythonAsync(pyScript, [PY_SDK_PATH], {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: meshDir }
+    });
+  }, { meshDir, ttlMs: 5000 });
+
+  assert.strictEqual(pyResult.code, 0, `Python failed: ${pyResult.stderr}`);
+  const returnedIds = JSON.parse(pyResult.stdout.trim());
+  assert.deepStrictEqual(returnedIds, ['discrete-1'], 'Should still return unread discrete messages on lock timeout');
+
+  const afterLegacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+  assert.strictEqual(afterLegacy.length, 1);
+  assert.strictEqual(afterLegacy[0].id, 'legacy-unread-1');
+  assert.strictEqual(afterLegacy[0].read, false, 'Legacy file must remain untouched when lock times out');
+});
+
+test('antigravity-sdk.py: reclaims expired lock via .reclaim guard and enforces fail-closed release', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-py-cas-reclaim-');
+  const legacyFile = path.join(meshDir, 'antigravity.json');
+  const lockDir = path.join(meshDir, 'locks', 'legacy_inbox_antigravity.lock');
+  fs.mkdirSync(lockDir, { recursive: true });
+
+  // Plant an expired lock owned by a live PID (process.pid) so reclamation relies on TTL expiry
+  fs.writeFileSync(
+    path.join(lockDir, 'metadata.json'),
+    JSON.stringify({
+      ownerPid: process.pid,
+      createdAt: Date.now() - 60000,
+      ttlMs: 1000,
+      resourceName: 'legacy_inbox_antigravity',
+      token: 'expired-stale-token'
+    }, null, 2),
+    'utf8'
+  );
+
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify([
+      { id: 'legacy-after-reclaim', from: 'node', message: 'Reclaim test', read: false }
+    ], null, 2),
+    'utf8'
+  );
+
+  const pyScript = `
+import importlib.util, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mesh_dir = Path(sys.argv[2])
+msgs = mod.check_inbox("antigravity", lock_timeout_ms=3000, lock_ttl_ms=1000)
+assert [m.get("id") for m in msgs] == ["legacy-after-reclaim"], f"Unexpected msgs: {msgs}"
+
+# Verify fail-closed token check on release_lock
+handle = mod.acquire_lock("token_guard_test", ttl_ms=5000, timeout_ms=2000, mesh_dir=mesh_dir)
+meta_path = handle["lockDir"] / "metadata.json"
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+meta["token"] = "someone-elses-token"
+meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+# Release with stale/mismatched token must NOT delete the lock directory
+mod.release_lock(handle)
+assert handle["lockDir"].exists(), "release_lock must fail closed on token mismatch"
+
+# Release with matching token cleans up the lock directory
+handle["token"] = "someone-elses-token"
+mod.release_lock(handle)
+assert not handle["lockDir"].exists(), "release_lock should remove lock when token matches"
+print("PY_RECLAIM_AND_FAIL_CLOSED_OK")
+`;
+
+  const out = execFileSync('python3', ['-B', '-c', pyScript, PY_SDK_PATH, meshDir], {
+    cwd: root,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  assert.ok(out.includes('PY_RECLAIM_AND_FAIL_CLOSED_OK'));
+
+  const finalLegacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+  assert.strictEqual(finalLegacy[0].read, true, 'Legacy message should be marked read after stale lock reclamation');
+  assert.strictEqual(fs.existsSync(lockDir), false, 'Reclaimed lock directory should be released');
+});
+
+test('antigravity-sdk.py: rejects symlinked locks directory and symlinked lock directory', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-py-cas-symlink-');
+  const outsideLocks = path.join(root, 'outside-locks');
+  fs.mkdirSync(outsideLocks, { recursive: true });
+
+  const discreteInbox = path.join(meshDir, 'inbox', 'antigravity');
+  fs.mkdirSync(discreteInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(discreteInbox, '1700000000002_discrete-sym.json'),
+    JSON.stringify({ id: 'discrete-sym', sender: 'tester', payload: { message: 'safe discrete' } }),
+    'utf8'
+  );
+
+  const legacyFile = path.join(meshDir, 'antigravity.json');
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify([{ id: 'legacy-sym', from: 'node', message: 'do not mutate', read: false }], null, 2),
+    'utf8'
+  );
+
+  const locksLink = path.join(meshDir, 'locks');
+  fs.symlinkSync(outsideLocks, locksLink, 'dir');
+
+  const pyScript = `
+import importlib.util, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mesh_dir = Path(sys.argv[2])
+try:
+    with mod.with_lock("legacy_inbox_antigravity", ttl_ms=2000, timeout_ms=500, mesh_dir=mesh_dir):
+        raise AssertionError("Expected SecurityError for symlinked lock path")
+except mod.SecurityError:
+    pass
+
+msgs = mod.check_inbox("antigravity", lock_timeout_ms=500, lock_ttl_ms=2000)
+print(json.dumps([m.get("id") for m in msgs]))
+`;
+
+  // Case 1: mesh/locks itself is a symlink
+  const out1 = execFileSync('python3', ['-B', '-c', pyScript, PY_SDK_PATH, meshDir], {
+    cwd: root,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  assert.deepStrictEqual(JSON.parse(out1.trim()), ['discrete-sym']);
+  assert.strictEqual(JSON.parse(fs.readFileSync(legacyFile, 'utf8'))[0].read, false);
+
+  // Case 2: mesh/locks is real, but mesh/locks/legacy_inbox_antigravity.lock is a symlink
+  fs.unlinkSync(locksLink);
+  fs.mkdirSync(locksLink, { recursive: true });
+  const outsideLockTarget = path.join(root, 'outside-lock-target');
+  fs.mkdirSync(outsideLockTarget, { recursive: true });
+  fs.symlinkSync(outsideLockTarget, path.join(locksLink, 'legacy_inbox_antigravity.lock'), 'dir');
+
+  const out2 = execFileSync('python3', ['-B', '-c', pyScript, PY_SDK_PATH, meshDir], {
+    cwd: root,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  assert.deepStrictEqual(JSON.parse(out2.trim()), ['discrete-sym']);
+  assert.strictEqual(JSON.parse(fs.readFileSync(legacyFile, 'utf8'))[0].read, false);
 });
