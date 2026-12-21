@@ -284,7 +284,7 @@ class DlqRetryDaemon {
             return;
           }
 
-          if (current.claimToken && current.claimToken !== claimToken) {
+          if (current.claimToken !== claimToken) {
             return;
           }
 
