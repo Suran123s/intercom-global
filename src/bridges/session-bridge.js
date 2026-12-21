@@ -293,6 +293,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
             for (const m of allMsgs) {
               if (!m || m.read) continue;
+              if (!matchesSessionScope(m, safeAgent, safeSession, fullAgentTag)) {
+                continue;
+              }
               const targetTo = typeof m.to === 'string' ? m.to.toLowerCase() : '';
               if (!targetTo) continue;
 
