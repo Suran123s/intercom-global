@@ -69,8 +69,11 @@ const DEFAULT_ALLOWED_BRIDGE_COMMANDS = new Set([
 ]);
 
 const NODE_FORBIDDEN_FLAGS = new Set([
+  '-',
   '-e',
   '--eval',
+  '-i',
+  '--interactive',
   '-p',
   '--print',
   '-r',
@@ -82,8 +85,15 @@ const NODE_FORBIDDEN_FLAGS = new Set([
   '--test',
   '--run',
   '--inspect',
-  '--inspect-brk'
+  '--inspect-brk',
+  '--inspect-wait',
+  '--inspect-port',
+  '--env-file',
+  '--env-file-if-exists',
+  '--experimental-config-file'
 ]);
+
+const NODE_FORBIDDEN_SHORT_FLAG_CHARS = /[epri]/;
 
 const DEFAULT_TRUSTED_SENDERS = new Set([
   'master',
@@ -240,12 +250,26 @@ function validateSpawnArgs(args, options = {}) {
     }
     if (isNodeCommand) {
       const eqIdx = arg.indexOf('=');
-      const flagName = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
-      if (NODE_FORBIDDEN_FLAGS.has(flagName)) {
-        return {
-          ok: false,
-          reason: `Policy guardrail rejected spawn args: Node.js flag "${flagName}" is not permitted`
-        };
+      const rawFlag = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
+      if (rawFlag.startsWith('--')) {
+        const normalizedFlag = rawFlag.replace(/_/g, '-');
+        if (NODE_FORBIDDEN_FLAGS.has(normalizedFlag) || normalizedFlag.startsWith('--inspect')) {
+          return {
+            ok: false,
+            reason: `Policy guardrail rejected spawn args: Node.js flag "${normalizedFlag}" is not permitted`
+          };
+        }
+      } else if (rawFlag.startsWith('-')) {
+        if (
+          rawFlag === '-' ||
+          NODE_FORBIDDEN_FLAGS.has(rawFlag) ||
+          NODE_FORBIDDEN_SHORT_FLAG_CHARS.test(rawFlag.slice(1))
+        ) {
+          return {
+            ok: false,
+            reason: `Policy guardrail rejected spawn args: Node.js flag "${rawFlag}" is not permitted`
+          };
+        }
       }
     }
     sanitized.push(arg);

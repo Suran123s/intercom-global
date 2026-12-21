@@ -18,7 +18,8 @@ const {
   validateAllowedCommand,
   validateSpawnArgs,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
-  DEFAULT_ALLOWED_SPAWN_COMMANDS
+  DEFAULT_ALLOWED_SPAWN_COMMANDS,
+  NODE_FORBIDDEN_FLAGS
 } = require('../src/core/policy');
 const {
   wakeOpenCodeAgent,
@@ -397,7 +398,25 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
   assert.throws(() => startSessionBridge('agent', 's1', 'node', ['-v']), /not in the allowlist/i);
   assert.throws(() => startSessionBridge('agent', 's1', 'node.exe', ['-v']), /not in the allowlist/i);
 
-  // 2. Blocked Node.js flags (both separate and =-prefixed forms) for node and node.exe
+  // 1b. NODE_FORBIDDEN_FLAGS includes hardened stdin, REPL, inspect, env, and config flags
+  for (const expectedFlag of [
+    '-',
+    '-i',
+    '--interactive',
+    '--inspect-wait',
+    '--inspect-port',
+    '--env-file',
+    '--env-file-if-exists',
+    '--experimental-config-file'
+  ]) {
+    assert.strictEqual(
+      NODE_FORBIDDEN_FLAGS.has(expectedFlag),
+      true,
+      `Expected NODE_FORBIDDEN_FLAGS to include "${expectedFlag}"`
+    );
+  }
+
+  // 2. Blocked Node.js flags (exact, =-prefixed, short clusters, stdin/REPL, underscore aliases, inspect*, env/config) for node and node.exe
   const forbiddenFlagCases = [
     ['-e', 'console.log(1)'],
     ['--eval', 'console.log(1)'],
@@ -421,7 +440,42 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--inspect'],
     ['--inspect=127.0.0.1:9229'],
     ['--inspect-brk'],
-    ['--inspect-brk=0.0.0.0:9229']
+    ['--inspect-brk=0.0.0.0:9229'],
+    // Combined short-flag clusters and attached args
+    ['-pe', '1+1'],
+    ['-ep', '1+1'],
+    ['-vp', '1+1'],
+    ['-ri', './preload.js'],
+    ['-PE', '1+1'],
+    ['-econsole.log(1)'],
+    // Bare '-' and interactive REPL flags (stdin execution)
+    ['-'],
+    ['-i'],
+    ['--interactive'],
+    // Additional --inspect* flags
+    ['--inspect-wait'],
+    ['--inspect-wait=127.0.0.1:9229'],
+    ['--inspect-port', '9230'],
+    ['--inspect-port=9230'],
+    ['--inspect-publish-uid=http'],
+    // Underscore aliases of long flags
+    ['--input_type=module'],
+    ['--experimental_loader=./loader.mjs'],
+    ['--inspect_brk'],
+    ['--inspect_wait'],
+    ['--inspect_wait=127.0.0.1:9229'],
+    ['--inspect_port=9230'],
+    ['--inspect_publish_uid=stderr'],
+    ['--env_file=.env'],
+    ['--env_file_if_exists=.env'],
+    ['--experimental_config_file=node.config.json'],
+    // Env and config file loading flags
+    ['--env-file', '.env'],
+    ['--env-file=.env'],
+    ['--env-file-if-exists', '.env'],
+    ['--env-file-if-exists=.env'],
+    ['--experimental-config-file', 'node.config.json'],
+    ['--experimental-config-file=node.config.json']
   ];
 
   for (const badArgs of forbiddenFlagCases) {
@@ -431,32 +485,74 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
 
     const nodeExeRes = validateSpawnArgs(badArgs, { command: 'node.exe' });
     assert.strictEqual(nodeExeRes.ok, false, `Expected validateSpawnArgs(${JSON.stringify(badArgs)}, { command: 'node.exe' }) to fail`);
+    assert.match(nodeExeRes.reason, /Node\.js flag/i);
 
-    // Even when node is explicitly opted in, startSessionBridge must block forbidden flags
+    // Even when node/node.exe is explicitly opted in, startSessionBridge must block forbidden flags
     assert.throws(
       () => startSessionBridge('agent', 's1', 'node', badArgs, { allowedCommands: ['node'] }),
       /Node\.js flag/i,
       `startSessionBridge with opted-in node must reject ${JSON.stringify(badArgs)}`
     );
+    assert.throws(
+      () => startSessionBridge('agent', 's1', 'node.exe', badArgs, { allowedCommands: ['node.exe'] }),
+      /Node\.js flag/i,
+      `startSessionBridge with opted-in node.exe must reject ${JSON.stringify(badArgs)}`
+    );
   }
 
-  // 3. Benign args pass for opted-in node, and non-node commands are not blocked by Node-specific flags
+  // 3. Benign args pass for opted-in node (including long flags containing e/p/r/i and filenames with underscores),
+  //    and non-node commands are not blocked by Node-specific flags
   assert.strictEqual(validateSpawnArgs(['script.js', '--port', '3000'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['my_script_entry.js', '--port=3000', '--version'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['-v'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['-c', 'app_server.js'], { command: 'node.exe' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['-p', '4096', '--run', 'task'], { command: 'opencode' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['-pe', '1+1', '-', '-i', '--env-file=.env', '--inspect-wait'], { command: 'opencode' }).ok, true);
 
-  // 4. spawnAgent with opted-in node rejects Node evaluation flags
+  // 4. spawnAgent with opted-in node/node.exe rejects all Node flag bypass classes
   fs.writeFileSync(configPath, JSON.stringify({
     nodeeval: {
       name: 'Node Eval Agent',
       command: 'node',
       args: ['-e', 'process.exit(0)'],
       checkEndpoint: 'http://127.0.0.1:4096/session'
+    },
+    nodecluster: {
+      name: 'Node Cluster Agent',
+      command: 'node',
+      args: ['-pe', 'process.exit(0)'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    },
+    nodestdin: {
+      name: 'Node Stdin Agent',
+      command: 'node',
+      args: ['-'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    },
+    nodeunderscore: {
+      name: 'Node Underscore Agent',
+      command: 'node.exe',
+      args: ['--env_file=.env', 'script.js'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
+    },
+    nodeinspectwait: {
+      name: 'Node Inspect Wait Agent',
+      command: 'node.exe',
+      args: ['--inspect-wait', 'script.js'],
+      checkEndpoint: 'http://127.0.0.1:4096/session'
     }
   }, null, 2), { mode: 0o600 });
   fs.chmodSync(configPath, 0o600);
 
-  const evalSpawnRes = await spawnAgent('nodeeval', { allowedCommands: ['node'] });
-  assert.strictEqual(evalSpawnRes.success, false);
-  assert.match(evalSpawnRes.error, /Node\.js flag/i);
+  for (const [profileName, allowedCmd] of [
+    ['nodeeval', 'node'],
+    ['nodecluster', 'node'],
+    ['nodestdin', 'node'],
+    ['nodeunderscore', 'node.exe'],
+    ['nodeinspectwait', 'node.exe']
+  ]) {
+    const spawnRes = await spawnAgent(profileName, { allowedCommands: [allowedCmd] });
+    assert.strictEqual(spawnRes.success, false, `Expected spawnAgent("${profileName}") to fail`);
+    assert.match(spawnRes.error, /Node\.js flag/i);
+  }
 });
