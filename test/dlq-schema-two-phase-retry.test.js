@@ -309,4 +309,139 @@ describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
     assert.equal(normalized.retries, 2);
     assert.equal(normalized.retryCount, 2);
   });
+
+  test('phase 3 fencing: expired Worker A failing fatally after Worker B reclaims and clears claimToken does not poison or overwrite DLQ file', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-fencing-fatal-');
+    const daemonA = new DlqRetryDaemon();
+    const daemonB = new DlqRetryDaemon();
+    const msgId = crypto.randomUUID();
+
+    daemonA.enqueueDeadLetter({
+      id: msgId,
+      sender: 'coordinator',
+      recipient: 'target_agent',
+      lastError: 'EBUSY: initial contention',
+      payload: { task: 'fencing-fatal' }
+    });
+
+    const dlqFilePath = path.join(daemonA.dlqDir, `${msgId}.json`);
+    const poisonFilePath = path.join(daemonA.poisonDir, `${msgId}.json`);
+
+    let workerAStartedResolve;
+    const workerAStarted = new Promise((resolve) => { workerAStartedResolve = resolve; });
+    let releaseWorkerA;
+    const workerAGate = new Promise((resolve) => { releaseWorkerA = resolve; });
+
+    // Worker A claims the item and stalls in Phase 2
+    const workerAPromise = daemonA.processDlqOnce(async () => {
+      workerAStartedResolve();
+      await workerAGate;
+      throw new Error('SECURITY_VIOLATION: stale worker A fatal failure');
+    });
+
+    await workerAStarted;
+
+    // Simulate Worker A's claim lease expiring
+    const claimedByA = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.equal(typeof claimedByA.claimToken, 'string');
+    atomicWriteFileSync(dlqFilePath, JSON.stringify({
+      ...claimedByA,
+      claimedUntil: Date.now() - 1000
+    }, null, 2));
+
+    // Worker B reclaims the expired item, fails transiently, and clears claimToken
+    await daemonB.processDlqOnce(async () => {
+      throw new Error('ETIMEDOUT: worker B transient failure');
+    });
+
+    const stateAfterB = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.equal(stateAfterB.claimToken, undefined);
+    assert.equal(stateAfterB.claimedUntil, undefined);
+    assert.equal(stateAfterB.retryCount, 1);
+    assert.equal(stateAfterB.lastError, 'ETIMEDOUT: worker B transient failure');
+    assert.equal(typeof stateAfterB.nextRetryAt, 'number');
+
+    // Now expired Worker A resumes and finishes Phase 2 with a fatal error
+    releaseWorkerA();
+    await workerAPromise;
+
+    // Worker A must abort in Phase 3 without poisoning or overwriting Worker B's state
+    assert.equal(daemonA.stats.poisoned, 0);
+    assert.equal(daemonA.stats.retried, 0);
+    assert.equal(fs.existsSync(poisonFilePath), false);
+    assert.equal(fs.existsSync(dlqFilePath), true);
+
+    const stateAfterA = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.deepEqual(stateAfterA, stateAfterB);
+  });
+
+  test('phase 3 fencing: expired Worker A failing transiently after Worker B reclaims and clears claimToken preserves Worker B retry state', async (t) => {
+    withIsolatedMeshEnv(t, 'dlq-fencing-transient-');
+    const daemonA = new DlqRetryDaemon();
+    const daemonB = new DlqRetryDaemon();
+    const msgId = crypto.randomUUID();
+
+    daemonA.enqueueDeadLetter({
+      id: msgId,
+      sender: 'coordinator',
+      recipient: 'target_agent',
+      lastError: 'EBUSY: initial contention',
+      payload: { task: 'fencing-transient' }
+    });
+
+    const dlqFilePath = path.join(daemonA.dlqDir, `${msgId}.json`);
+    const poisonFilePath = path.join(daemonA.poisonDir, `${msgId}.json`);
+
+    let workerAStartedResolve;
+    const workerAStarted = new Promise((resolve) => { workerAStartedResolve = resolve; });
+    let releaseWorkerA;
+    const workerAGate = new Promise((resolve) => { releaseWorkerA = resolve; });
+
+    // Worker A claims the item and stalls in Phase 2
+    const workerAPromise = daemonA.processDlqOnce(async () => {
+      workerAStartedResolve();
+      await workerAGate;
+      throw new Error('EAGAIN: stale worker A transient failure');
+    });
+
+    await workerAStarted;
+
+    // Simulate Worker A's claim lease expiring
+    const claimedByA = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.equal(typeof claimedByA.claimToken, 'string');
+    atomicWriteFileSync(dlqFilePath, JSON.stringify({
+      ...claimedByA,
+      claimedUntil: Date.now() - 1000
+    }, null, 2));
+
+    // Worker B reclaims the expired item, fails transiently, and clears claimToken
+    await daemonB.processDlqOnce(async () => {
+      throw new Error('ETIMEDOUT: worker B transient failure');
+    });
+
+    const stateAfterB = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.equal(stateAfterB.claimToken, undefined);
+    assert.equal(stateAfterB.claimedUntil, undefined);
+    assert.equal(stateAfterB.retryCount, 1);
+    assert.equal(stateAfterB.lastError, 'ETIMEDOUT: worker B transient failure');
+    assert.equal(typeof stateAfterB.nextRetryAt, 'number');
+
+    // Now expired Worker A resumes and finishes Phase 2 with a transient error
+    releaseWorkerA();
+    await workerAPromise;
+
+    // Worker A must abort in Phase 3 leaving Worker B's retryCount, lastError, and nextRetryAt intact
+    assert.equal(daemonA.stats.poisoned, 0);
+    assert.equal(daemonA.stats.retried, 0);
+    assert.equal(fs.existsSync(poisonFilePath), false);
+    assert.equal(fs.existsSync(dlqFilePath), true);
+
+    const stateAfterA = JSON.parse(fs.readFileSync(dlqFilePath, 'utf8'));
+    assert.equal(stateAfterA.retryCount, stateAfterB.retryCount);
+    assert.equal(stateAfterA.retries, stateAfterB.retries);
+    assert.equal(stateAfterA.lastError, stateAfterB.lastError);
+    assert.equal(stateAfterA.failureReason, stateAfterB.failureReason);
+    assert.equal(stateAfterA.nextRetryAt, stateAfterB.nextRetryAt);
+    assert.deepEqual(stateAfterA, stateAfterB);
+  });
 });
