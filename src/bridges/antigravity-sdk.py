@@ -13,6 +13,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000  # 24 hours
+
 SAFE_AGENT_REGEX = re.compile(r"^[a-zA-Z0-9_-]+$")
 DOS_DEVICE_REGEX = re.compile(
     r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$",
@@ -611,6 +613,40 @@ except ImportError:
     sdk_available = False
 
 
+def _read_ack_tombstones(mesh_dir: Path, clean_agent: str, ttl_ms: int = DEFAULT_TOMBSTONE_TTL_MS) -> set:
+    """Read non-expired acknowledgement tombstone IDs from <mesh_dir>/tombstones/<clean_agent>.json."""
+    tombstones = set()
+    tombstone_file = mesh_dir / "tombstones" / f"{clean_agent}.json"
+    if not _is_contained_path(tombstone_file, mesh_dir):
+        return tombstones
+    if not tombstone_file.exists() or tombstone_file.is_symlink():
+        return tombstones
+    try:
+        data = _safe_read_json(tombstone_file, mesh_dir)
+    except Exception:
+        return tombstones
+    if not isinstance(data, dict):
+        return tombstones
+    now_ms = time.time() * 1000.0
+    for msg_id, ts in data.items():
+        if not isinstance(msg_id, str) or not msg_id.strip():
+            continue
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            continue
+        if (now_ms - ts) <= ttl_ms:
+            tombstones.add(msg_id.strip())
+    return tombstones
+
+
+def _extract_message_id_from_filename(filename: str):
+    if not isinstance(filename, str) or not filename.endswith(".json"):
+        return None
+    sep_idx = filename.find("_")
+    if sep_idx <= 0:
+        return None
+    return filename[sep_idx + 1 : -5]
+
+
 def check_inbox(
     agent_name="antigravity",
     lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS,
@@ -621,6 +657,9 @@ def check_inbox(
     mesh_dir = get_mesh_dir()
     validated_agent = validate_agent_name(agent_name)
     clean_agent = validated_agent.lower()
+
+    # Load active (non-expired) acknowledgement tombstones
+    tombstones = _read_ack_tombstones(mesh_dir, clean_agent)
 
     # 1. Discrete Inboxes (Configured/Global Mesh & Local Workspace)
     cwd = Path.cwd()
@@ -633,6 +672,8 @@ def check_inbox(
         if home_dir:
             home_mesh_dir = Path(home_dir) / ".intercom-global" / "mesh"
             candidate_inboxes.append((home_mesh_dir / "inbox" / clean_agent, home_mesh_dir))
+            if home_mesh_dir.resolve() != mesh_dir.resolve():
+                tombstones |= _read_ack_tombstones(home_mesh_dir, clean_agent)
 
     # Deduplicate resolved paths while preserving order and enforcing containment
     unique_inboxes = []
@@ -655,11 +696,16 @@ def check_inbox(
                 continue
             if not _is_contained_path(json_file, root_anchor):
                 continue
+            file_msg_id = _extract_message_id_from_filename(json_file.name)
+            if file_msg_id and file_msg_id in tombstones:
+                continue
             try:
                 data = _safe_read_json(json_file, root_anchor)
                 if not isinstance(data, dict):
                     continue
                 msg_id = data.get("id") or data.get("messageId") or json_file.stem
+                if str(msg_id) in tombstones:
+                    continue
                 if msg_id in seen_ids:
                     continue
                 seen_ids.add(msg_id)
@@ -704,6 +750,10 @@ def check_inbox(
                         for m in data:
                             if isinstance(m, dict) and not m.get("read", False):
                                 m_id = m.get("id") or m.get("messageId")
+                                if m_id and str(m_id) in tombstones:
+                                    m["read"] = True
+                                    modified = True
+                                    continue
                                 if not m_id or (m_id not in seen_ids and m_id not in legacy_seen):
                                     legacy_unread.append(m)
                                     if m_id:

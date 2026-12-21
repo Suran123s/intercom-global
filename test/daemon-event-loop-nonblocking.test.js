@@ -17,7 +17,8 @@ const fs = require('fs');
 const path = require('path');
 
 const { IntercomDaemon } = require('../src/core/daemon');
-const { acquireLock, releaseLock, writeMessage } = require('../src/core/mesh');
+const { acquireLock, releaseLock, writeMessage, clearInbox, getInboxDir } = require('../src/core/mesh');
+const { activeTempFiles } = require('../src/core/safe-fs');
 const { enqueueDlq } = require('../src/core/dlq');
 const {
   persistTaskRecordAsync,
@@ -398,6 +399,84 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       if (contendedA2AAck) {
         await Promise.allSettled([contendedA2AAck]);
       }
+    }
+  });
+
+  test('/health stays <25ms while DELETE /api/intercom/inbox clears 2,000 messages asynchronously', async () => {
+    const bulkAgent = 'bulk-clear-agent';
+    const inboxDir = getInboxDir(bulkAgent);
+    fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+
+    const now = Date.now();
+    const total = 2000;
+    for (let i = 0; i < total; i++) {
+      const fileName = `${now + i}_msg-${i}.json`;
+      fs.writeFileSync(
+        path.join(inboxDir, fileName),
+        JSON.stringify({ id: `msg-${i}`, sender: 'bench', recipient: bulkAgent, payload: { i } }),
+        'utf8'
+      );
+    }
+
+    // Warm up /health
+    const warmup = await httpRequest(daemon.port, 'GET', '/health');
+    assert.equal(warmup.statusCode, 200);
+
+    // Trigger DELETE /api/intercom/inbox and concurrently probe /health
+    const clearPromise = httpRequest(
+      daemon.port,
+      'DELETE',
+      `/api/intercom/inbox?agent=${encodeURIComponent(bulkAgent)}`,
+      null,
+      daemon.authToken
+    );
+
+    const healthProbes = [];
+    for (let i = 0; i < 6; i++) {
+      const res = await httpRequest(daemon.port, 'GET', '/health');
+      assert.equal(res.statusCode, 200);
+      healthProbes.push(res.durationMs);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+
+    const clearRes = await clearPromise;
+    assert.equal(clearRes.statusCode, 200);
+    const parsedClear = JSON.parse(clearRes.body);
+    assert.equal(parsedClear.status, 'cleared');
+    assert.equal(parsedClear.cleared, total);
+    assert.equal(fs.readdirSync(inboxDir).length, 0);
+
+    for (const ms of healthProbes) {
+      assert.ok(ms < 25, `Expected /health to complete in <25ms during 2,000-file clearInbox, took ${ms.toFixed(2)}ms`);
+    }
+  });
+
+  test('clearInbox preserves active .tmp files in activeTempFiles and live-PID safe-fs temps while removing stale .json and .tmp files', async () => {
+    const agent = 'active-tmp-guard-agent';
+    const inboxDir = getInboxDir(agent);
+    fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+
+    const msgFile = path.join(inboxDir, `${Date.now()}_normal-msg.json`);
+    const staleTmpFile = path.join(inboxDir, 'stale-orphan.tmp');
+    const activeTmpFile = path.join(inboxDir, '.inflight.active.tmp');
+    const livePidSafeFsTmp = path.join(inboxDir, `.msg.${process.pid}.a1b2c3d4.tmp`);
+
+    fs.writeFileSync(msgFile, JSON.stringify({ id: 'normal-msg', payload: { ok: true } }), 'utf8');
+    fs.writeFileSync(staleTmpFile, 'stale', 'utf8');
+    fs.writeFileSync(activeTmpFile, 'active', 'utf8');
+    fs.writeFileSync(livePidSafeFsTmp, 'live-pid', 'utf8');
+
+    const resolvedActiveTmp = path.resolve(activeTmpFile);
+    activeTempFiles.add(resolvedActiveTmp);
+    try {
+      const cleared = await clearInbox(agent);
+      assert.equal(cleared, 2, 'Should remove only the normal .json and stale .tmp file');
+      assert.equal(fs.existsSync(msgFile), false, 'Normal message should be removed');
+      assert.equal(fs.existsSync(staleTmpFile), false, 'Stale .tmp file should be removed');
+      assert.equal(fs.existsSync(activeTmpFile), true, 'Active .tmp file in activeTempFiles must be preserved');
+      assert.equal(fs.existsSync(livePidSafeFsTmp), true, 'Live-PID safe-fs .tmp file must be preserved');
+    } finally {
+      activeTempFiles.delete(resolvedActiveTmp);
     }
   });
 });
