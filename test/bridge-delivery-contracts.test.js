@@ -292,3 +292,171 @@ test('SessionBridge delivers session-scoped discrete messages without SecurityEr
   const legacyAfter = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
   assert.strictEqual(legacyAfter[0].read, true);
 });
+
+test('SessionBridge general legacy fallback enforces matchesSessionScope across metadata, #session tags, and unscoped messages', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sbridge-legacy-scope-');
+  const agent = 'claude';
+
+  // Seed a discrete message for another session so readInbox(agent) returns discrete
+  // envelopes rather than falling back to mesh/<agent>.json, directly exercising
+  // the general legacy fallback loop in runPollCycle().
+  const discreteOther = MessageEnvelope.create({
+    sender: 'master',
+    recipient: agent,
+    type: 'task_dispatch',
+    payload: { message: 'discrete-other-session' },
+    metadata: { sessionId: 's99' }
+  });
+  await writeMessage(agent, discreteOther, { meshDir });
+
+  writeInbox(agent, [
+    { id: 'leg-s2-sid', from: 'master', to: agent, message: 'secret-for-s2-sid', metadata: { sessionId: 's2' }, read: false },
+    { id: 'leg-s2-target', from: 'master', to: agent, message: 'secret-for-s2-target', metadata: { targetSession: 's2' }, read: false },
+    { id: 'leg-s2-to-tag', from: 'master', to: `${agent}#s2`, message: 'secret-for-s2-to-tag', read: false },
+    { id: 'leg-s2-recipient-tag', from: 'master', to: agent, recipient: `${agent}#s2`, message: 'secret-for-s2-recipient-tag', read: false },
+    { id: 'leg-invalid-sid', from: 'master', to: agent, message: 'invalid-session-meta', metadata: { sessionId: '///' }, read: false },
+    { id: 'leg-s1-sid', from: 'master', to: agent, message: 'for-s1-sid', metadata: { sessionId: 's1' }, read: false },
+    { id: 'leg-s1-target', from: 'master', to: agent, message: 'for-s1-target', metadata: { targetSession: 's1' }, read: false },
+    { id: 'leg-s1-tag', from: 'master', to: `${agent}#s1`, message: 'for-s1-tag', read: false },
+    { id: 'leg-unscoped', from: 'master', to: agent, message: 'unscoped-legacy', read: false },
+    { id: 'leg-ws-sid', from: 'master', to: agent, message: 'whitespace-meta-legacy', metadata: { sessionId: '   ' }, read: false }
+  ], { meshDir });
+
+  const originalSpawn = childProcess.spawn;
+  const writtenByBridge = [];
+
+  childProcess.spawn = () => {
+    const lines = [];
+    writtenByBridge.push(lines);
+    const fakeChild = new EventEmitter();
+    fakeChild.stdin = {
+      destroyed: false,
+      writable: true,
+      write: (chunk) => {
+        lines.push(String(chunk));
+        return true;
+      },
+      on: () => {}
+    };
+    fakeChild.kill = () => {};
+    return fakeChild;
+  };
+
+  t.after(() => {
+    childProcess.spawn = originalSpawn;
+    process.stdin.pause();
+  });
+
+  delete require.cache[require.resolve('../src/bridges/session-bridge')];
+  const { startSessionBridge } = require('../src/bridges/session-bridge');
+
+  // Bridge for claude#s1 polls: should deliver only s1-scoped and unscoped messages
+  const bridgeS1 = startSessionBridge(agent, 's1', 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
+  t.after(() => bridgeS1.stop());
+
+  await bridgeS1.pollOnce();
+
+  assert.deepStrictEqual(writtenByBridge[0], [
+    'for-s1-sid\n',
+    'for-s1-target\n',
+    'for-s1-tag\n',
+    'unscoped-legacy\n',
+    'whitespace-meta-legacy\n'
+  ]);
+
+  const legacyAfterS1 = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
+  const readByIdS1 = Object.fromEntries(legacyAfterS1.map(m => [m.id, m.read]));
+  assert.strictEqual(readByIdS1['leg-s2-sid'], false, 's2 metadata.sessionId must stay unread');
+  assert.strictEqual(readByIdS1['leg-s2-target'], false, 's2 metadata.targetSession must stay unread');
+  assert.strictEqual(readByIdS1['leg-s2-to-tag'], false, 's2 #session to tag must stay unread');
+  assert.strictEqual(readByIdS1['leg-s2-recipient-tag'], false, 's2 #session recipient tag must stay unread');
+  assert.strictEqual(readByIdS1['leg-invalid-sid'], false, 'invalid session metadata must fail closed and stay unread');
+  assert.strictEqual(readByIdS1['leg-s1-sid'], true);
+  assert.strictEqual(readByIdS1['leg-s1-target'], true);
+  assert.strictEqual(readByIdS1['leg-s1-tag'], true);
+  assert.strictEqual(readByIdS1['leg-unscoped'], true);
+  assert.strictEqual(readByIdS1['leg-ws-sid'], true);
+
+  bridgeS1.stop();
+
+  // Bridge for claude#s2 polls: should now receive the s2-scoped messages left unread by s1
+  const bridgeS2 = startSessionBridge(agent, 's2', 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
+  t.after(() => bridgeS2.stop());
+
+  await bridgeS2.pollOnce();
+
+  assert.deepStrictEqual(writtenByBridge[1], [
+    'secret-for-s2-sid\n',
+    'secret-for-s2-target\n',
+    'secret-for-s2-to-tag\n',
+    'secret-for-s2-recipient-tag\n'
+  ]);
+
+  const legacyAfterS2 = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
+  const readByIdS2 = Object.fromEntries(legacyAfterS2.map(m => [m.id, m.read]));
+  assert.strictEqual(readByIdS2['leg-s2-sid'], true);
+  assert.strictEqual(readByIdS2['leg-s2-target'], true);
+  assert.strictEqual(readByIdS2['leg-s2-to-tag'], true);
+  assert.strictEqual(readByIdS2['leg-s2-recipient-tag'], true);
+  assert.strictEqual(readByIdS2['leg-invalid-sid'], false, 'invalid session metadata must remain unread for s2 too');
+});
+
+test('SessionBridge isolates cross-session legacy inbox entries when no discrete inbox exists (Repro 5)', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sbridge-repro5-');
+  const agent = 'claude';
+
+  writeInbox(agent, [
+    { id: 'repro5-s2', from: 'master', to: agent, message: 'secret-for-s2-only', metadata: { sessionId: 's2' }, read: false },
+    { id: 'repro5-unscoped', from: 'master', to: agent, message: 'general-for-any', read: false }
+  ], { meshDir });
+
+  const originalSpawn = childProcess.spawn;
+  const writtenLines = [];
+
+  childProcess.spawn = () => {
+    const fakeChild = new EventEmitter();
+    fakeChild.stdin = {
+      destroyed: false,
+      writable: true,
+      write: (chunk) => {
+        writtenLines.push(String(chunk));
+        return true;
+      },
+      on: () => {}
+    };
+    fakeChild.kill = () => {};
+    return fakeChild;
+  };
+
+  t.after(() => {
+    childProcess.spawn = originalSpawn;
+    process.stdin.pause();
+  });
+
+  delete require.cache[require.resolve('../src/bridges/session-bridge')];
+  const { startSessionBridge } = require('../src/bridges/session-bridge');
+
+  const bridgeS1 = startSessionBridge(agent, 's1', 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
+  t.after(() => bridgeS1.stop());
+
+  await bridgeS1.pollOnce();
+
+  assert.deepStrictEqual(writtenLines, ['general-for-any\n']);
+  const legacyAfter = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
+  const readById = Object.fromEntries(legacyAfter.map(m => [m.id, m.read]));
+  assert.strictEqual(readById['repro5-s2'], false);
+  assert.strictEqual(readById['repro5-unscoped'], true);
+});
+
