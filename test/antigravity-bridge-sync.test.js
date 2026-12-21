@@ -11,7 +11,7 @@ const {
   routeMessageToAntigravity,
   readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
-const { recordAckTombstone } = require('../src/core/mesh');
+const { ackMessage, recordAckTombstone } = require('../src/core/mesh');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 test('#47: syncDualMailboxes reconciles asymmetric messages between inboxes', async (t) => {
@@ -228,5 +228,86 @@ test('syncDualMailboxes & syncDualMailboxesSync cleanly skip symlinked .agents a
     assert.strictEqual(msgs.some((m) => m.id === 'outside-msg'), false, 'Outside symlinked workspace message must be rejected');
 
     process.chdir(prevCwd);
+  }
+});
+
+test('syncDualMailboxes & syncDualMailboxesSync sync underscore message IDs, prune tombstoned copies, and ignore invalid filenames', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-underscore-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs();
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  // 1. Global-only underscore message (task_99_sync) and workspace-only underscore message (task_88_from_ws)
+  const globalUnderscoreFile = '1700000000100_task_99_sync.json';
+  const workspaceUnderscoreFile = '1700000000101_task_88_from_ws.json';
+  fs.writeFileSync(
+    path.join(globalDir, globalUnderscoreFile),
+    JSON.stringify({ id: 'task_99_sync', from: 'orchestrator', to: 'antigravity', epochMs: 1700000000100, payload: { message: 'sync 99' } }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, workspaceUnderscoreFile),
+    JSON.stringify({ id: 'task_88_from_ws', from: 'worker', to: 'antigravity', epochMs: 1700000000101, payload: { message: 'ws 88' } }),
+    'utf8'
+  );
+
+  // 2. Underscore message present in both mailboxes that gets acknowledged (task_42_deploy)
+  const ackedFile = '1700000000102_task_42_deploy.json';
+  const ackedPayload = JSON.stringify({ id: 'task_42_deploy', from: 'orchestrator', to: 'antigravity', epochMs: 1700000000102, payload: { message: 'deploy 42' } });
+  fs.writeFileSync(path.join(globalDir, ackedFile), ackedPayload, 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, ackedFile), ackedPayload, 'utf8');
+
+  // Acknowledge in global mailbox and simulate a lingering workspace mirror that sync must prune
+  const acked = await ackMessage('antigravity', 'task_42_deploy', { meshDir });
+  assert.strictEqual(acked, true);
+  fs.writeFileSync(path.join(workspaceDir, ackedFile), ackedPayload, 'utf8');
+
+  // 3. Plant negative-case filenames in both mailboxes; none should be copied
+  const invalidFiles = [
+    '.tmp_1700000000103_hidden.json',
+    '1700000000104_temp_msg.json.tmp',
+    '1700000000105_readme.txt',
+    'task_42_deploy.json'
+  ];
+  for (const name of invalidFiles) {
+    fs.writeFileSync(path.join(globalDir, name), JSON.stringify({ id: 'invalid' }), 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, `ws_${name}`), JSON.stringify({ id: 'invalid_ws' }), 'utf8');
+  }
+
+  // Async sync
+  const asyncReport = await syncDualMailboxes({ meshDir });
+  assert.strictEqual(asyncReport.copiedToWorkspace, 1, 'task_99_sync must copy to workspace');
+  assert.strictEqual(asyncReport.copiedToGlobal, 1, 'task_88_from_ws must copy to global');
+  assert.strictEqual(asyncReport.prunedTombstoned, 1, 'tombstoned task_42_deploy must be pruned from workspace');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, globalUnderscoreFile)), true);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, workspaceUnderscoreFile)), true);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, ackedFile)), false);
+  for (const name of invalidFiles) {
+    assert.strictEqual(fs.existsSync(path.join(workspaceDir, name)), false, `${name} must not copy to workspace`);
+    assert.strictEqual(fs.existsSync(path.join(globalDir, `ws_${name}`)), false, `ws_${name} must not copy to global`);
+  }
+
+  // Reset mirrors and verify syncDualMailboxesSync behaves identically
+  fs.unlinkSync(path.join(workspaceDir, globalUnderscoreFile));
+  fs.unlinkSync(path.join(globalDir, workspaceUnderscoreFile));
+  fs.writeFileSync(path.join(workspaceDir, ackedFile), ackedPayload, 'utf8');
+
+  const syncReport = syncDualMailboxesSync({ meshDir });
+  assert.strictEqual(syncReport.copiedToWorkspace, 1, 'sync variant must copy task_99_sync to workspace');
+  assert.strictEqual(syncReport.copiedToGlobal, 1, 'sync variant must copy task_88_from_ws to global');
+  assert.strictEqual(syncReport.prunedTombstoned, 1, 'sync variant must prune tombstoned task_42_deploy');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, globalUnderscoreFile)), true);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, workspaceUnderscoreFile)), true);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, ackedFile)), false);
+  for (const name of invalidFiles) {
+    assert.strictEqual(fs.existsSync(path.join(workspaceDir, name)), false, `sync variant must ignore ${name}`);
+    assert.strictEqual(fs.existsSync(path.join(globalDir, `ws_${name}`)), false, `sync variant must ignore ws_${name}`);
   }
 });
