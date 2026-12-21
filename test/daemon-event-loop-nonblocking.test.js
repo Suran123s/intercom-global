@@ -273,6 +273,11 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
         { mode: 0o600 }
       );
     }
+    fs.writeFileSync(
+      path.join(indexDir, '.legacy-index-complete'),
+      JSON.stringify({ completedAt: nowIso }),
+      { mode: 0o600 }
+    );
 
     // Create a live A2A task via HTTP so we can contend on its a2a_task_<id> lock
     const sendA2ARes = await httpRequest(daemon.port, 'POST', '/a2a/sendMessage', {

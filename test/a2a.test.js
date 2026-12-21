@@ -11,7 +11,12 @@ const {
   processA2AMessageAsync,
   getA2ATask,
   getA2ATaskAsync,
+  cancelA2ATask,
+  cancelA2ATaskAsync,
+  syncA2ATaskFromMeshAck,
   syncA2ATaskFromMeshAckAsync,
+  reconcileTaskWithMesh,
+  reconcileTaskWithMeshAsync,
   handleA2AJsonRpc,
   getA2ATasksDir,
   getA2AMeshIndexDir,
@@ -672,4 +677,267 @@ test('A2A async storage: DLQ_POISONED reconciliation, reverse index cleanup on p
   assert.ok(!fs.existsSync(expTaskFile), 'Expired task file must be removed by pruneExpiredTaskFilesAsync');
   assert.ok(!fs.existsSync(expIndexFile), 'Expired reverse index entry must be removed by pruneExpiredTaskFilesAsync');
   assert.strictEqual(await getA2ATaskAsync(expTask.taskId), null);
+});
+
+test('A2A terminal state immutability: delayed PROCESSING/ACKNOWLEDGED updates cannot downgrade COMPLETED or FAILED', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-terminal-');
+  clearA2ATaskCache();
+
+  const agent = 'a2a-term-' + Date.now();
+  const completedTask = await processA2AMessageAsync({
+    sender: 'external-a2a',
+    recipient: agent,
+    text: 'Task that completes'
+  }, dispatchMessage);
+
+  // Transition to COMPLETED
+  const doneUpdates = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    completedTask.metadata.meshId,
+    'COMPLETED',
+    { answer: 42 }
+  );
+  assert.strictEqual(doneUpdates.length, 1);
+  assert.strictEqual(doneUpdates[0].status, 'COMPLETED');
+
+  // Delayed PROCESSING and ACKNOWLEDGED ACKs (async and sync) must be ignored
+  const lateProcAsync = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    completedTask.metadata.meshId,
+    'PROCESSING'
+  );
+  assert.deepStrictEqual(lateProcAsync, []);
+
+  const lateAckAsync = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    completedTask.metadata.meshId,
+    'ACKNOWLEDGED'
+  );
+  assert.deepStrictEqual(lateAckAsync, []);
+
+  const lateProcSync = syncA2ATaskFromMeshAck(
+    agent,
+    completedTask.metadata.meshId,
+    'PROCESSING'
+  );
+  assert.deepStrictEqual(lateProcSync, []);
+
+  // Reconciling a COMPLETED task directly must also leave it COMPLETED
+  const reconciledCompletedSync = reconcileTaskWithMesh(doneUpdates[0]);
+  assert.strictEqual(reconciledCompletedSync.status, 'COMPLETED');
+  const reconciledCompletedAsync = await reconcileTaskWithMeshAsync(doneUpdates[0]);
+  assert.strictEqual(reconciledCompletedAsync.status, 'COMPLETED');
+
+  clearA2ATaskCache();
+  const persistedCompleted = await getA2ATaskAsync(completedTask.taskId);
+  assert.strictEqual(persistedCompleted.status, 'COMPLETED');
+  assert.deepStrictEqual(persistedCompleted.result, { answer: 42 });
+
+  // Canceling a COMPLETED task must throw TASK_NOT_CANCELABLE (sync and async)
+  assert.throws(
+    () => cancelA2ATask(completedTask.taskId),
+    (err) => err && err.rpcCode === JSON_RPC_ERRORS.TASK_NOT_CANCELABLE && err.statusCode === 409
+  );
+  await assert.rejects(
+    () => cancelA2ATaskAsync(completedTask.taskId),
+    (err) => err && err.rpcCode === JSON_RPC_ERRORS.TASK_NOT_CANCELABLE && err.statusCode === 409
+  );
+
+  // Repeat for FAILED terminal state
+  const failedTask = await processA2AMessageAsync({
+    sender: 'external-a2a',
+    recipient: agent,
+    text: 'Task that fails'
+  }, dispatchMessage);
+
+  const failUpdates = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    failedTask.metadata.meshId,
+    'FAILED',
+    'worker crash'
+  );
+  assert.strictEqual(failUpdates.length, 1);
+  assert.strictEqual(failUpdates[0].status, 'FAILED');
+
+  assert.deepStrictEqual(
+    await syncA2ATaskFromMeshAckAsync(agent, failedTask.metadata.meshId, 'PROCESSING'),
+    []
+  );
+  assert.deepStrictEqual(
+    await syncA2ATaskFromMeshAckAsync(agent, failedTask.metadata.meshId, 'ACKNOWLEDGED'),
+    []
+  );
+  assert.deepStrictEqual(
+    syncA2ATaskFromMeshAck(agent, failedTask.metadata.meshId, 'ACKNOWLEDGED'),
+    []
+  );
+
+  assert.strictEqual(reconcileTaskWithMesh(failUpdates[0]).status, 'FAILED');
+  assert.strictEqual((await reconcileTaskWithMeshAsync(failUpdates[0])).status, 'FAILED');
+
+  clearA2ATaskCache();
+  const persistedFailed = await getA2ATaskAsync(failedTask.taskId);
+  assert.strictEqual(persistedFailed.status, 'FAILED');
+  assert.strictEqual(persistedFailed.result, 'worker crash');
+
+  await assert.rejects(
+    () => cancelA2ATaskAsync(failedTask.taskId),
+    (err) => err && err.rpcCode === JSON_RPC_ERRORS.TASK_NOT_CANCELABLE && err.statusCode === 409
+  );
+
+  // Idempotent repeat cancel on CANCELED task
+  const cancelableTask = await processA2AMessageAsync({
+    sender: 'external-a2a',
+    recipient: agent,
+    text: 'Task to cancel idempotently'
+  }, dispatchMessage);
+  const firstCancel = await cancelA2ATaskAsync(cancelableTask.taskId);
+  assert.strictEqual(firstCancel.status, 'CANCELED');
+  const secondCancel = await cancelA2ATaskAsync(cancelableTask.taskId);
+  assert.strictEqual(secondCancel.status, 'CANCELED');
+  assert.strictEqual(secondCancel.taskId, cancelableTask.taskId);
+});
+
+test('A2A concurrent cancelA2ATaskAsync and syncA2ATaskFromMeshAckAsync serialize without lost updates', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-race-');
+  clearA2ATaskCache();
+
+  const agent = 'a2a-race-' + Date.now();
+  const rounds = 10;
+
+  for (let i = 0; i < rounds; i++) {
+    const task = await processA2AMessageAsync({
+      sender: 'race-client',
+      recipient: agent,
+      text: `Concurrent race round ${i}`
+    }, dispatchMessage);
+
+    // Clear cache on alternating rounds to exercise both hot-cache and cold-disk race paths
+    if (i % 2 === 1) {
+      clearA2ATaskCache();
+    }
+
+    const [cancelOutcome, ackOutcome] = await Promise.allSettled([
+      cancelA2ATaskAsync(task.taskId),
+      syncA2ATaskFromMeshAckAsync(agent, task.metadata.meshId, 'COMPLETED', { round: i })
+    ]);
+
+    assert.strictEqual(ackOutcome.status, 'fulfilled', 'ACK sync should not throw');
+
+    // Read authoritative persisted state from disk
+    clearA2ATaskCache();
+    const finalTask = await getA2ATaskAsync(task.taskId);
+    assert.ok(finalTask, 'Task must still exist on disk');
+
+    if (finalTask.status === 'CANCELED') {
+      assert.strictEqual(cancelOutcome.status, 'fulfilled');
+      assert.strictEqual(cancelOutcome.value.status, 'CANCELED');
+      assert.strictEqual(ackOutcome.value.length, 0, 'Late ACK must not overwrite CANCELED task');
+    } else if (finalTask.status === 'COMPLETED') {
+      assert.strictEqual(ackOutcome.value.length, 1);
+      assert.strictEqual(ackOutcome.value[0].status, 'COMPLETED');
+      assert.deepStrictEqual(finalTask.result, { round: i });
+      assert.strictEqual(cancelOutcome.status, 'rejected', 'Late cancel must fail with TASK_NOT_CANCELABLE');
+      assert.strictEqual(cancelOutcome.reason.rpcCode, JSON_RPC_ERRORS.TASK_NOT_CANCELABLE);
+    } else {
+      assert.fail(`Unexpected final status after cancel/ACK race: ${finalTask.status}`);
+    }
+
+    // Delayed PROCESSING ACK after race must never downgrade the winning terminal state
+    const delayed = await syncA2ATaskFromMeshAckAsync(agent, task.metadata.meshId, 'PROCESSING');
+    assert.deepStrictEqual(delayed, []);
+    clearA2ATaskCache();
+    const afterDelayed = await getA2ATaskAsync(task.taskId);
+    assert.strictEqual(afterDelayed.status, finalTask.status);
+  }
+});
+
+test('A2A legacy index migration completes after post-upgrade task writes and partial migrations', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-legacy-marker-');
+  clearA2ATaskCache();
+
+  const tasksDir = getA2ATasksDir();
+  const indexDir = getA2AMeshIndexDir(tasksDir);
+  const markerPath = path.join(indexDir, '.legacy-index-complete');
+  const agent = 'a2a-legacy-mig-' + Date.now();
+
+  // Scenario 1: Legacy task exists on disk without by-mesh/; then a post-upgrade task write creates by-mesh/
+  const legacyTask = await processA2AMessageAsync({
+    sender: 'legacy-client',
+    recipient: agent,
+    text: 'Pre-upgrade task'
+  }, dispatchMessage);
+
+  // Remove by-mesh/ to simulate pre-upgrade state on disk
+  fs.rmSync(indexDir, { recursive: true, force: true });
+  clearA2ATaskCache();
+
+  // Persist a brand new post-upgrade task, which creates by-mesh/<newMeshId>.json (without completion marker)
+  const postUpgradeTask = await processA2AMessageAsync({
+    sender: 'new-client',
+    recipient: agent,
+    text: 'Post-upgrade task'
+  }, dispatchMessage);
+
+  const postUpgradeIndexFile = path.join(indexDir, `${postUpgradeTask.metadata.meshId}.json`);
+  const legacyIndexFile = path.join(indexDir, `${legacyTask.metadata.meshId}.json`);
+  assert.ok(fs.existsSync(postUpgradeIndexFile), 'Post-upgrade task write should create by-mesh/ entry');
+  assert.ok(!fs.existsSync(legacyIndexFile), 'Legacy task should not yet be indexed');
+  assert.ok(!fs.existsSync(markerPath), 'Completion marker should not exist before migration scan');
+
+  const originalPostUpgradeIndexContent = fs.readFileSync(postUpgradeIndexFile, 'utf8');
+
+  // Now an ACK arrives for the legacy task
+  clearA2ATaskCache();
+  const syncedLegacy = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    legacyTask.metadata.meshId,
+    'COMPLETED',
+    { migratedAfterPostUpgradeWrite: true }
+  );
+  assert.strictEqual(syncedLegacy.length, 1, 'Legacy task must be found and updated even though by-mesh/ already existed');
+  assert.strictEqual(syncedLegacy[0].taskId, legacyTask.taskId);
+  assert.strictEqual(syncedLegacy[0].status, 'COMPLETED');
+  assert.deepStrictEqual(syncedLegacy[0].result, { migratedAfterPostUpgradeWrite: true });
+  assert.ok(fs.existsSync(legacyIndexFile), 'Legacy task index entry should be created');
+  assert.ok(fs.existsSync(markerPath), 'Completion marker should be written atomically after migration');
+  assert.strictEqual(
+    fs.readFileSync(postUpgradeIndexFile, 'utf8'),
+    originalPostUpgradeIndexContent,
+    'Existing post-upgrade by-mesh entry should be preserved without overwriting'
+  );
+
+  // Scenario 2: Partial migration (by-mesh/ has 1 of 2 legacy tasks, no completion marker)
+  const partialLegacy1 = await processA2AMessageAsync({
+    sender: 'legacy-client',
+    recipient: agent,
+    text: 'Partial migration task 1'
+  }, dispatchMessage);
+  const partialLegacy2 = await processA2AMessageAsync({
+    sender: 'legacy-client',
+    recipient: agent,
+    text: 'Partial migration task 2'
+  }, dispatchMessage);
+
+  // Simulate interrupted migration: remove marker and partialLegacy2's index entry, keep partialLegacy1's entry
+  fs.unlinkSync(markerPath);
+  const partialIndex1 = path.join(indexDir, `${partialLegacy1.metadata.meshId}.json`);
+  const partialIndex2 = path.join(indexDir, `${partialLegacy2.metadata.meshId}.json`);
+  fs.unlinkSync(partialIndex2);
+  assert.ok(fs.existsSync(partialIndex1));
+  assert.ok(!fs.existsSync(partialIndex2));
+  assert.ok(!fs.existsSync(markerPath));
+
+  clearA2ATaskCache();
+  const syncedPartial2 = await syncA2ATaskFromMeshAckAsync(
+    agent,
+    partialLegacy2.metadata.meshId,
+    'COMPLETED',
+    { recoveredFromPartialMigration: true }
+  );
+  assert.strictEqual(syncedPartial2.length, 1, 'Unindexed legacy task from partial migration must be recovered');
+  assert.strictEqual(syncedPartial2[0].taskId, partialLegacy2.taskId);
+  assert.strictEqual(syncedPartial2[0].status, 'COMPLETED');
+  assert.ok(fs.existsSync(partialIndex2), 'Missing index entry must be created on recovery');
+  assert.ok(fs.existsSync(markerPath), 'Completion marker must be written after partial migration finishes');
 });
