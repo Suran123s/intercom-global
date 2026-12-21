@@ -38,6 +38,7 @@ function sleepSyncSafe(ms) {
 // Strict path traversal and identifier regexes (ARCHITECTURE.md Section 8)
 const PATH_TRAVERSAL_REGEX = /(\.\.|\/|\\|%2e%2e|%2f|%5c)/i;
 const SAFE_IDENTIFIER_REGEX = /^[a-zA-Z0-9_\-]+$/;
+const ENVELOPE_FILENAME_REGEX = /^\d+_[a-zA-Z0-9_\-]+\.json$/;
 
 class LockTimeoutError extends Error {
   constructor(message) {
@@ -1090,7 +1091,7 @@ async function compactMailboxes(options = {}) {
               }
             } catch {}
           }
-        } else if (/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) {
+        } else if (ENVELOPE_FILENAME_REGEX.test(f)) {
           messageCandidates.push(f);
         }
       }
@@ -1532,7 +1533,7 @@ function readInboxSync(recipient, options = {}) {
         const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir));
         const parsedFiles = [];
         for (const f of files) {
-          if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+          if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
           const sepIdx = f.indexOf('_');
           parsedFiles.push({
             file: f,
@@ -1949,7 +1950,7 @@ async function readInboxAsync(recipient, options = {}) {
       const files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
       const parsedFiles = [];
       for (const f of files) {
-        if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+        if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
         const sepIdx = f.indexOf('_');
         parsedFiles.push({
           file: f,
@@ -2821,7 +2822,7 @@ async function listActiveMailboxes(options = {}) {
               let msgCount = 0;
               let unreadCount = 0;
               for (const f of files) {
-                if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+                if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
                 const fullPath = path.join(inboxDir, f);
                 try {
                   await assertNoSymlinkPath(fullPath, meshDir);
@@ -3112,7 +3113,7 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
 
         const parsedFiles = [];
         for (const f of files) {
-          if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+          if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
           const sepIdx = f.indexOf('_');
           parsedFiles.push({
             file: f,
@@ -3982,6 +3983,7 @@ module.exports = {
   listActiveMailboxes,
   isEphemeralMailboxName,
   EPHEMERAL_MAILBOX_REGEX,
+  ENVELOPE_FILENAME_REGEX,
   sleepSyncSafe,
   getInboxDir,
 

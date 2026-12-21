@@ -35,7 +35,8 @@ const {
   updateDiscreteEnvelopeSync,
   checkAndMarkRead,
   HeartbeatRegistry,
-  validateAgentName
+  validateAgentName,
+  ENVELOPE_FILENAME_REGEX
 } = require("../src/core/mesh");
 const { MessageEnvelope } = require("../src/core/message");
 const { listActiveAgents } = require("../src/core/registry");
@@ -2815,7 +2816,7 @@ async function readAgentInboxEnvelopes(meshDir, agentName, maxFiles = 50) {
       const files = await fs.promises.readdir(inboxDir);
       const parsedFiles = [];
       for (const f of files) {
-        if (!/^\d+_[a-zA-Z0-9\-]+\.json$/.test(f)) continue;
+        if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
         const sepIdx = f.indexOf("_");
         parsedFiles.push({
           file: f,

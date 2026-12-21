@@ -21,6 +21,7 @@ const {
   safeReadFileSync,
   DIR_MODE,
   SecurityError,
+  ENVELOPE_FILENAME_REGEX,
   readAckTombstones,
   readAckTombstonesSync
 } = require('../core/mesh');
@@ -537,7 +538,7 @@ async function syncDualMailboxes(options = {}) {
   try {
     await assertNoSymlinkPath(globalDir, globalBaseDir);
     const gList = await fs.promises.readdir(globalDir);
-    globalFiles = gList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    globalFiles = gList.filter(f => ENVELOPE_FILENAME_REGEX.test(f));
   } catch {
     return report;
   }
@@ -545,7 +546,7 @@ async function syncDualMailboxes(options = {}) {
   try {
     await assertNoSymlinkPath(workspaceDir, workspaceBaseDir);
     const wList = await fs.promises.readdir(workspaceDir);
-    workspaceFiles = wList.filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    workspaceFiles = wList.filter(f => ENVELOPE_FILENAME_REGEX.test(f));
   } catch {
     return report;
   }
@@ -677,13 +678,13 @@ function syncDualMailboxesSync(options = {}) {
 
   try {
     assertNoSymlinkPathSync(globalDir, globalBaseDir);
-    globalFiles = fs.readdirSync(globalDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    globalFiles = fs.readdirSync(globalDir).filter(f => ENVELOPE_FILENAME_REGEX.test(f));
   } catch {
     return report;
   }
   try {
     assertNoSymlinkPathSync(workspaceDir, workspaceBaseDir);
-    workspaceFiles = fs.readdirSync(workspaceDir).filter(f => /^\d+_[a-zA-Z0-9\-]+\.json$/.test(f));
+    workspaceFiles = fs.readdirSync(workspaceDir).filter(f => ENVELOPE_FILENAME_REGEX.test(f));
   } catch {
     return report;
   }
