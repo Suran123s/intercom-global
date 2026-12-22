@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir, getFsyncMode } = require('../config');
-const { MessageEnvelope } = require('./message');
+const { MessageEnvelope, VALID_TYPES, VALID_PRIORITIES, UUID_REGEX } = require('./message');
 const {
   DIR_MODE,
   FILE_MODE,
@@ -38,6 +38,7 @@ function sleepSyncSafe(ms) {
 // Strict path traversal and identifier regexes (ARCHITECTURE.md Section 8)
 const PATH_TRAVERSAL_REGEX = /(\.\.|\/|\\|%2e%2e|%2f|%5c)/i;
 const SAFE_IDENTIFIER_REGEX = /^[a-zA-Z0-9_\-]+$/;
+const SAFE_LEGACY_IDENTIFIER_REGEX = /^[a-zA-Z0-9_\-#.]+$/;
 const ENVELOPE_FILENAME_REGEX = /^\d+_[a-zA-Z0-9_\-]+\.json$/;
 
 class LockTimeoutError extends Error {
@@ -72,6 +73,52 @@ function validateAgentName(name) {
     throw new SecurityError(
       `Invalid agent identifier: "${trimmed}". Only alphanumeric, hyphen, and underscore characters are allowed.`
     );
+  }
+  return trimmed;
+}
+
+/**
+ * Validates a legacy agent identifier allowing session-scoped ('#') and dotted ('.') names
+ * while strictly rejecting null bytes, path traversal, leading dots, and reserved DOS devices.
+ * @param {string} name
+ * @returns {string} clean legacy name
+ */
+function validateLegacyAgentName(name) {
+  if (typeof name !== 'string' || name.trim() === '') {
+    throw new SecurityError('Invalid input: path component must be a non-empty string');
+  }
+  const trimmed = name.trim();
+  if (trimmed.includes('\0')) {
+    throw new SecurityError('Invalid input: null byte rejected');
+  }
+  if (PATH_TRAVERSAL_REGEX.test(trimmed)) {
+    throw new SecurityError(`Path traversal attack rejected: "${trimmed}" contains illegal traversal tokens`);
+  }
+  if (trimmed.startsWith('.')) {
+    throw new SecurityError(`Invalid legacy agent identifier: "${trimmed}" cannot start with a dot`);
+  }
+  if (DOS_DEVICE_REGEX.test(trimmed)) {
+    throw new SecurityError(
+      `Reserved Windows DOS/Win32 device name rejected: "${trimmed}". Extended device handles (CONIN$, CONOUT$, CLOCK$) are prohibited.`
+    );
+  }
+  if (!SAFE_LEGACY_IDENTIFIER_REGEX.test(trimmed)) {
+    throw new SecurityError(
+      `Invalid legacy agent identifier: "${trimmed}". Only alphanumeric, hyphen, underscore, '#', and '.' characters are allowed.`
+    );
+  }
+  if (trimmed.includes('#')) {
+    const segments = trimmed.split('#');
+    for (const seg of segments) {
+      if (!seg || seg.startsWith('.')) {
+        throw new SecurityError(`Invalid legacy session identifier segment in "${trimmed}"`);
+      }
+      if (DOS_DEVICE_REGEX.test(seg)) {
+        throw new SecurityError(
+          `Reserved Windows DOS/Win32 device name rejected in segment "${seg}" of "${trimmed}".`
+        );
+      }
+    }
   }
   return trimmed;
 }
@@ -701,6 +748,7 @@ function updateDiscreteEnvelopeSync(agentName, msgId, updaterFn, options = {}) {
   const cleanRecipient = validateAgentName(agentName);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const inboxDir = path.join(meshDir, 'inbox', cleanRecipient);
+  assertNoSymlinkPathSync(inboxDir, meshDir);
   if (!fs.existsSync(inboxDir)) return null;
 
   const targetId = String(msgId);
@@ -779,72 +827,136 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
   }, { meshDir });
 }
 
+function buildMigratedEnvelope(cleanRecipient, item) {
+  const rawTimestamp = item && item.timestamp;
+  const validTimestamp = (typeof rawTimestamp === 'string' && !Number.isNaN(Date.parse(rawTimestamp)))
+    ? rawTimestamp
+    : new Date().toISOString();
+  const rawSender = (item && (item.sender || item.from)) || 'legacy';
+  const senderStr = String(rawSender);
+  const cleanSender = (SAFE_IDENTIFIER_REGEX.test(senderStr) && !DOS_DEVICE_REGEX.test(senderStr))
+    ? senderStr
+    : sanitizeAgentName(senderStr);
+  const envelopeOpts = {
+    sender: cleanSender,
+    recipient: cleanRecipient,
+    type: (item && VALID_TYPES.includes(item.type)) ? item.type : 'task_dispatch',
+    priority: (item && VALID_PRIORITIES.includes(item.priority)) ? item.priority : 'NORMAL',
+    payload: (item && item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload))
+      ? { ...item.payload }
+      : { message: (item && item.message !== undefined) ? item.message : ((item && item.body !== undefined) ? item.body : '') },
+    timestamp: validTimestamp
+  };
+  if (item && typeof item.id === 'string' && UUID_REGEX.test(item.id)) {
+    envelopeOpts.id = item.id;
+  }
+  if (item && item.read !== undefined) envelopeOpts.read = Boolean(item.read);
+  if (item && item.readAt !== undefined) envelopeOpts.readAt = item.readAt;
+  if (item && item.status !== undefined) envelopeOpts.status = item.status;
+  if (item && item.statusUpdatedAt !== undefined) envelopeOpts.statusUpdatedAt = item.statusUpdatedAt;
+  if (item && item.result !== undefined) envelopeOpts.result = item.result;
+  if (item && item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata)) {
+    envelopeOpts.metadata = { ...item.metadata };
+  }
+  return MessageEnvelope.create(envelopeOpts);
+}
+
 /**
  * Migrates a legacy monolithic mailbox file (mesh/<agent>.json) to discrete message files
  * @param {string} agentName 
+ * @param {object} [options]
  * @returns {number} count of migrated messages
  */
-function migrateLegacyMailboxSync(agentName) {
+function migrateLegacyMailboxSync(agentName, options = {}) {
   const clean = sanitizeAgentName(agentName);
-  const legacyFile = getInboxFile(clean);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const legacyFile = getInboxFile(clean, meshDir);
   if (!fs.existsSync(legacyFile)) return 0;
 
-  let count = 0;
-  try {
-    const content = fs.readFileSync(legacyFile, 'utf8');
-    const parsed = JSON.parse(content);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      for (const item of parsed) {
-        const env = MessageEnvelope.create({
-          sender: item.from || 'legacy',
-          recipient: clean,
-          type: 'task_dispatch',
-          payload: { message: item.message || '' },
-          timestamp: item.timestamp || new Date().toISOString()
+  return withLockSync(clean, () => {
+    return withLockSync(getLegacyInboxLockKey(clean), () => {
+      assertNoSymlinkPathSync(legacyFile, meshDir);
+      if (!fs.existsSync(legacyFile)) return 0;
+
+      let count = 0;
+      try {
+        const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
+        const parsed = JSON.parse(content);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const env = buildMigratedEnvelope(clean, item);
+            writeMessageSync(clean, env, { meshDir });
+            count++;
+          }
+        }
+        retryNtfsOperationSync(() => {
+          try {
+            fs.unlinkSync(legacyFile);
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+            throw unlinkErr;
+          }
         });
-        writeMessageSync(clean, env);
-        count++;
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
       }
-    }
-    fs.unlinkSync(legacyFile);
-  } catch {}
-  return count;
+      return count;
+    }, { meshDir });
+  }, { meshDir });
 }
 
 /**
  * Asynchronously migrates a legacy monolithic mailbox file (mesh/<agent>.json) to discrete message files
  * @param {string} agentName
+ * @param {object} [options]
  * @returns {Promise<number>} count of migrated messages
  */
-async function migrateLegacyMailboxAsync(agentName) {
+async function migrateLegacyMailboxAsync(agentName, options = {}) {
   const clean = sanitizeAgentName(agentName);
-  const legacyFile = getInboxFile(clean);
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const legacyFile = getInboxFile(clean, meshDir);
   try {
     await fs.promises.access(legacyFile);
   } catch {
     return 0;
   }
 
-  let count = 0;
-  try {
-    const content = await safeReadFile(legacyFile, 'utf8');
-    const parsed = JSON.parse(content);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      for (const item of parsed) {
-        const env = MessageEnvelope.create({
-          sender: item.from || 'legacy',
-          recipient: clean,
-          type: 'task_dispatch',
-          payload: { message: item.message || '' },
-          timestamp: item.timestamp || new Date().toISOString()
-        });
-        await writeMessage(clean, env);
-        count++;
+  return await withLock(clean, async () => {
+    return await withLock(getLegacyInboxLockKey(clean), async () => {
+      await assertNoSymlinkPath(legacyFile, meshDir);
+      try {
+        await fs.promises.access(legacyFile);
+      } catch {
+        return 0;
       }
-    }
-    await retryNtfsOperation(() => fs.promises.unlink(legacyFile));
-  } catch {}
-  return count;
+
+      let count = 0;
+      try {
+        const content = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
+        const parsed = JSON.parse(content);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const env = buildMigratedEnvelope(clean, item);
+            await writeMessage(clean, env, { meshDir });
+            count++;
+          }
+        }
+        await retryNtfsOperation(async () => {
+          try {
+            await fs.promises.unlink(legacyFile);
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+            throw unlinkErr;
+          }
+        });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+      return count;
+    }, { meshDir });
+  }, { meshDir });
 }
 
 /**
@@ -2828,14 +2940,24 @@ function clearInboxSync(agentName, options = {}) {
       } catch {}
     }
 
-    // Also clear legacy file if present
+    // Also clear legacy file if present under deterministic two-lock ordering (<cleanRecipient> -> legacy_inbox_<normalized>)
     const legacyFile = getInboxFile(cleanRecipient, meshDir);
-    if (fs.existsSync(legacyFile)) {
-      try {
-        fs.unlinkSync(legacyFile);
-        count++;
-      } catch {}
-    }
+    withLockSync(getLegacyInboxLockKey(cleanRecipient), () => {
+      assertNoSymlinkPathSync(legacyFile, meshDir);
+      if (fs.existsSync(legacyFile)) {
+        try {
+          retryNtfsOperationSync(() => {
+            try {
+              fs.unlinkSync(legacyFile);
+            } catch (unlinkErr) {
+              if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+              throw unlinkErr;
+            }
+          });
+          count++;
+        } catch {}
+      }
+    }, { meshDir });
 
     inboxDirCache.delete(inboxDir);
 
@@ -2907,21 +3029,24 @@ async function clearInbox(agentName, options = {}) {
       );
     }
 
-    // Also clear legacy file if present
+    // Also clear legacy file if present under deterministic two-lock ordering (<cleanRecipient> -> legacy_inbox_<normalized>)
     const legacyFile = getInboxFile(cleanRecipient, meshDir);
-    try {
-      let removedLegacy = false;
-      await retryNtfsOperation(async () => {
-        try {
-          await fs.promises.unlink(legacyFile);
-          removedLegacy = true;
-        } catch (err) {
-          if (err && err.code === 'ENOENT') return;
-          throw err;
-        }
-      });
-      if (removedLegacy) count++;
-    } catch {}
+    await withLock(getLegacyInboxLockKey(cleanRecipient), async () => {
+      await assertNoSymlinkPath(legacyFile, meshDir);
+      try {
+        let removedLegacy = false;
+        await retryNtfsOperation(async () => {
+          try {
+            await fs.promises.unlink(legacyFile);
+            removedLegacy = true;
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return;
+            throw err;
+          }
+        });
+        if (removedLegacy) count++;
+      } catch {}
+    }, { meshDir });
 
     inboxDirCache.delete(inboxDir);
 
@@ -3065,6 +3190,13 @@ function getInboxFile(agentName, meshDir = getMeshDir()) {
   return path.join(resolvedMeshDir, `${clean}.json`);
 }
 
+function getLegacyInboxLockKey(agentName) {
+  const inboxFile = getInboxFile(agentName);
+  const base = path.basename(inboxFile, '.json').toLowerCase();
+  const normalized = base.replace(/[^a-zA-Z0-9_\-]/g, '_');
+  return `legacy_inbox_${normalized || 'unknown'}`;
+}
+
 function getChannelFile(channelName, meshDir = getMeshDir()) {
   const clean = sanitizeName((channelName || '').replace(/^#/, ''));
   const channelsDir = path.join(meshDir, 'channels');
@@ -3200,29 +3332,50 @@ function writeInbox(agentName, messages) {
   const clean = sanitizeName(agentName);
   const meshDir = getMeshDir();
   const target = getInboxFile(clean, meshDir);
-  safeWriteJson(target, messages);
-  const inboxDir = path.join(meshDir, 'inbox', clean);
-  inboxDirCache.delete(inboxDir);
+  const lockKey = getLegacyInboxLockKey(agentName);
+  withLockSync(lockKey, () => {
+    assertNoSymlinkPathSync(target, meshDir);
+    atomicWriteFileSync(target, JSON.stringify(messages, null, 2), { baseDir: meshDir });
+    const inboxDir = path.join(meshDir, 'inbox', clean);
+    inboxDirCache.delete(inboxDir);
+  }, { meshDir });
 }
 
 function checkAndMarkRead(agentName) {
   const clean = sanitizeName(agentName);
-  const file = getInboxFile(clean);
+  const meshDir = getMeshDir();
+  const file = getInboxFile(clean, meshDir);
+  assertNoSymlinkPathSync(file, meshDir);
   if (!fs.existsSync(file)) return [];
-  try {
-    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const unread = list.filter(m => !m.read);
-    if (unread.length > 0) {
-      list.forEach(m => (m.read = true));
-      safeWriteJson(file, list);
+  const lockKey = getLegacyInboxLockKey(agentName);
+  return withLockSync(lockKey, () => {
+    assertNoSymlinkPathSync(file, meshDir);
+    if (!fs.existsSync(file)) return [];
+    try {
+      const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) return [];
+      const unread = list.filter(m => m && !m.read);
+      if (unread.length > 0) {
+        const nowIso = new Date().toISOString();
+        list.forEach(m => {
+          if (m && !m.read) {
+            m.read = true;
+            if (!m.readAt) m.readAt = nowIso;
+          }
+        });
+        atomicWriteFileSync(file, JSON.stringify(list, null, 2), { baseDir: meshDir });
+      }
+      return unread;
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      return [];
     }
-    return unread;
-  } catch {
-    return [];
-  }
+  }, { meshDir });
 }
 
 async function checkAndMarkReadAsync(agentName, options = {}) {
+  const validatedLegacy = validateLegacyAgentName(agentName);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const markedMessages = [];
   const seenIds = new Set();
@@ -3230,8 +3383,8 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
 
   // 1. Mark unread v2 discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
   let cleanDiscrete = null;
-  if (typeof agentName === 'string' && !agentName.includes('#')) {
-    cleanDiscrete = validateAgentName(agentName);
+  if (SAFE_IDENTIFIER_REGEX.test(validatedLegacy)) {
+    cleanDiscrete = validateAgentName(validatedLegacy);
   }
 
   if (cleanDiscrete) {
@@ -3310,8 +3463,7 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
   }
 
   // 2. Preserve legacy monolithic <meshDir>/<agent>.json support
-  const cleanLegacy = sanitizeName(agentName);
-  const legacyFile = getInboxFile(cleanLegacy, meshDir);
+  const legacyFile = getInboxFile(validatedLegacy, meshDir);
   let legacyExists = false;
   try {
     await assertNoSymlinkPath(legacyFile, meshDir);
@@ -3322,9 +3474,15 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
   }
 
   if (legacyExists) {
-    const legacyMarked = await withLock(`legacy_${cleanLegacy}`, async () => {
+    const legacyMarked = await withLock(getLegacyInboxLockKey(validatedLegacy), async () => {
       try {
         await assertNoSymlinkPath(legacyFile, meshDir);
+        try {
+          await fs.promises.lstat(legacyFile);
+        } catch (statErr) {
+          if (statErr instanceof SecurityError) throw statErr;
+          return [];
+        }
         const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
         const list = JSON.parse(raw);
         if (!Array.isArray(list)) return [];
@@ -4097,6 +4255,8 @@ module.exports = {
   withLockSync,
   sanitizeAgentName,
   validateAgentName,
+  validateLegacyAgentName,
+  SAFE_IDENTIFIER_REGEX,
   resolveSafePath,
   sanitizeWindowsFilename,
   sanitizeWindowsPath,
@@ -4136,6 +4296,7 @@ module.exports = {
   sanitizeName,
   safeWriteJson,
   getInboxFile,
+  getLegacyInboxLockKey,
   getChannelFile,
   getLegacyChannelFile,
   DEFAULT_CHANNEL_MAX_MESSAGES,

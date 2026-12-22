@@ -15,10 +15,13 @@ const {
   waitForUnread,
   clearInbox,
   getInboxFile,
+  getLegacyInboxLockKey,
   sanitizeName,
   validateAgentName,
   withLock,
   atomicWriteFile,
+  assertNoSymlinkPath,
+  safeReadFile,
   DIR_MODE,
   FILE_MODE
 } = require('../core/mesh');
@@ -506,9 +509,11 @@ function createMcpToolHandler(options = {}) {
             const meshDir = getMeshDir();
             const legacyFile = getInboxFile(agent, meshDir);
             if (fs.existsSync(legacyFile)) {
-              await withLock(`legacy_inbox_${sanitizeName(agent)}`, async () => {
+              await withLock(getLegacyInboxLockKey(agent), async () => {
                 try {
-                  const raw = await fs.promises.readFile(legacyFile, 'utf8');
+                  await assertNoSymlinkPath(legacyFile, meshDir);
+                  if (!fs.existsSync(legacyFile)) return;
+                  const raw = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
                   const list = JSON.parse(raw);
                   if (Array.isArray(list)) {
                     let changed = false;
@@ -519,7 +524,7 @@ function createMcpToolHandler(options = {}) {
                       }
                     }
                     if (changed) {
-                      await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2));
+                      await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir });
                     }
                   }
                 } catch {}

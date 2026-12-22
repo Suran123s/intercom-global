@@ -17,12 +17,17 @@ const {
   updateDiscreteEnvelopeAsync,
   updateDiscreteEnvelopeSync,
   getInboxFile,
+  getLegacyInboxLockKey,
   withLockAsync,
   withLockSync,
   sanitizeAgentName,
   validateAgentName,
+  validateLegacyAgentName,
+  SAFE_IDENTIFIER_REGEX,
   resolveSafePath,
   sanitizeName,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
   safeReadFile,
@@ -481,6 +486,7 @@ function deleteDlqMessage(id) {
  * @returns {object|null}
  */
 function updateMessageStatus(agentName, msgId, status, result = null) {
+  const validatedLegacy = validateLegacyAgentName(agentName);
   const validatedStatus = validateMessageStatus(status);
   const applyUpdate = (m) => {
     const next = {
@@ -498,25 +504,26 @@ function updateMessageStatus(agentName, msgId, status, result = null) {
     return next;
   };
 
-  // 1. Try discrete envelope update first (under mailbox CAS lock + cache invalidation)
-  try {
-    const discreteUpdated = updateDiscreteEnvelopeSync(agentName, msgId, applyUpdate);
+  // 1. Try discrete envelope update first ONLY when agentName is a valid discrete identifier
+  if (SAFE_IDENTIFIER_REGEX.test(validatedLegacy)) {
+    const discreteUpdated = updateDiscreteEnvelopeSync(validatedLegacy, msgId, applyUpdate);
     if (discreteUpdated) {
       return discreteUpdated;
     }
-  } catch {
-    // Fall through to legacy check if agentName is non-discrete (e.g. contains '#')
   }
 
   // 2. Legacy monolithic mailbox fallback (mesh/<agent>.json)
-  const cleanLegacy = sanitizeName(agentName);
-  const legacyFile = getInboxFile(cleanLegacy);
+  const meshDir = getMeshDir();
+  const legacyFile = getInboxFile(validatedLegacy, meshDir);
+  assertNoSymlinkPathSync(legacyFile, meshDir);
   if (!fs.existsSync(legacyFile)) return null;
 
-  return withLockSync(`legacy_${cleanLegacy}`, () => {
+  return withLockSync(getLegacyInboxLockKey(validatedLegacy), () => {
+    assertNoSymlinkPathSync(legacyFile, meshDir);
     if (!fs.existsSync(legacyFile)) return null;
     try {
-      const list = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+      const raw = retryNtfsOperationSync(() => safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir }));
+      const list = JSON.parse(raw);
       if (!Array.isArray(list)) return null;
       let updatedMsg = null;
       const nextList = list.map((m) => {
@@ -527,13 +534,14 @@ function updateMessageStatus(agentName, msgId, status, result = null) {
         return m;
       });
       if (updatedMsg) {
-        safeWriteJson(legacyFile, nextList);
+        atomicWriteFileSync(legacyFile, JSON.stringify(nextList, null, 2), { baseDir: meshDir });
       }
       return updatedMsg;
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
       return null;
     }
-  });
+  }, { meshDir });
 }
 
 function getPoisonedDlqMessage(msgId) {
@@ -585,6 +593,7 @@ function getMessageStatus(agentName, msgId) {
  * without blocking the event loop.
  */
 async function updateMessageStatusAsync(agentName, msgId, status, result = null) {
+  const validatedLegacy = validateLegacyAgentName(agentName);
   const applyUpdate = (m) => {
     const next = {
       ...m,
@@ -601,26 +610,31 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
     return next;
   };
 
-  try {
-    const discreteUpdated = await updateDiscreteEnvelopeAsync(agentName, msgId, applyUpdate);
+  if (SAFE_IDENTIFIER_REGEX.test(validatedLegacy)) {
+    const discreteUpdated = await updateDiscreteEnvelopeAsync(validatedLegacy, msgId, applyUpdate);
     if (discreteUpdated) {
       return discreteUpdated;
     }
-  } catch (err) {
-    if (err instanceof SecurityError) throw err;
-    // Fall through to legacy check if agentName is non-discrete (e.g. contains '#')
   }
 
-  const cleanLegacy = sanitizeName(agentName);
   const meshDir = getMeshDir();
-  const legacyFile = getInboxFile(cleanLegacy);
+  const legacyFile = getInboxFile(validatedLegacy, meshDir);
+  await assertNoSymlinkPath(legacyFile, meshDir);
   try {
     await fs.promises.lstat(legacyFile);
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
     return null;
   }
 
-  return withLockAsync(`legacy_${cleanLegacy}`, async () => {
+  return withLockAsync(getLegacyInboxLockKey(validatedLegacy), async () => {
+    await assertNoSymlinkPath(legacyFile, meshDir);
+    try {
+      await fs.promises.lstat(legacyFile);
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      return null;
+    }
     try {
       const raw = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
       const list = JSON.parse(raw);
@@ -641,7 +655,7 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
       if (err instanceof SecurityError) throw err;
       return null;
     }
-  }, { ttlMs: 5000, timeoutMs: 10000 });
+  }, { meshDir, ttlMs: 5000, timeoutMs: 10000 });
 }
 
 /**
