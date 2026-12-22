@@ -125,13 +125,41 @@ function resolveMeshIndexFilePath(tasksDir, meshId) {
   };
 }
 
+function putMeshIndexCacheEntry(cacheKey, safeTaskId) {
+  const maxEntries = getMaxA2ATasks();
+  if (meshIdToTaskId.has(cacheKey)) {
+    meshIdToTaskId.delete(cacheKey);
+  }
+  while (meshIdToTaskId.size >= maxEntries) {
+    const oldestKey = meshIdToTaskId.keys().next().value;
+    if (oldestKey === undefined) break;
+    meshIdToTaskId.delete(oldestKey);
+  }
+  meshIdToTaskId.set(cacheKey, safeTaskId);
+}
+
+function evictMeshIndexCacheForTask(tasksDir, taskRecord, expectedTaskId = null) {
+  const meshId = taskRecord && taskRecord.metadata && taskRecord.metadata.meshId;
+  if (!meshId) return;
+  try {
+    const safeMeshId = sanitizeTaskId(String(meshId));
+    const cacheKey = getMeshIndexCacheKey(tasksDir, safeMeshId);
+    const taskIdToMatch = expectedTaskId !== null
+      ? String(expectedTaskId)
+      : (taskRecord.taskId ? String(taskRecord.taskId) : null);
+    if (!taskIdToMatch || meshIdToTaskId.get(cacheKey) === taskIdToMatch) {
+      meshIdToTaskId.delete(cacheKey);
+    }
+  } catch {}
+}
+
 function setMeshIndexCache(tasksDir, taskRecord) {
   const meshId = taskRecord && taskRecord.metadata && taskRecord.metadata.meshId;
   if (!meshId || !taskRecord.taskId) return;
   try {
     const safeMeshId = sanitizeTaskId(String(meshId));
     const safeTaskId = sanitizeTaskId(String(taskRecord.taskId));
-    meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+    putMeshIndexCacheEntry(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
   } catch {}
 }
 
@@ -158,7 +186,7 @@ function writeMeshIndexEntrySync(tasksDir, taskRecord) {
     fsync: false,
     mode: FILE_MODE
   });
-  meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+  putMeshIndexCacheEntry(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
 }
 
 async function writeMeshIndexEntryAsync(tasksDir, taskRecord) {
@@ -182,7 +210,7 @@ async function writeMeshIndexEntryAsync(tasksDir, taskRecord) {
     fsync: false,
     mode: FILE_MODE
   });
-  meshIdToTaskId.set(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
+  putMeshIndexCacheEntry(getMeshIndexCacheKey(tasksDir, safeMeshId), safeTaskId);
 }
 
 function removeMeshIndexEntrySync(tasksDir, meshId, expectedTaskId = null) {
@@ -379,14 +407,28 @@ function cacheTask(tasksDir, safeTaskId, taskRecord) {
   for (const [id, entry] of tasks.entries()) {
     if (entry.expiresAt <= now) {
       tasks.delete(id);
+      if (entry && entry.task) {
+        const sepIdx = id.indexOf('\0');
+        const entryTasksDir = sepIdx >= 0 ? id.slice(0, sepIdx) : tasksDir;
+        const entryTaskId = sepIdx >= 0 ? id.slice(sepIdx + 1) : entry.task.taskId;
+        evictMeshIndexCacheForTask(entryTasksDir, entry.task, entryTaskId);
+      }
     }
   }
   if (tasks.has(key)) {
     tasks.delete(key);
-  } else if (tasks.size >= maxTasks) {
-    const oldestKey = tasks.keys().next().value;
-    if (oldestKey !== undefined) {
+  } else {
+    while (tasks.size >= maxTasks) {
+      const oldestKey = tasks.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestEntry = tasks.get(oldestKey);
       tasks.delete(oldestKey);
+      if (oldestEntry && oldestEntry.task) {
+        const sepIdx = oldestKey.indexOf('\0');
+        const entryTasksDir = sepIdx >= 0 ? oldestKey.slice(0, sepIdx) : tasksDir;
+        const entryTaskId = sepIdx >= 0 ? oldestKey.slice(sepIdx + 1) : oldestEntry.task.taskId;
+        evictMeshIndexCacheForTask(entryTasksDir, oldestEntry.task, entryTaskId);
+      }
     }
   }
   tasks.set(key, {
@@ -951,7 +993,7 @@ async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = n
       const parsedIndex = JSON.parse(rawIndex);
       if (parsedIndex && typeof parsedIndex.taskId === 'string') {
         taskId = sanitizeTaskId(parsedIndex.taskId);
-        meshIdToTaskId.set(cacheKey, taskId);
+        putMeshIndexCacheEntry(cacheKey, taskId);
       }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
@@ -1009,6 +1051,14 @@ function clearA2ATaskCache() {
   legacyIndexBootstrappedDirs.clear();
   legacyBootstrapPromises.clear();
   lastDiskPruneAt = 0;
+}
+
+function getA2ACacheStats() {
+  return {
+    tasksSize: tasks.size,
+    meshIndexSize: meshIdToTaskId.size,
+    maxTasks: getMaxA2ATasks()
+  };
 }
 
 function createValidationError(message) {
@@ -1504,5 +1554,6 @@ module.exports = {
   sanitizeTaskId,
   pruneExpiredTaskFiles,
   pruneExpiredTaskFilesAsync,
-  clearA2ATaskCache
+  clearA2ATaskCache,
+  getA2ACacheStats
 };
