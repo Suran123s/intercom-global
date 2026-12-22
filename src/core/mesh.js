@@ -235,12 +235,10 @@ function ensureMeshDirs(meshDir = getMeshDir()) {
     path.join(meshDir, 'dlq', 'poison')
   ];
   for (const d of dirs) {
-    if (!fs.existsSync(d)) {
-      try {
-        safeMkdirSync(d, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
-      }
+    try {
+      safeMkdirSync(d, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
     }
   }
 }
