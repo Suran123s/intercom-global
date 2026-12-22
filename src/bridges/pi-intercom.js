@@ -7,7 +7,7 @@ const { getBrokerConnectTarget, getMeshDir, getAgentDirPath } = require('../conf
 const {
   writeMessage,
   writeMessageSync,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   sanitizeName,
   withLock,
@@ -682,7 +682,7 @@ class PiIntercomClient {
       const meshDir = this.meshDir || getMeshDir();
       for (const target of scopedTargets) {
         try {
-          const messages = await readInbox(target, { meshDir });
+          const messages = await readInboxAsync(target, { meshDir });
           const legacyAckIds = new Set();
 
           for (const m of messages) {

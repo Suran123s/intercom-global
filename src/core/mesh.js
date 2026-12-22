@@ -1954,6 +1954,9 @@ async function readInboxAsync(recipient, options = {}) {
   try {
     await assertNoSymlinkPath(inboxDir, meshDir);
     const dirStat = await fs.promises.lstat(inboxDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected in mesh path: "${inboxDir}"`);
+    }
     const dirCached = inboxDirCache.get(inboxDir);
     let cacheHandled = false;
 
@@ -1997,27 +2000,60 @@ async function readInboxAsync(recipient, options = {}) {
           : messageFiles.slice(0, limit);
       }
 
-      const loadedEnvelopes = [];
-      for (const file of targetFiles) {
-        const fullPath = path.join(inboxDir, file);
-        try {
-          await assertNoSymlinkPath(fullPath, meshDir);
-          const fileStat = await fs.promises.lstat(fullPath);
-          const cachedFile = fileEnvelopeCache.get(fullPath);
-          if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
-            loadedEnvelopes.push(cachedFile.envelope);
-          } else {
-            const content = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
-            const parsed = JSON.parse(content);
-            const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
-            fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
-            loadedEnvelopes.push(env);
+      const READ_INBOX_CONCURRENCY = 16;
+      const requestedConcurrency = (options && typeof options.concurrency === 'number' && Number.isFinite(options.concurrency))
+        ? Math.max(1, Math.min(64, Math.floor(options.concurrency)))
+        : READ_INBOX_CONCURRENCY;
+      const workerCount = Math.min(requestedConcurrency, targetFiles.length);
+      const results = new Array(targetFiles.length);
+      let nextIndex = 0;
+      let securityError = null;
+
+      const readWorker = async () => {
+        while (nextIndex < targetFiles.length && !securityError) {
+          const idx = nextIndex++;
+          const file = targetFiles[idx];
+          const fullPath = path.join(inboxDir, file);
+          try {
+            const fileStat = await fs.promises.lstat(fullPath);
+            if (fileStat.isSymbolicLink()) {
+              throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
+            }
+            const cachedFile = fileEnvelopeCache.get(fullPath);
+            if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+              results[idx] = cachedFile.envelope;
+            } else {
+              const content = await retryNtfsOperation(() =>
+                safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
+              );
+              const parsed = JSON.parse(content);
+              const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+              fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+              results[idx] = env;
+            }
+          } catch (err) {
+            if (err instanceof SecurityError) {
+              securityError = err;
+              return;
+            }
+            results[idx] = null;
           }
-        } catch (err) {
-          if (err instanceof SecurityError) throw err;
-          continue;
         }
+      };
+
+      if (workerCount > 0) {
+        const workers = [];
+        for (let i = 0; i < workerCount; i++) {
+          workers.push(readWorker());
+        }
+        await Promise.all(workers);
       }
+
+      if (securityError) {
+        throw securityError;
+      }
+
+      const loadedEnvelopes = results.filter((env) => env !== null && env !== undefined);
 
       if (allLoaded) {
         const allAsc = loadedEnvelopes;
@@ -2706,11 +2742,16 @@ function withLockSync(resourceName, fn, options = {}) {
  */
 async function waitForUnread(agentName, timeoutMs = 30000) {
   const cleanRecipient = validateAgentName(agentName);
-  const inboxDir = getInboxDir(cleanRecipient);
+  const inboxDir = await getInboxDirAsync(cleanRecipient);
 
   // Check immediately
-  const initial = await readInbox(cleanRecipient);
+  const initial = await readInboxAsync(cleanRecipient);
   if (initial.length > 0) return initial;
+
+  let lastMtimeMs = 0;
+  try {
+    lastMtimeMs = (await fs.promises.stat(inboxDir)).mtimeMs;
+  } catch {}
 
   return new Promise((resolve) => {
     let watcher = null;
@@ -2719,11 +2760,6 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
     let resolved = false;
     let checking = false;
     let pendingCheck = false;
-    let lastMtimeMs = 0;
-
-    try {
-      lastMtimeMs = fs.statSync(inboxDir).mtimeMs;
-    } catch {}
 
     const cleanup = () => {
       resolved = true;
@@ -2757,7 +2793,7 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
           }
         }
 
-        const msgs = await readInbox(cleanRecipient);
+        const msgs = await readInboxAsync(cleanRecipient);
         if (!resolved && msgs.length > 0) {
           cleanup();
           resolve(msgs);

@@ -7,7 +7,7 @@ const readline = require('readline');
 const { getMeshDir } = require('../config');
 const {
   getInboxFile,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   withLock,
   atomicWriteFile,
@@ -182,7 +182,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       for (const target of discreteTargets) {
         if (closed || childClosed) break;
         try {
-          const discreteMsgs = await readInbox(target, { meshDir });
+          const discreteMsgs = await readInboxAsync(target, { meshDir });
           const legacyReadIds = new Set();
           for (const msg of discreteMsgs) {
             if (!msg || msg.read) continue;
