@@ -9,7 +9,7 @@ const { CallToolRequestSchema, ListToolsRequestSchema } = require("@modelcontext
 const { MessageEnvelope } = require('../core/message');
 const {
   writeMessage,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   listActiveMailboxes,
   waitForUnread,
@@ -487,7 +487,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInbox(agent, { limit });
+        const envelopes = await readInboxAsync(agent, { limit });
         const sliced = envelopes.slice(0, limit);
 
         if (shouldAck && sliced.length > 0) {
@@ -654,7 +654,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInbox(forAgent);
+        const envelopes = await readInboxAsync(forAgent);
         const formatted = envelopes.map(e => {
           const raw = (e && typeof e.toJSON === 'function') ? e.toJSON() : e;
           return {
