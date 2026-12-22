@@ -420,6 +420,25 @@ function getDlqMessage(id) {
       if (err instanceof SecurityError) throw err;
     }
   }
+  // Fallback for pre-existing legacy expired_<epochMs>_<id>.json files
+  if (fs.existsSync(dlqDir)) {
+    try {
+      const files = retryNtfsOperationSync(() => fs.readdirSync(dlqDir));
+      for (const f of files) {
+        if (!f.startsWith('expired_') || !f.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(safeReadFileSync(path.join(dlqDir, f), 'utf8', { baseDir: dlqDir }));
+          if (parsed && String(parsed.id) === String(id)) {
+            return parsed;
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
   // Check monolithic fallback
   const dlqFile = getDlqFile();
   if (fs.existsSync(dlqFile)) {
@@ -453,6 +472,27 @@ function deleteDlqMessage(id) {
         retryNtfsOperationSync(() => fs.unlinkSync(file));
         removed = true;
       } catch {}
+    }
+    // Fallback for pre-existing legacy expired_<epochMs>_<id>.json files
+    if (fs.existsSync(dlqDir)) {
+      try {
+        const files = retryNtfsOperationSync(() => fs.readdirSync(dlqDir));
+        for (const f of files) {
+          if (!f.startsWith('expired_') || !f.endsWith('.json')) continue;
+          const legacyExpiredPath = path.join(dlqDir, f);
+          try {
+            const parsed = JSON.parse(safeReadFileSync(legacyExpiredPath, 'utf8', { baseDir: dlqDir }));
+            if (parsed && String(parsed.id) === String(id)) {
+              retryNtfsOperationSync(() => fs.unlinkSync(legacyExpiredPath));
+              removed = true;
+            }
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
     // Remove from legacy dlq.json only if it exists and actually contains the item
     if (fs.existsSync(dlqFile)) {
