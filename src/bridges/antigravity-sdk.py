@@ -81,6 +81,35 @@ def validate_agent_name(agent_name: str) -> str:
     return agent_name
 
 
+def _sanitize_legacy_name(name: str) -> str:
+    """Mirror Node.js sanitizeName() for legacy monolithic mailbox basenames."""
+    if not isinstance(name, str):
+        return "unknown"
+    cleaned_sep = name.replace("\x00", "").replace("\\", "/")
+    base = cleaned_sep.rstrip("/").split("/")[-1] if cleaned_sep else ""
+    clean = re.sub(r"[^a-zA-Z0-9_\-#.]", "_", base)
+    clean = re.sub(r"^\.+", "", clean)
+    if not clean:
+        return "unknown"
+    if DOS_DEVICE_REGEX.match(clean):
+        clean = f"safe_{clean}"
+    return clean
+
+
+def get_legacy_inbox_lock_key(agent_name: str) -> str:
+    """Derive canonical legacy_inbox_<normalized> lock key matching Node.js getLegacyInboxLockKey()."""
+    raw = str(agent_name or "unknown").lower().strip()
+    if "#" in raw:
+        parts = raw.split("#")
+        agent = _sanitize_legacy_name(parts[0])
+        session = _sanitize_legacy_name("-".join(parts[1:]))
+        base = f"{agent}-{session}"
+    else:
+        base = _sanitize_legacy_name(raw)
+    normalized = re.sub(r"[^a-zA-Z0-9_\-]", "_", base.lower())
+    return f"legacy_inbox_{normalized or 'unknown'}"
+
+
 def _is_contained_path(target: Path, base_dir: Path) -> bool:
     """Verify base_dir and every path segment from base_dir to target are non-symlinks strictly inside base_dir."""
     try:
@@ -758,7 +787,7 @@ def check_inbox(
     if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
             with with_lock(
-                f"legacy_inbox_{clean_agent}",
+                get_legacy_inbox_lock_key(clean_agent),
                 ttl_ms=lock_ttl_ms,
                 timeout_ms=lock_timeout_ms,
                 mesh_dir=mesh_dir,

@@ -10,9 +10,15 @@ const {
   readInboxAsync,
   ackMessage,
   sanitizeName,
+  validateLegacyAgentName,
+  SAFE_IDENTIFIER_REGEX,
   withLock,
   atomicWriteFile,
   getInboxFile,
+  getLegacyInboxLockKey,
+  assertNoSymlinkPath,
+  safeReadFile,
+  SecurityError,
   DIR_MODE,
   FILE_MODE
 } = require('../core/mesh');
@@ -682,7 +688,24 @@ class PiIntercomClient {
       const meshDir = this.meshDir || getMeshDir();
       for (const target of scopedTargets) {
         try {
-          const messages = await readInboxAsync(target, { meshDir });
+          const validatedTarget = validateLegacyAgentName(target);
+          const isDiscreteTarget = SAFE_IDENTIFIER_REGEX.test(validatedTarget);
+          let messages = [];
+          if (isDiscreteTarget) {
+            messages = await readInboxAsync(validatedTarget, { meshDir });
+          } else {
+            const legacyFile = getInboxFile(validatedTarget, meshDir);
+            await assertNoSymlinkPath(legacyFile, meshDir);
+            try {
+              const raw = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) {
+                messages = parsed;
+              }
+            } catch (err) {
+              if (err instanceof SecurityError) throw err;
+            }
+          }
           const legacyAckIds = new Set();
 
           for (const m of messages) {
@@ -703,9 +726,9 @@ class PiIntercomClient {
             }
 
             let acked = false;
-            if (m.id) {
+            if (isDiscreteTarget && m.id) {
               try {
-                acked = await ackMessage(target, String(m.id), { unlink: false, meshDir });
+                acked = await ackMessage(validatedTarget, String(m.id), { unlink: false, meshDir });
               } catch {}
             }
             if (!acked && m.id !== undefined && m.id !== null) {
@@ -714,11 +737,13 @@ class PiIntercomClient {
           }
 
           if (legacyAckIds.size > 0) {
-            const legacyFile = getInboxFile(target, meshDir);
+            const legacyFile = getInboxFile(validatedTarget, meshDir);
             if (fs.existsSync(legacyFile)) {
-              await withLock(`legacy_inbox_${sanitizeName(target)}`, async () => {
+              await withLock(getLegacyInboxLockKey(validatedTarget), async () => {
                 try {
-                  const raw = await fs.promises.readFile(legacyFile, 'utf8');
+                  await assertNoSymlinkPath(legacyFile, meshDir);
+                  if (!fs.existsSync(legacyFile)) return;
+                  const raw = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
                   const list = JSON.parse(raw);
                   if (Array.isArray(list)) {
                     let changed = false;
@@ -729,10 +754,12 @@ class PiIntercomClient {
                       }
                     }
                     if (changed) {
-                      await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2));
+                      await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir });
                     }
                   }
-                } catch {}
+                } catch (err) {
+                  if (err instanceof SecurityError) throw err;
+                }
               }, { meshDir });
             }
           }
