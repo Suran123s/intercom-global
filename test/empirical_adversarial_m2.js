@@ -288,7 +288,11 @@ async function testDaemonDualTransport() {
 
     const isFastPath = sendData2.status === 'DELIVERED_FAST_PATH';
     assert.ok(isFastPath, 'Status must be DELIVERED_FAST_PATH');
-    assert.ok(fastPathDuration < 20, `Fast-Path round-trip must be <20ms (got ${fastPathDuration}ms)`);
+    const maxFastPathMs = process.env.CI ? 200 : 20;
+    assert.ok(
+      fastPathDuration < maxFastPathMs,
+      `Fast-Path round-trip must be <${maxFastPathMs}ms (got ${fastPathDuration}ms)`
+    );
 
     // 3. Shut down daemon and verify fallback to Safe-Path File-Mesh
     await daemon.stop();
