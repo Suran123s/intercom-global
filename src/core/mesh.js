@@ -460,9 +460,11 @@ class LruCache {
 // Bounded in-memory caches
 const MAX_INBOX_DIR_CACHE_ENTRIES = 500;
 const MAX_FILE_CACHE_ENTRIES = 5000;
+const MAX_CHANNEL_METADATA_CACHE_ENTRIES = 500;
 
 const inboxDirCache = new LruCache(MAX_INBOX_DIR_CACHE_ENTRIES);
 const fileEnvelopeCache = new LruCache(MAX_FILE_CACHE_ENTRIES);
+const channelMetadataCache = new LruCache(MAX_CHANNEL_METADATA_CACHE_ENTRIES);
 
 /**
  * Invalidates cached inbox directory and optional envelope file entries.
@@ -475,17 +477,29 @@ function invalidateInboxCache(inboxDir, filePath = null) {
 }
 
 /**
- * Resets the in-memory inbox and file payload caches
+ * Invalidates cached channel metadata entries for one or more channel file paths.
+ * @param {...string} filePaths
+ */
+function invalidateChannelMetadataCache(...filePaths) {
+  for (const fp of filePaths) {
+    if (fp) channelMetadataCache.delete(path.resolve(fp));
+  }
+}
+
+/**
+ * Resets the in-memory inbox, file payload, and channel metadata caches
  */
 function clearMeshCache() {
   inboxDirCache.clear();
   fileEnvelopeCache.clear();
+  channelMetadataCache.clear();
 }
 
 function getMeshCacheStats() {
   return {
     inboxDirCache: inboxDirCache.getStats(),
-    fileEnvelopeCache: fileEnvelopeCache.getStats()
+    fileEnvelopeCache: fileEnvelopeCache.getStats(),
+    channelMetadataCache: channelMetadataCache.getStats()
   };
 }
 
@@ -3273,6 +3287,117 @@ function parseChannelLogContent(raw) {
   return messages;
 }
 
+function isAsciiWhitespaceByte(byte) {
+  return byte === 0x20 || (byte >= 0x09 && byte <= 0x0d);
+}
+
+function isChannelMetadataCacheValid(cached, st) {
+  if (!cached || !st) return false;
+  if (cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) return false;
+  if (typeof st.ino === 'number' && Number.isFinite(st.ino) && cached.ino !== st.ino) {
+    return false;
+  }
+  return true;
+}
+
+function buildChannelMetadataCacheEntry(st, meta) {
+  return {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    ino: (typeof st.ino === 'number' && Number.isFinite(st.ino)) ? st.ino : null,
+    total: meta.total,
+    lastTimestamp: meta.lastTimestamp
+  };
+}
+
+/**
+ * Fast metadata-only summary of a .jsonl channel file buffer.
+ * Counts valid non-empty JSON object lines without parsing every object into memory,
+ * and parses only the tail line (scanning backwards on corrupt trailing lines) to extract lastTimestamp.
+ * Falls back to parseChannelLogContent if the file begins with a JSON array '['.
+ * @param {Buffer} buf
+ * @returns {{ total: number, lastTimestamp: string|null }}
+ */
+function summarizeJsonlBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    return { total: 0, lastTimestamp: null };
+  }
+
+  const len = buf.length;
+  let startOffset = 0;
+  // Skip optional UTF-8 BOM
+  if (len >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    startOffset = 3;
+  }
+
+  let firstNonWs = startOffset;
+  while (firstNonWs < len && isAsciiWhitespaceByte(buf[firstNonWs])) {
+    firstNonWs++;
+  }
+  if (firstNonWs >= len) {
+    return { total: 0, lastTimestamp: null };
+  }
+
+  // Fallback for legacy JSON array content stored inside a .jsonl file
+  if (buf[firstNonWs] === 0x5b /* '[' */) {
+    const parsed = parseChannelLogContent(buf.toString('utf8', startOffset));
+    const lastTimestamp = parsed.length > 0 ? (parsed[parsed.length - 1].timestamp || null) : null;
+    return { total: parsed.length, lastTimestamp };
+  }
+
+  let total = 0;
+  let lineStart = startOffset;
+  while (lineStart < len) {
+    let nlIdx = buf.indexOf(0x0a /* '\n' */, lineStart);
+    if (nlIdx === -1) nlIdx = len;
+
+    let s = lineStart;
+    let e = nlIdx - 1;
+    while (s <= e && isAsciiWhitespaceByte(buf[s])) s++;
+    while (e >= s && isAsciiWhitespaceByte(buf[e])) e--;
+
+    if (s <= e && buf[s] === 0x7b /* '{' */ && buf[e] === 0x7d /* '}' */) {
+      total++;
+    }
+    lineStart = nlIdx + 1;
+  }
+
+  if (total === 0) {
+    return { total: 0, lastTimestamp: null };
+  }
+
+  // Scan backwards from the end of the file to parse only the last valid JSON object line
+  let lastTimestamp = null;
+  let pos = len - 1;
+  while (pos >= startOffset) {
+    let nlIdx = buf.lastIndexOf(0x0a /* '\n' */, pos);
+    const lineBegin = nlIdx < startOffset ? startOffset : nlIdx + 1;
+    let s = lineBegin;
+    let e = pos;
+    while (s <= e && isAsciiWhitespaceByte(buf[s])) s++;
+    while (e >= s && isAsciiWhitespaceByte(buf[e])) e--;
+
+    if (s <= e && buf[s] === 0x7b /* '{' */ && buf[e] === 0x7d /* '}' */) {
+      try {
+        const obj = JSON.parse(buf.toString('utf8', s, e + 1));
+        if (obj && typeof obj === 'object') {
+          lastTimestamp = obj.timestamp || null;
+          break;
+        }
+        if (total > 0) total--;
+      } catch {
+        // Malformed trailing line that looked like {...} in forward pass; decrement count and keep scanning backwards
+        if (total > 0) total--;
+      }
+    }
+
+    if (nlIdx < startOffset) break;
+    pos = nlIdx - 1;
+  }
+
+  return { total, lastTimestamp };
+}
+
 function serializeChannelJsonl(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
   return messages.map(m => JSON.stringify(m)).join('\n') + '\n';
@@ -3606,6 +3731,7 @@ function sendChannelMessage(channelName, from, message, options = {}) {
       }
     } catch {}
 
+    invalidateChannelMetadataCache(file, legacyFile);
     return msgObj;
   }, { ttlMs: 3000, timeoutMs: 10000, meshDir });
 }
@@ -3671,6 +3797,7 @@ async function sendChannelMessageAsync(channelName, from, message, options = {})
       }
     } catch {}
 
+    invalidateChannelMetadataCache(file, legacyFile);
     return msgObj;
   }, { ttlMs: 3000, timeoutMs: 10000, meshDir });
 }
@@ -3729,6 +3856,7 @@ function clearChannel(channelName, options = {}) {
   return withLockSync(lockKey, () => {
     let ok = true;
     for (const target of [file, legacyFile]) {
+      invalidateChannelMetadataCache(target);
       if (fs.existsSync(target)) {
         try {
           retryNtfsOperationSync(() => fs.unlinkSync(target));
@@ -3739,6 +3867,84 @@ function clearChannel(channelName, options = {}) {
     }
     return ok;
   }, { meshDir });
+}
+
+const DEFAULT_CHANNEL_SCAN_CONCURRENCY = 4;
+
+function summarizeChannelFileSync(fullPath, isJsonl, meshDir) {
+  const st = fs.lstatSync(fullPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+  const cacheKey = path.resolve(fullPath);
+  const cached = channelMetadataCache.get(cacheKey);
+  if (isChannelMetadataCacheValid(cached, st)) {
+    return {
+      bytes: st.size,
+      total: cached.total,
+      lastTimestamp: cached.lastTimestamp,
+      cacheHit: true
+    };
+  }
+
+  let fileMeta;
+  if (isJsonl) {
+    const buf = safeReadFileSync(fullPath, null, { baseDir: meshDir });
+    fileMeta = summarizeJsonlBuffer(buf);
+  } else {
+    const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir });
+    const parsed = parseChannelLogContent(raw);
+    fileMeta = {
+      total: parsed.length,
+      lastTimestamp: parsed.length > 0 ? (parsed[parsed.length - 1].timestamp || null) : null
+    };
+  }
+
+  channelMetadataCache.set(cacheKey, buildChannelMetadataCacheEntry(st, fileMeta));
+  return {
+    bytes: st.size,
+    total: fileMeta.total,
+    lastTimestamp: fileMeta.lastTimestamp,
+    cacheHit: false
+  };
+}
+
+async function summarizeChannelFileAsync(fullPath, isJsonl, meshDir) {
+  const st = await fs.promises.lstat(fullPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+  const cacheKey = path.resolve(fullPath);
+  const cached = channelMetadataCache.get(cacheKey);
+  if (isChannelMetadataCacheValid(cached, st)) {
+    return {
+      bytes: st.size,
+      total: cached.total,
+      lastTimestamp: cached.lastTimestamp,
+      cacheHit: true
+    };
+  }
+
+  let fileMeta;
+  if (isJsonl) {
+    const buf = await safeReadFile(fullPath, null, { baseDir: meshDir });
+    fileMeta = summarizeJsonlBuffer(buf);
+  } else {
+    const raw = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
+    const parsed = parseChannelLogContent(raw);
+    fileMeta = {
+      total: parsed.length,
+      lastTimestamp: parsed.length > 0 ? (parsed[parsed.length - 1].timestamp || null) : null
+    };
+  }
+
+  channelMetadataCache.set(cacheKey, buildChannelMetadataCacheEntry(st, fileMeta));
+  return {
+    bytes: st.size,
+    total: fileMeta.total,
+    lastTimestamp: fileMeta.lastTimestamp,
+    cacheHit: false
+  };
 }
 
 function listChannels(options = {}) {
@@ -3764,26 +3970,48 @@ function listChannels(options = {}) {
     for (const [clean, entry] of channelMap.entries()) {
       const name = '#' + clean;
       let bytes = 0;
-      const messages = [];
-      for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
-        const fullPath = path.join(channelsDir, fname);
-        try {
-          bytes += fs.statSync(fullPath).size;
-          const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir });
-          messages.push(...parseChannelLogContent(raw));
-        } catch {}
-      }
-      const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
-      const summary = {
-        name,
-        total: messages.length,
-        bytes,
-        lastTimestamp
-      };
+
       if (includeMessages) {
-        summary.messages = messages;
+        const messages = [];
+        for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+          const fullPath = path.join(channelsDir, fname);
+          try {
+            bytes += fs.statSync(fullPath).size;
+            const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir });
+            messages.push(...parseChannelLogContent(raw));
+          } catch {}
+        }
+        const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
+        result.push({
+          name,
+          total: messages.length,
+          bytes,
+          lastTimestamp,
+          messages
+        });
+      } else {
+        let total = 0;
+        let lastTimestamp = null;
+        for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+          const fullPath = path.join(channelsDir, fname);
+          const isJsonl = fname.endsWith('.jsonl');
+          try {
+            const meta = summarizeChannelFileSync(fullPath, isJsonl, meshDir);
+            if (!meta) continue;
+            bytes += meta.bytes;
+            total += meta.total;
+            if (meta.total > 0) {
+              lastTimestamp = meta.lastTimestamp;
+            }
+          } catch {}
+        }
+        result.push({
+          name,
+          total,
+          bytes,
+          lastTimestamp
+        });
       }
-      result.push(summary);
     }
     return result;
   } catch {
@@ -3814,33 +4042,87 @@ async function listChannelsAsync(options = {}) {
     }
   }
 
-  return Promise.all(
-    Array.from(channelMap.entries()).map(async ([clean, entry]) => {
+  const entries = Array.from(channelMap.entries());
+  if (entries.length === 0) {
+    return [];
+  }
+
+  const rawConcurrency = options && options.concurrency !== undefined
+    ? options.concurrency
+    : process.env.INTERCOM_CHANNEL_SCAN_CONCURRENCY;
+  const parsedConcurrency = Number(rawConcurrency);
+  const concurrency = (Number.isInteger(parsedConcurrency) && parsedConcurrency > 0)
+    ? parsedConcurrency
+    : DEFAULT_CHANNEL_SCAN_CONCURRENCY;
+
+  const results = new Array(entries.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, entries.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= entries.length) break;
+
+      const [clean, entry] = entries[idx];
       const name = '#' + clean;
       let bytes = 0;
-      const messages = [];
-      for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
-        const fullPath = path.join(channelsDir, fname);
-        try {
-          const st = await fs.promises.stat(fullPath);
-          bytes += st.size;
-          const raw = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
-          messages.push(...parseChannelLogContent(raw));
-        } catch {}
-      }
-      const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
-      const summary = {
-        name,
-        total: messages.length,
-        bytes,
-        lastTimestamp
-      };
+
       if (includeMessages) {
-        summary.messages = messages;
+        const messages = [];
+        for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+          const fullPath = path.join(channelsDir, fname);
+          try {
+            const st = await fs.promises.stat(fullPath);
+            bytes += st.size;
+            const raw = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
+            messages.push(...parseChannelLogContent(raw));
+          } catch {}
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
+        results[idx] = {
+          name,
+          total: messages.length,
+          bytes,
+          lastTimestamp,
+          messages
+        };
+      } else {
+        let total = 0;
+        let lastTimestamp = null;
+        let didDiskRead = false;
+        for (const fname of [entry.json, entry.jsonl].filter(Boolean)) {
+          const fullPath = path.join(channelsDir, fname);
+          const isJsonl = fname.endsWith('.jsonl');
+          try {
+            const meta = await summarizeChannelFileAsync(fullPath, isJsonl, meshDir);
+            if (!meta) continue;
+            bytes += meta.bytes;
+            total += meta.total;
+            if (meta.total > 0) {
+              lastTimestamp = meta.lastTimestamp;
+            }
+            if (!meta.cacheHit) {
+              didDiskRead = true;
+            }
+          } catch {}
+        }
+        results[idx] = {
+          name,
+          total,
+          bytes,
+          lastTimestamp
+        };
+        if (didDiskRead) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
       }
-      return summary;
-    })
-  );
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
 }
 
 const DEFAULT_BROADCAST_CONCURRENCY = 16;
