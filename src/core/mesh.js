@@ -1629,6 +1629,104 @@ function readInboxSync(recipient, options = {}) {
   return envelopes;
 }
 
+/**
+ * Targeted synchronous single-message lookup for an agent's inbox.
+ * Uses warm inboxDirCache when available, otherwise matches <ts>_<idPart>.json
+ * filenames without reading unrelated inbox files.
+ * @param {string} recipient
+ * @param {string} messageId
+ * @param {object} [options={}]
+ * @returns {MessageEnvelope|object|null}
+ */
+function readInboxMessageSync(recipient, messageId, options = {}) {
+  const cleanRecipient = validateAgentName(recipient);
+  if (messageId === undefined || messageId === null) return null;
+  const targetId = String(messageId).trim();
+  if (!targetId) return null;
+
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const inboxDir = path.join(meshDir, 'inbox', cleanRecipient);
+  let hasDiscreteEnvelopes = false;
+
+  if (fs.existsSync(inboxDir)) {
+    assertNoSymlinkPathSync(inboxDir, meshDir);
+    try {
+      const dirStat = fs.lstatSync(inboxDir);
+      const dirCached = inboxDirCache.get(inboxDir);
+      let cacheResolved = false;
+
+      if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
+        if (dirCached.allLoaded) {
+          const hit = dirCached.allAsc.find((m) => m && String(m.id) === targetId);
+          if (hit) return cloneEnvelope(hit);
+          if (dirCached.allAsc.length > 0) return null;
+          cacheResolved = true;
+        } else if (Array.isArray(dirCached.envelopes)) {
+          const hit = dirCached.envelopes.find((m) => m && String(m.id) === targetId);
+          if (hit) return cloneEnvelope(hit);
+        }
+      }
+
+      if (!cacheResolved) {
+        const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir));
+        const matchingFiles = [];
+        for (const f of files) {
+          if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+          hasDiscreteEnvelopes = true;
+          const sepIdx = f.indexOf('_');
+          if (f.slice(sepIdx + 1, -5) === targetId) {
+            matchingFiles.push(f);
+          }
+        }
+
+        for (const file of matchingFiles) {
+          const fullPath = resolveSafePath(inboxDir, file);
+          try {
+            assertNoSymlinkPathSync(fullPath, meshDir);
+            const fileStat = fs.lstatSync(fullPath);
+            const cachedFile = fileEnvelopeCache.get(fullPath);
+            if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+              if (cachedFile.envelope && String(cachedFile.envelope.id) === targetId) {
+                return cloneEnvelope(cachedFile.envelope);
+              }
+            } else {
+              const content = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
+              const parsed = JSON.parse(content);
+              const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+              fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+              if (env && String(env.id) === targetId) {
+                return cloneEnvelope(env);
+              }
+            }
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+            continue;
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
+  if (!hasDiscreteEnvelopes) {
+    const legacyFile = getInboxFile(cleanRecipient, meshDir);
+    if (fs.existsSync(legacyFile)) {
+      try {
+        const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
+        const parsed = JSON.parse(content);
+        if (Array.isArray(parsed)) {
+          return parsed.find((m) => m && String(m.id) === targetId) || null;
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+  }
+
+  return null;
+}
+
 function makeThenableArray(arr) {
   Object.defineProperty(arr, 'then', {
     value: function(onFulfilled, onRejected) {
@@ -2063,6 +2161,112 @@ async function readInboxAsync(recipient, options = {}) {
   }
 
   return envelopes;
+}
+
+/**
+ * Targeted asynchronous single-message lookup for an agent's inbox.
+ * Checks warm inboxDirCache when available; otherwise matches <ts>_<idPart>.json
+ * filenames without reading unrelated inbox files.
+ * @param {string} recipient
+ * @param {string} messageId
+ * @param {object} [options={}]
+ * @returns {Promise<MessageEnvelope|object|null>}
+ */
+async function readInboxMessageAsync(recipient, messageId, options = {}) {
+  const cleanRecipient = validateAgentName(recipient);
+  if (messageId === undefined || messageId === null) return null;
+  const targetId = String(messageId).trim();
+  if (!targetId) return null;
+
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const inboxDir = path.join(meshDir, 'inbox', cleanRecipient);
+  let hasDiscreteEnvelopes = false;
+
+  try {
+    await assertNoSymlinkPath(inboxDir, meshDir);
+    const dirStat = await fs.promises.lstat(inboxDir);
+    const dirCached = inboxDirCache.get(inboxDir);
+    let cacheResolved = false;
+
+    if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
+      if (dirCached.allLoaded) {
+        const hit = dirCached.allAsc.find((m) => m && String(m.id) === targetId);
+        if (hit) return cloneEnvelope(hit);
+        if (dirCached.allAsc.length > 0) return null;
+        cacheResolved = true;
+      } else if (Array.isArray(dirCached.envelopes)) {
+        const hit = dirCached.envelopes.find((m) => m && String(m.id) === targetId);
+        if (hit) return cloneEnvelope(hit);
+      }
+    }
+
+    if (!cacheResolved) {
+      const files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
+      const matchingFiles = [];
+      for (const f of files) {
+        if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+        hasDiscreteEnvelopes = true;
+        const sepIdx = f.indexOf('_');
+        if (f.slice(sepIdx + 1, -5) === targetId) {
+          matchingFiles.push(f);
+        }
+      }
+
+      for (const file of matchingFiles) {
+        const fullPath = resolveSafePath(inboxDir, file);
+        try {
+          await assertNoSymlinkPath(fullPath, meshDir);
+          const fileStat = await fs.promises.lstat(fullPath);
+          const cachedFile = fileEnvelopeCache.get(fullPath);
+          if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+            if (cachedFile.envelope && String(cachedFile.envelope.id) === targetId) {
+              return cloneEnvelope(cachedFile.envelope);
+            }
+          } else {
+            const content = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+            const parsed = JSON.parse(content);
+            const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+            fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+            if (env && String(env.id) === targetId) {
+              return cloneEnvelope(env);
+            }
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+          continue;
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+
+  if (!hasDiscreteEnvelopes) {
+    const legacyFile = getInboxFile(cleanRecipient, meshDir);
+    let legacyExists = false;
+    try {
+      await fs.promises.lstat(legacyFile);
+      legacyExists = true;
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      if (!err || err.code !== 'ENOENT') {
+        legacyExists = true;
+      }
+    }
+    if (legacyExists) {
+      try {
+        const content = await retryNtfsOperation(() => safeReadFile(legacyFile, 'utf8', { baseDir: meshDir }));
+        const parsed = JSON.parse(content);
+        if (Array.isArray(parsed)) {
+          return parsed.find((m) => m && String(m.id) === targetId) || null;
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -4078,6 +4282,8 @@ module.exports = {
   readInbox,
   readInboxAsync,
   readInboxSync,
+  readInboxMessageAsync,
+  readInboxMessageSync,
   ackMessage,
   recordAckTombstone,
   readAckTombstones,

@@ -7,6 +7,8 @@ const { metrics } = require('./metrics');
 const {
   readInbox,
   readInboxAsync,
+  readInboxMessageSync,
+  readInboxMessageAsync,
   safeWriteJson,
   acquireLockSync,
   releaseLockSync,
@@ -436,6 +438,57 @@ function getDlqMessage(id) {
 }
 
 /**
+ * Asynchronously retrieves a single dead-letter message by ID in O(1) time.
+ * Reads mesh/dlq/<safeId>.json directly and checks legacy mesh/dlq.json only if it exists.
+ * @param {string} id
+ * @returns {Promise<object|null>}
+ */
+async function getDlqMessageAsync(id) {
+  if (!id) return null;
+  const dlqDir = getDlqDir();
+  const safeId = validateAgentName(String(id));
+  const file = resolveSafePath(dlqDir, `${safeId}.json`);
+  let fileExists = false;
+  try {
+    await fs.promises.lstat(file);
+    fileExists = true;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (!err || err.code !== 'ENOENT') {
+      fileExists = true;
+    }
+  }
+  if (fileExists) {
+    try {
+      const raw = await retryNtfsOperation(() => safeReadFile(file, 'utf8', { baseDir: dlqDir }));
+      return JSON.parse(raw);
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
+  // Check monolithic fallback only if it exists
+  const dlqFile = getDlqFile();
+  try {
+    await fs.promises.lstat(dlqFile);
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+
+  try {
+    const raw = await retryNtfsOperation(() => safeReadFile(dlqFile, 'utf8'));
+    const legacy = JSON.parse(raw);
+    if (Array.isArray(legacy)) {
+      return legacy.find(m => m && String(m.id) === String(id)) || null;
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  return null;
+}
+
+/**
  * Removes a single message from the DLQ by ID under CAS lock
  * @param {string} id 
  * @returns {boolean}
@@ -539,39 +592,29 @@ function updateMessageStatus(agentName, msgId, status, result = null) {
 function getPoisonedDlqMessage(msgId) {
   if (!msgId) return null;
   const poisonDir = getPoisonDir();
-  if (!fs.existsSync(poisonDir)) return null;
+  const safeId = validateAgentName(String(msgId));
+  const directFile = resolveSafePath(poisonDir, `${safeId}.json`);
 
-  const safeId = sanitizeAgentName(String(msgId));
-  const directFile = path.join(poisonDir, `${safeId}.json`);
-  if (fs.existsSync(directFile)) {
-    try {
-      return JSON.parse(fs.readFileSync(directFile, 'utf8'));
-    } catch {}
+  try {
+    fs.lstatSync(directFile);
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && err.code === 'ENOENT') return null;
   }
 
   try {
-    const files = retryNtfsOperationSync(() => fs.readdirSync(poisonDir));
-    for (const f of files) {
-      if (!f.endsWith('.json') || f.startsWith('.')) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(poisonDir, f), 'utf8'));
-        if (parsed && String(parsed.id) === String(msgId)) {
-          return parsed;
-        }
-      } catch {}
-    }
-  } catch {}
-
-  return null;
+    return JSON.parse(safeReadFileSync(directFile, 'utf8', { baseDir: poisonDir }));
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
 }
 
 function getMessageStatus(agentName, msgId) {
-  const inbox = readInbox(agentName);
-  const found = inbox.find(m => String(m.id) === String(msgId));
+  const found = readInboxMessageSync(agentName, msgId);
   if (found) return found;
 
-  const dlq = getDlq();
-  const inDlq = dlq.find(m => String(m.id) === String(msgId));
+  const inDlq = getDlqMessage(msgId);
   if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
 
   const poisonItem = getPoisonedDlqMessage(msgId);
@@ -650,50 +693,30 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
 async function getPoisonedDlqMessageAsync(msgId) {
   if (!msgId) return null;
   const poisonDir = getPoisonDir();
+  const safeId = validateAgentName(String(msgId));
+  const directFile = resolveSafePath(poisonDir, `${safeId}.json`);
+
   try {
-    await fs.promises.lstat(poisonDir);
+    await fs.promises.lstat(directFile);
   } catch (err) {
     if (err instanceof SecurityError) throw err;
-    return null;
+    if (err && err.code === 'ENOENT') return null;
   }
 
-  const safeId = sanitizeAgentName(String(msgId));
-  const directFile = path.join(poisonDir, `${safeId}.json`);
   try {
     const raw = await retryNtfsOperation(() => safeReadFile(directFile, 'utf8', { baseDir: poisonDir }));
     return JSON.parse(raw);
   } catch (err) {
     if (err instanceof SecurityError) throw err;
+    return null;
   }
-
-  try {
-    const files = await retryNtfsOperation(() => fs.promises.readdir(poisonDir));
-    for (const f of files) {
-      if (!f.endsWith('.json') || f.startsWith('.')) continue;
-      const fullPath = path.join(poisonDir, f);
-      try {
-        const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: poisonDir }));
-        const parsed = JSON.parse(raw);
-        if (parsed && String(parsed.id) === String(msgId)) {
-          return parsed;
-        }
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
-      }
-    }
-  } catch (err) {
-    if (err instanceof SecurityError) throw err;
-  }
-
-  return null;
 }
 
 /**
  * Asynchronously looks up message status across the recipient's inbox, DLQ, and poison-pill DLQ.
  */
 async function getMessageStatusAsync(agentName, msgId) {
-  const inbox = await readInboxAsync(agentName);
-  const found = inbox.find(m => String(m.id) === String(msgId));
+  const found = await readInboxMessageAsync(agentName, msgId);
   if (found) {
     if (typeof found.toJSON === 'function') {
       const serialized = found.toJSON();
@@ -706,8 +729,7 @@ async function getMessageStatusAsync(agentName, msgId) {
     return found;
   }
 
-  const dlq = await getDlqAsync();
-  const inDlq = dlq.find(m => String(m.id) === String(msgId));
+  const inDlq = await getDlqMessageAsync(msgId);
   if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
 
   const poisonItem = await getPoisonedDlqMessageAsync(msgId);
@@ -747,6 +769,7 @@ module.exports = {
   clearDlq,
   clearDlqAsync,
   getDlqMessage,
+  getDlqMessageAsync,
   deleteDlqMessage,
   migrateLegacyDlqSync,
   withDlqLockSync,
@@ -755,6 +778,7 @@ module.exports = {
   updateMessageStatusAsync,
   getMessageStatus,
   getMessageStatusAsync,
+  getPoisonedDlqMessage,
   getPoisonedDlqMessageAsync,
   retryWithBackoff,
   getDlqFile,
