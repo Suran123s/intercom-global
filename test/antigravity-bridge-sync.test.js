@@ -17,8 +17,13 @@ const {
   ackMessage,
   writeMessage,
   readInboxAsync,
-  isMessageTombstonedSync
+  isMessageTombstonedSync,
+  clearInbox,
+  clearInboxSync,
+  compactMailboxes,
+  checkAndMarkReadAsync
 } = require('../src/core/mesh');
+const { updateMessageStatusAsync } = require('../src/core/dlq');
 const { MessageEnvelope } = require('../src/core/message');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
@@ -559,4 +564,334 @@ test('syncDualMailboxes & syncDualMailboxesSync sync underscore message IDs, pru
     assert.strictEqual(fs.existsSync(path.join(workspaceDir, name)), false, `sync variant must ignore ${name}`);
     assert.strictEqual(fs.existsSync(path.join(globalDir, `ws_${name}`)), false, `sync variant must ignore ws_${name}`);
   }
+});
+
+test('clearInbox and clearInboxSync tombstone Antigravity IDs, clean workspace mirrors with symlink guards, and prevent sync resurrection', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-clear-');
+  const workspaceA = path.join(root, 'workspace-a');
+  const workspaceB = path.join(root, 'workspace-b');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(workspaceA, { recursive: true });
+  fs.mkdirSync(workspaceB, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const prevCwd = process.cwd();
+  t.after(() => process.chdir(prevCwd));
+
+  // 1. Async clearInbox from workspaceA
+  process.chdir(workspaceA);
+  const envAsync = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'clear-async-msg' }
+  });
+  const writtenAsync = await writeMessage('antigravity', envAsync, { meshDir, mirrorAntigravityWorkspace: true });
+  const asyncFileName = path.basename(writtenAsync.path);
+  const [globalDir, wsADir] = getDualMailboxDirs({ meshDir, workspaceRoot: workspaceA });
+  assert.strictEqual(fs.existsSync(path.join(wsADir, asyncFileName)), true, 'workspaceA mirror should exist before clearInbox');
+
+  // Plant a symlinked file in workspaceA mirror that must never be unlinked
+  const outsideKeep = path.join(outsideDir, 'keep-clear.json');
+  fs.writeFileSync(outsideKeep, JSON.stringify({ keep: true }), 'utf8');
+  const symName = `${Date.now() + 1}_symlink-keep.json`;
+  fs.symlinkSync(outsideKeep, path.join(wsADir, symName));
+
+  // Also simulate a second workspace mirror (workspaceB) holding a copy
+  const [, wsBDir] = getDualMailboxDirs({ meshDir, workspaceRoot: workspaceB });
+  fs.mkdirSync(wsBDir, { recursive: true });
+  fs.writeFileSync(path.join(wsBDir, asyncFileName), JSON.stringify(envAsync.toJSON()), 'utf8');
+
+  const clearedAsyncCount = await clearInbox('antigravity', { meshDir });
+  assert.strictEqual(clearedAsyncCount, 1);
+  assert.strictEqual(isMessageTombstonedSync('antigravity', envAsync.id, { meshDir }), true, 'clearInbox must record tombstone');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, asyncFileName)), false, 'global copy must be removed');
+  assert.strictEqual(fs.existsSync(path.join(wsADir, asyncFileName)), false, 'workspaceA mirror must be removed');
+  assert.strictEqual(fs.lstatSync(path.join(wsADir, symName)).isSymbolicLink(), true, 'symlinked mirror entry must remain untouched');
+  assert.strictEqual(fs.existsSync(outsideKeep), true, 'external symlink target must remain untouched');
+
+  // Syncing from workspaceB (where a lingering mirror exists) must prune it and never resurrect
+  const syncAfterClearAsync = await syncDualMailboxes({ meshDir, workspaceRoot: workspaceB });
+  assert.strictEqual(syncAfterClearAsync.copiedToGlobal, 0, 'syncDualMailboxes must not resurrect cleared message');
+  assert.strictEqual(syncAfterClearAsync.prunedTombstoned, 1, 'lingering workspaceB mirror must be pruned');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, asyncFileName)), false);
+  assert.strictEqual(fs.existsSync(path.join(wsBDir, asyncFileName)), false);
+
+  // 2. Sync clearInboxSync from workspaceA
+  const envSync = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'clear-sync-msg' }
+  });
+  const writtenSync = await writeMessage('antigravity', envSync, { meshDir, mirrorAntigravityWorkspace: true });
+  const syncFileName = path.basename(writtenSync.path);
+  fs.writeFileSync(path.join(wsBDir, syncFileName), JSON.stringify(envSync.toJSON()), 'utf8');
+
+  const clearedSyncCount = clearInboxSync('antigravity', { meshDir });
+  assert.strictEqual(clearedSyncCount, 1);
+  assert.strictEqual(isMessageTombstonedSync('antigravity', envSync.id, { meshDir }), true, 'clearInboxSync must record tombstone');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, syncFileName)), false);
+  assert.strictEqual(fs.existsSync(path.join(wsADir, syncFileName)), false);
+
+  const syncAfterClearSync = syncDualMailboxesSync({ meshDir, workspaceRoot: workspaceB });
+  assert.strictEqual(syncAfterClearSync.copiedToGlobal, 0, 'syncDualMailboxesSync must not resurrect cleared message');
+  assert.strictEqual(syncAfterClearSync.prunedTombstoned, 1);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, syncFileName)), false);
+  assert.strictEqual(fs.existsSync(path.join(wsBDir, syncFileName)), false);
+});
+
+test('compactMailboxes tombstones expired Antigravity envelopes, cleans mirrors, and prevents repeated DLQ expiration', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-compact-exp-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const pastEpoch = Date.now() - 60000;
+  const expiredEnv = {
+    id: 'expired-ag-compact-1',
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    priority: 'NORMAL',
+    epochMs: pastEpoch,
+    ttl: 1000,
+    expiresAt: new Date(pastEpoch + 1000).toISOString(),
+    timestamp: new Date(pastEpoch).toISOString(),
+    payload: { message: 'expired task' }
+  };
+  const expiredFile = `${pastEpoch}_${expiredEnv.id}.json`;
+  fs.writeFileSync(path.join(globalDir, expiredFile), JSON.stringify(expiredEnv), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, expiredFile), JSON.stringify(expiredEnv), 'utf8');
+
+  // Dry run must NOT tombstone or remove workspace mirror
+  const dryReport = await compactMailboxes({ meshDir, dryRun: true, removeEmpty: false });
+  assert.strictEqual(dryReport.prunedExpired, 1);
+  assert.strictEqual(isMessageTombstonedSync('antigravity', expiredEnv.id, { meshDir }), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, expiredFile)), true);
+
+  // Real compaction must move to DLQ, tombstone, and remove workspace mirror
+  const compactReport1 = await compactMailboxes({ meshDir, dryRun: false, removeEmpty: false });
+  assert.strictEqual(compactReport1.prunedExpired, 1);
+  assert.strictEqual(isMessageTombstonedSync('antigravity', expiredEnv.id, { meshDir }), true);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, expiredFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, expiredFile)), false);
+
+  // Even if another workspace still had the expired mirror, sync must not resurrect it
+  fs.writeFileSync(path.join(workspaceDir, expiredFile), JSON.stringify(expiredEnv), 'utf8');
+  const syncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.copiedToGlobal, 0, 'expired message must not resurrect to global');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, expiredFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, expiredFile)), false);
+
+  // Second compaction must not expire the same message again
+  const compactReport2 = await compactMailboxes({ meshDir, dryRun: false, removeEmpty: false });
+  assert.strictEqual(compactReport2.prunedExpired, 0, 'second compaction must not re-expire message');
+});
+
+test('syncDualMailboxes and syncDualMailboxesSync skip expired envelopes in both directions and unlink orphaned expired workspace copies', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-sync-exp-');
+  const workspaceRoot = path.join(root, 'workspace');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const pastEpoch = Date.now() - 120000;
+  const globalExpired = {
+    id: 'exp-global-only',
+    epochMs: pastEpoch,
+    ttl: 5000,
+    expiresAt: new Date(pastEpoch + 5000).toISOString(),
+    payload: { message: 'global expired' }
+  };
+  const wsExpiredAsync = {
+    id: 'exp-ws-only-async',
+    epochMs: pastEpoch + 1,
+    ttl: 5000,
+    expiresAt: new Date(pastEpoch + 5001).toISOString(),
+    payload: { message: 'ws expired async' }
+  };
+  const wsExpiredSync = {
+    id: 'exp-ws-only-sync',
+    epochMs: pastEpoch + 2,
+    ttl: 5000,
+    expiresAt: new Date(pastEpoch + 5002).toISOString(),
+    payload: { message: 'ws expired sync' }
+  };
+
+  const globalExpiredFile = `${pastEpoch}_${globalExpired.id}.json`;
+  const wsExpiredAsyncFile = `${pastEpoch + 1}_${wsExpiredAsync.id}.json`;
+  const wsExpiredSyncFile = `${pastEpoch + 2}_${wsExpiredSync.id}.json`;
+
+  fs.writeFileSync(path.join(globalDir, globalExpiredFile), JSON.stringify(globalExpired), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, wsExpiredAsyncFile), JSON.stringify(wsExpiredAsync), 'utf8');
+
+  // Symlinked expired workspace file must never be unlinked or copied
+  const outsideExpired = path.join(outsideDir, 'outside-expired.json');
+  fs.writeFileSync(outsideExpired, JSON.stringify(wsExpiredAsync), 'utf8');
+  const symExpiredFile = `${pastEpoch + 3}_sym-expired.json`;
+  fs.symlinkSync(outsideExpired, path.join(workspaceDir, symExpiredFile));
+
+  // Async sync
+  const asyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(asyncReport.copiedToWorkspace, 0, 'expired global file must not copy to workspace');
+  assert.strictEqual(asyncReport.copiedToGlobal, 0, 'expired workspace file must not copy to global');
+  assert.strictEqual(asyncReport.prunedExpired, 1, 'orphaned expired workspace file must be unlinked');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, globalExpiredFile)), true, 'global expired file must remain intact for compactMailboxes');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, globalExpiredFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, wsExpiredAsyncFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, wsExpiredAsyncFile)), false);
+  assert.strictEqual(fs.lstatSync(path.join(workspaceDir, symExpiredFile)).isSymbolicLink(), true);
+  assert.strictEqual(fs.existsSync(outsideExpired), true);
+
+  // Sync variant
+  fs.writeFileSync(path.join(workspaceDir, wsExpiredSyncFile), JSON.stringify(wsExpiredSync), 'utf8');
+  const syncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.copiedToWorkspace, 0);
+  assert.strictEqual(syncReport.copiedToGlobal, 0);
+  assert.strictEqual(syncReport.prunedExpired, 1);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, globalExpiredFile)), true, 'global expired file must remain intact for compactMailboxes');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, wsExpiredSyncFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, wsExpiredSyncFile)), false);
+});
+
+test('readAntigravityInboxSync (fresh & cached) and Python check_inbox filter read, metadata.read, COMPLETED, ACKNOWLEDGED, and expired envelopes including stale workspace mirrors', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-read-filter-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const now = Date.now();
+
+  // 1. Unread active message (should be returned)
+  const activeEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'active unread' }
+  });
+  await writeMessage('antigravity', activeEnv, { meshDir, mirrorAntigravityWorkspace: true });
+
+  // 2. Message marked read in-place via checkAndMarkReadAsync while workspace mirror stays unread
+  const markedReadEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'marked read via checkAndMarkReadAsync' }
+  });
+  await writeMessage('antigravity', markedReadEnv, { meshDir, mirrorAntigravityWorkspace: true });
+
+  // 3. Message updated to COMPLETED in-place via updateMessageStatusAsync while workspace mirror stays unread
+  const completedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'completed via updateMessageStatusAsync' }
+  });
+  await writeMessage('antigravity', completedEnv, { meshDir, mirrorAntigravityWorkspace: true });
+
+  // 4. Message with metadata.read === true in global, stale unread in workspace
+  const metaReadId = 'meta-read-1';
+  const metaReadFile = `${now + 10}_${metaReadId}.json`;
+  fs.writeFileSync(
+    path.join(globalDir, metaReadFile),
+    JSON.stringify({ id: metaReadId, epochMs: now + 10, metadata: { read: true }, payload: { message: 'meta read' } }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, metaReadFile),
+    JSON.stringify({ id: metaReadId, epochMs: now + 10, payload: { message: 'meta read stale' } }),
+    'utf8'
+  );
+
+  // 5. Message with status: ACKNOWLEDGED in global, stale unread in workspace
+  const ackedStatusId = 'status-acked-1';
+  const ackedStatusFile = `${now + 11}_${ackedStatusId}.json`;
+  fs.writeFileSync(
+    path.join(globalDir, ackedStatusFile),
+    JSON.stringify({ id: ackedStatusId, epochMs: now + 11, status: 'ACKNOWLEDGED', payload: { message: 'acked status' } }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, ackedStatusFile),
+    JSON.stringify({ id: ackedStatusId, epochMs: now + 11, payload: { message: 'acked stale' } }),
+    'utf8'
+  );
+
+  // 6. Expired envelope (expiresAt in past) in both global and workspace
+  const expiredId = 'expired-read-1';
+  const expiredFile = `${now - 50000}_${expiredId}.json`;
+  const expiredBody = JSON.stringify({
+    id: expiredId,
+    epochMs: now - 50000,
+    ttl: 1000,
+    expiresAt: new Date(now - 49000).toISOString(),
+    payload: { message: 'expired' }
+  });
+  fs.writeFileSync(path.join(globalDir, expiredFile), expiredBody, 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, expiredFile), expiredBody, 'utf8');
+
+  // Mark markedReadEnv read via checkAndMarkReadAsync (note: also marks activeEnv if present, so write activeEnv after or mark specifically!)
+  await checkAndMarkReadAsync('antigravity', { meshDir });
+  // Update completedEnv to COMPLETED via updateMessageStatusAsync
+  await updateMessageStatusAsync('antigravity', completedEnv.id, 'COMPLETED', { ok: true });
+
+  // Write a fresh unread message AFTER checkAndMarkReadAsync so it remains unread
+  const freshUnreadEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'fresh unread' }
+  });
+  await writeMessage('antigravity', freshUnreadEnv, { meshDir, mirrorAntigravityWorkspace: true });
+
+  // Fresh JS read
+  const freshNodeMsgs = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  const freshNodeIds = freshNodeMsgs.map((m) => m.id);
+  assert.deepStrictEqual(freshNodeIds, [freshUnreadEnv.id], 'Fresh JS read must return only the single unread active envelope');
+
+  // Cached JS read (same dir mtimeMs)
+  const cachedNodeMsgs = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  const cachedNodeIds = cachedNodeMsgs.map((m) => m.id);
+  assert.deepStrictEqual(cachedNodeIds, [freshUnreadEnv.id], 'Cached JS read must return only the single unread active envelope');
+
+  // Python SDK check_inbox
+  const sdkPath = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+  const pyCode = [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location("ag_sdk", ${JSON.stringify(sdkPath)})`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'msgs = mod.check_inbox("antigravity")',
+    'print(json.dumps([m.get("id") for m in msgs]))'
+  ].join('\n');
+  const pyOut = execFileSync('python3', ['-c', pyCode], {
+    cwd: workspaceRoot,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  const pyIds = JSON.parse(pyOut.trim());
+  assert.deepStrictEqual(pyIds, [freshUnreadEnv.id], 'Python check_inbox must return only the single unread active envelope');
 });
