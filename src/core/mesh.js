@@ -3318,6 +3318,40 @@ function buildChannelMetadataCacheEntry(st, meta) {
  * @param {Buffer} buf
  * @returns {{ total: number, lastTimestamp: string|null }}
  */
+function isLikelyJsonObjectLine(buf, s, e) {
+  if (s >= e || buf[s] !== 0x7b /* '{' */ || buf[e] !== 0x7d /* '}' */) {
+    return false;
+  }
+  let i = s + 1;
+  while (i < e && isAsciiWhitespaceByte(buf[i])) i++;
+  // Empty object: {}
+  if (i === e) return true;
+  // Valid JSON object keys must start with a double quote
+  if (buf[i] !== 0x22 /* '"' */) return false;
+  i++;
+  while (i < e) {
+    const b = buf[i];
+    if (b === 0x5c /* '\\' */) {
+      i += 2;
+      continue;
+    }
+    if (b === 0x22 /* '"' */) {
+      i++;
+      while (i < e && isAsciiWhitespaceByte(buf[i])) i++;
+      return i < e && buf[i] === 0x3a /* ':' */;
+    }
+    if (b < 0x20) return false;
+    i++;
+  }
+  return false;
+}
+
+/**
+ * Computes line count and lastTimestamp from a JSONL buffer using a fast byte scan
+ * without calling JSON.parse on every line (only parsing the last valid line).
+ * @param {Buffer} buf
+ * @returns {{ total: number, lastTimestamp: string|null }}
+ */
 function summarizeJsonlBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) {
     return { total: 0, lastTimestamp: null };
@@ -3356,7 +3390,7 @@ function summarizeJsonlBuffer(buf) {
     while (s <= e && isAsciiWhitespaceByte(buf[s])) s++;
     while (e >= s && isAsciiWhitespaceByte(buf[e])) e--;
 
-    if (s <= e && buf[s] === 0x7b /* '{' */ && buf[e] === 0x7d /* '}' */) {
+    if (s <= e && isLikelyJsonObjectLine(buf, s, e)) {
       total++;
     }
     lineStart = nlIdx + 1;
@@ -3377,10 +3411,10 @@ function summarizeJsonlBuffer(buf) {
     while (s <= e && isAsciiWhitespaceByte(buf[s])) s++;
     while (e >= s && isAsciiWhitespaceByte(buf[e])) e--;
 
-    if (s <= e && buf[s] === 0x7b /* '{' */ && buf[e] === 0x7d /* '}' */) {
+    if (s <= e && isLikelyJsonObjectLine(buf, s, e)) {
       try {
         const obj = JSON.parse(buf.toString('utf8', s, e + 1));
-        if (obj && typeof obj === 'object') {
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
           lastTimestamp = obj.timestamp || null;
           break;
         }
@@ -3979,7 +4013,9 @@ function listChannels(options = {}) {
             bytes += fs.statSync(fullPath).size;
             const raw = safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir });
             messages.push(...parseChannelLogContent(raw));
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
         result.push({
@@ -4003,7 +4039,9 @@ function listChannels(options = {}) {
             if (meta.total > 0) {
               lastTimestamp = meta.lastTimestamp;
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         result.push({
           name,
@@ -4014,7 +4052,8 @@ function listChannels(options = {}) {
       }
     }
     return result;
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
     return [];
   }
 }
@@ -4051,8 +4090,8 @@ async function listChannelsAsync(options = {}) {
     ? options.concurrency
     : process.env.INTERCOM_CHANNEL_SCAN_CONCURRENCY;
   const parsedConcurrency = Number(rawConcurrency);
-  const concurrency = (Number.isInteger(parsedConcurrency) && parsedConcurrency > 0)
-    ? parsedConcurrency
+  const concurrency = (Number.isFinite(parsedConcurrency) && parsedConcurrency > 0)
+    ? Math.max(1, Math.min(64, Math.floor(parsedConcurrency)))
     : DEFAULT_CHANNEL_SCAN_CONCURRENCY;
 
   const results = new Array(entries.length);
@@ -4077,7 +4116,9 @@ async function listChannelsAsync(options = {}) {
             bytes += st.size;
             const raw = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
             messages.push(...parseChannelLogContent(raw));
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
           await new Promise((resolve) => setImmediate(resolve));
         }
         const lastTimestamp = messages.length > 0 ? (messages[messages.length - 1].timestamp || null) : null;
@@ -4106,7 +4147,9 @@ async function listChannelsAsync(options = {}) {
             if (!meta.cacheHit) {
               didDiskRead = true;
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         results[idx] = {
           name,

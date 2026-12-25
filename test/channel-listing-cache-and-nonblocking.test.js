@@ -440,4 +440,23 @@ describe('Daemon GET /api/intercom/channels Event-Loop Non-Blocking Regression',
       assert.ok(ms < 25, `Expected warm-scan /health to stay <25ms during 40x1000 channel listing, took ${ms.toFixed(2)}ms`);
     }
   });
+
+  test('summarizeJsonlBuffer ignores mid-file corrupt {...} lines when counting total', (t) => {
+    const { meshDir } = withIsolatedMeshEnv(t, 'ig-ch-corrupt-mid-');
+    const channelsDir = path.join(meshDir, 'channels');
+    fs.mkdirSync(channelsDir, { recursive: true });
+    const chPath = path.join(channelsDir, 'midcorrupt.jsonl');
+    const lines = [
+      JSON.stringify({ id: '1', timestamp: '2026-01-01T00:00:01.000Z', message: 'a' }),
+      '{corrupt}',
+      JSON.stringify({ id: '2', timestamp: '2026-01-01T00:00:02.000Z', message: 'b' })
+    ];
+    fs.writeFileSync(chPath, lines.join('\n') + '\n', 'utf8');
+    clearMeshCache();
+    const syncList = listChannels({ meshDir });
+    const entry = syncList.find((c) => c.name === '#midcorrupt');
+    assert.ok(entry, 'Expected #midcorrupt in listChannels');
+    assert.equal(entry.total, 2);
+    assert.equal(entry.lastTimestamp, '2026-01-01T00:00:02.000Z');
+  });
 });
