@@ -44,18 +44,25 @@ Examples:
 `);
 }
 
-const { to, msg, help } = parseWakeArgs(process.argv.slice(2));
+module.exports = {
+  parseWakeArgs,
+  printUsage
+};
 
-if (help) {
-  printUsage();
-  process.exit(0);
+if (require.main === module) {
+  const { to, msg, help } = parseWakeArgs(process.argv.slice(2));
+
+  if (help) {
+    printUsage();
+    process.exit(0);
+  }
+
+  if (!to || !msg) {
+    printUsage();
+    process.exit(1);
+  }
+
+  wakeAgent(to, msg, () => {
+    process.exit(0);
+  });
 }
-
-if (!to || !msg) {
-  printUsage();
-  process.exit(1);
-}
-
-wakeAgent(to, msg, () => {
-  process.exit(0);
-});

@@ -174,25 +174,30 @@ class SubscriptionFilter {
    * @returns {object}
    */
   static fromQuery(params) {
+    if (!params || typeof params !== 'object' || Array.isArray(params)) return {};
     const get = (key) => (typeof params.get === 'function' ? params.get(key) : params[key]);
+    const getString = (key) => {
+      const value = get(key);
+      return typeof value === 'string' ? value : null;
+    };
     const filter = {};
 
-    const types = get('types') || get('type');
+    const types = getString('types') || getString('type');
     if (types) filter.types = types.split(',').map((s) => s.trim()).filter(Boolean);
 
-    const senders = get('senders') || get('from') || get('sender');
+    const senders = getString('senders') || getString('from') || getString('sender');
     if (senders) filter.senders = senders.split(',').map((s) => s.trim()).filter(Boolean);
 
-    const exclude = get('excludeSenders') || get('exclude');
+    const exclude = getString('excludeSenders') || getString('exclude');
     if (exclude) filter.excludeSenders = exclude.split(',').map((s) => s.trim()).filter(Boolean);
 
-    const minPriority = get('minPriority') || get('priority');
+    const minPriority = getString('minPriority') || getString('priority');
     if (minPriority) filter.minPriority = minPriority.toUpperCase();
 
-    const channels = get('channels') || get('channel');
+    const channels = getString('channels') || getString('channel');
     if (channels) filter.channels = channels.split(',').map((s) => s.trim()).filter(Boolean);
 
-    const correlationId = get('correlationId');
+    const correlationId = getString('correlationId');
     if (correlationId) filter.correlationId = correlationId;
 
     return filter;
