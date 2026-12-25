@@ -442,6 +442,7 @@ async function checkQuota(options = {}) {
       const live = await julesBridge.listSessions();
       const active = [];
       const terminalIds = new Set();
+      const unknownIds = new Set();
 
       for (const s of Array.isArray(live) ? live : []) {
         if (!s || !s.id) continue;
@@ -456,10 +457,12 @@ async function checkQuota(options = {}) {
           });
         } else if (TERMINAL_REMOTE_STATUSES.has(normalizedStatus)) {
           terminalIds.add(s.id);
+        } else {
+          unknownIds.add(s.id);
         }
       }
 
-      remoteSyncData = { active, terminalIds };
+      remoteSyncData = { active, terminalIds, unknownIds };
     } catch {}
   }
 
@@ -490,7 +493,8 @@ async function checkQuota(options = {}) {
         });
       }
 
-      // 2. Preserve in-flight pending reservations and concurrent dispatches started after remote query began
+      // 2. Preserve in-flight pending reservations, concurrent dispatches started after remote query began,
+      //    and tracked sessions whose remote status is unrecognized/UNKNOWN (fail-closed until terminal or TTL-pruned)
       for (const local of ledger.activeSessions) {
         if (!local || !local.id) continue;
         if (merged.has(local.id)) continue;
@@ -499,8 +503,9 @@ async function checkQuota(options = {}) {
         const isPending = local.pending === true || local.status === 'PENDING';
         const startedMs = new Date(local.startedAt).getTime();
         const startedAfterSync = Number.isFinite(startedMs) && startedMs >= syncStartedAtMs;
+        const isUnknownRemote = remoteSyncData.unknownIds.has(local.id);
 
-        if (isPending || startedAfterSync) {
+        if (isPending || startedAfterSync || isUnknownRemote) {
           merged.set(local.id, local);
         }
       }
@@ -696,7 +701,7 @@ async function dispatchTask(taskSpec = {}, options = {}) {
   const targetFiles = Array.isArray(spec.targetFiles)
     ? spec.targetFiles.filter(Boolean)
     : (spec.file ? [spec.file] : []);
-  validateFileBoundary(targetFiles, options.autoPartition === true);
+  const fileChunks = validateFileBoundary(targetFiles, options.autoPartition === true);
 
   // 3. Pre-Flight Quota Check (under CAS lock)
   const quota = await checkQuota(options);
@@ -713,126 +718,179 @@ async function dispatchTask(taskSpec = {}, options = {}) {
     );
   }
 
-  // 5. Generate 5-Pillar Prompt
-  const prompt = generatePillars({ ...spec, targetFiles });
-  validateJulesPrompt(prompt);
-
-  // 6. Phase 1: Reserve slot under CAS lock before spawning remote session
+  // 5-8. Dispatch one bounded session per partitioned file chunk
   const limits = getJulesLimits();
   const reservationTtlMs = getReservationTtlMs();
-  const reservation = await withLock('jules_ledger', async () => {
-    const ledger = readLedgerUnlocked();
-    const pruned = pruneStaleSessions(ledger);
-    const currentQuota = evaluateQuotaAgainstLedger(ledger, limits);
-    if (!currentQuota.available) {
-      if (pruned && !options.dryRun) {
-        writeLedgerUnlocked(ledger);
-      }
-      return { reserved: false, reason: currentQuota.reason };
-    }
+  const dispatchedSessions = [];
+  let lastLedgerSummary = {
+    activeSessions: quota.activeSessions,
+    dailyCount: quota.dailySessions
+  };
 
-    const nowMs = Date.now();
-    const reservationId = `pending_${process.pid}_${nowMs}_${crypto.randomUUID().slice(0, 8)}`;
-    ledger.dailyCount += 1;
-    ledger.activeSessions.push({
-      id: reservationId,
-      reservationId,
-      startedAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + reservationTtlMs).toISOString(),
-      status: 'PENDING',
-      pending: true,
-      files: targetFiles,
-      repo: spec.repo || 'current'
-    });
-    writeLedgerUnlocked(ledger);
-    return {
-      reserved: true,
-      reservationId,
-      dailyDate: ledger.dailyDate
-    };
-  }, { meshDir: getLedgerLockMeshDir() });
+  for (let chunkIndex = 0; chunkIndex < fileChunks.length; chunkIndex++) {
+    const chunkFiles = fileChunks[chunkIndex];
 
-  if (!reservation.reserved) {
-    return handleFallback(spec, reservation.reason);
-  }
+    // 5. Generate & Validate 5-Pillar Prompt for this chunk
+    const prompt = generatePillars({ ...spec, targetFiles: chunkFiles });
+    validateJulesPrompt(prompt);
 
-  // 7. Dispatch via Jules Bridge outside lock (subprocess may take up to 30s)
-  let sessionResult;
-  try {
-    sessionResult = await julesBridge.newSession(prompt, {
-      repo: spec.repo,
-      parallel: spec.parallel,
-      dryRun: options.dryRun
-    });
-    if (!sessionResult || !sessionResult.sessionId) {
-      throw new Error('Jules bridge did not return a valid sessionId');
-    }
-  } catch (err) {
-    // Phase 2a: Roll back pending reservation and dailyCount increment on error/timeout
-    await withLock('jules_ledger', async () => {
+    // 6. Phase 1: Reserve slot under CAS lock before spawning remote session
+    const reservation = await withLock('jules_ledger', async () => {
       const ledger = readLedgerUnlocked();
-      const before = ledger.activeSessions.length;
-      ledger.activeSessions = ledger.activeSessions.filter(
-        (s) => s && s.id !== reservation.reservationId && s.reservationId !== reservation.reservationId
-      );
-      const removed = before - ledger.activeSessions.length;
-      if (removed > 0 && ledger.dailyDate === reservation.dailyDate && ledger.dailyCount > 0) {
-        ledger.dailyCount -= 1;
+      const pruned = pruneStaleSessions(ledger);
+      const currentQuota = evaluateQuotaAgainstLedger(ledger, limits);
+      if (!currentQuota.available) {
+        if (pruned && !options.dryRun) {
+          writeLedgerUnlocked(ledger);
+        }
+        return { reserved: false, reason: currentQuota.reason };
       }
+
+      const nowMs = Date.now();
+      const reservationId = `pending_${process.pid}_${nowMs}_${crypto.randomUUID().slice(0, 8)}`;
+      ledger.dailyCount += 1;
+      ledger.activeSessions.push({
+        id: reservationId,
+        reservationId,
+        startedAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + reservationTtlMs).toISOString(),
+        status: 'PENDING',
+        pending: true,
+        files: chunkFiles,
+        repo: spec.repo || 'current'
+      });
       writeLedgerUnlocked(ledger);
-    }, { meshDir: getLedgerLockMeshDir() });
-    throw err;
-  }
-
-  // 8. Phase 2b: Commit reservation with returned sessionId (or release if terminal)
-  const normalizedResultStatus = String(sessionResult.status || 'QUEUED').toUpperCase();
-  const isTerminalResult = TERMINAL_REMOTE_STATUSES.has(normalizedResultStatus);
-
-  const ledgerSummary = await withLock('jules_ledger', async () => {
-    const ledger = readLedgerUnlocked();
-    pruneStaleSessions(ledger);
-
-    const pendingIdx = ledger.activeSessions.findIndex(
-      (s) => s && (s.id === reservation.reservationId || s.reservationId === reservation.reservationId)
-    );
-
-    if (isTerminalResult) {
-      if (pendingIdx !== -1) {
-        ledger.activeSessions.splice(pendingIdx, 1);
-      }
-    } else {
-      const committedEntry = {
-        id: sessionResult.sessionId,
-        startedAt: new Date().toISOString(),
-        status: normalizedResultStatus,
-        files: targetFiles,
-        repo: sessionResult.repo
+      return {
+        reserved: true,
+        reservationId,
+        dailyDate: ledger.dailyDate
       };
+    }, { meshDir: getLedgerLockMeshDir() });
 
-      if (pendingIdx !== -1) {
-        ledger.activeSessions[pendingIdx] = committedEntry;
-      } else if (!ledger.activeSessions.some((s) => s && s.id === sessionResult.sessionId)) {
-        ledger.activeSessions.push(committedEntry);
+    if (!reservation.reserved) {
+      if (dispatchedSessions.length === 0) {
+        return handleFallback(spec, reservation.reason);
       }
+      const remainingFiles = fileChunks.slice(chunkIndex).flat();
+      const fallback = handleFallback(
+        { ...spec, targetFiles: remainingFiles },
+        reservation.reason
+      );
+      return {
+        ...fallback,
+        partialDispatch: true,
+        partitioned: true,
+        sessions: dispatchedSessions,
+        dispatchedFiles: dispatchedSessions.flatMap((s) => s.files),
+        remainingFiles,
+        ledger: lastLedgerSummary
+      };
     }
 
-    writeLedgerUnlocked(ledger);
+    // 7. Dispatch via Jules Bridge outside lock (subprocess may take up to 30s)
+    let sessionResult;
+    try {
+      sessionResult = await julesBridge.newSession(prompt, {
+        repo: spec.repo,
+        parallel: spec.parallel,
+        dryRun: options.dryRun
+      });
+      if (!sessionResult || !sessionResult.sessionId) {
+        throw new Error('Jules bridge did not return a valid sessionId');
+      }
+    } catch (err) {
+      // Phase 2a: Roll back ONLY this chunk's pending reservation and dailyCount increment on error/timeout
+      await withLock('jules_ledger', async () => {
+        const ledger = readLedgerUnlocked();
+        const before = ledger.activeSessions.length;
+        ledger.activeSessions = ledger.activeSessions.filter(
+          (s) => s && s.id !== reservation.reservationId && s.reservationId !== reservation.reservationId
+        );
+        const removed = before - ledger.activeSessions.length;
+        if (removed > 0 && ledger.dailyDate === reservation.dailyDate && ledger.dailyCount > 0) {
+          ledger.dailyCount -= 1;
+        }
+        writeLedgerUnlocked(ledger);
+      }, { meshDir: getLedgerLockMeshDir() });
+      throw err;
+    }
+
+    // 8. Phase 2b: Commit reservation with returned sessionId (or release if terminal)
+    const normalizedResultStatus = String(sessionResult.status || 'QUEUED').toUpperCase();
+    const isTerminalResult = TERMINAL_REMOTE_STATUSES.has(normalizedResultStatus);
+
+    lastLedgerSummary = await withLock('jules_ledger', async () => {
+      const ledger = readLedgerUnlocked();
+      pruneStaleSessions(ledger);
+
+      const pendingIdx = ledger.activeSessions.findIndex(
+        (s) => s && (s.id === reservation.reservationId || s.reservationId === reservation.reservationId)
+      );
+
+      if (isTerminalResult) {
+        if (pendingIdx !== -1) {
+          ledger.activeSessions.splice(pendingIdx, 1);
+        }
+      } else {
+        const committedEntry = {
+          id: sessionResult.sessionId,
+          startedAt: new Date().toISOString(),
+          status: normalizedResultStatus,
+          files: chunkFiles,
+          repo: sessionResult.repo
+        };
+
+        if (pendingIdx !== -1) {
+          ledger.activeSessions[pendingIdx] = committedEntry;
+        } else if (!ledger.activeSessions.some((s) => s && s.id === sessionResult.sessionId)) {
+          ledger.activeSessions.push(committedEntry);
+        }
+      }
+
+      writeLedgerUnlocked(ledger);
+      return {
+        activeSessions: ledger.activeSessions.length,
+        dailyCount: ledger.dailyCount
+      };
+    }, { meshDir: getLedgerLockMeshDir() });
+
+    dispatchedSessions.push({
+      sessionId: sessionResult.sessionId,
+      status: normalizedResultStatus,
+      prompt,
+      pillars: 5,
+      files: chunkFiles
+    });
+  }
+
+  if (dispatchedSessions.length === 1) {
+    const single = dispatchedSessions[0];
     return {
-      activeSessions: ledger.activeSessions.length,
-      dailyCount: ledger.dailyCount
+      status: 'DISPATCHED',
+      sessionId: single.sessionId,
+      route: 'JULES',
+      prompt: single.prompt,
+      pillars: 5,
+      files: single.files,
+      ledger: {
+        activeSessions: lastLedgerSummary.activeSessions,
+        dailyCount: lastLedgerSummary.dailyCount
+      }
     };
-  }, { meshDir: getLedgerLockMeshDir() });
+  }
 
   return {
     status: 'DISPATCHED',
-    sessionId: sessionResult.sessionId,
+    sessionId: dispatchedSessions[0].sessionId,
     route: 'JULES',
-    prompt,
+    partitioned: true,
+    sessions: dispatchedSessions,
+    prompt: dispatchedSessions[0].prompt,
     pillars: 5,
     files: targetFiles,
     ledger: {
-      activeSessions: ledgerSummary.activeSessions,
-      dailyCount: ledgerSummary.dailyCount
+      activeSessions: lastLedgerSummary.activeSessions,
+      dailyCount: lastLedgerSummary.dailyCount
     }
   };
 }

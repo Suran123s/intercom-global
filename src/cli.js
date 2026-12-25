@@ -847,6 +847,16 @@ async function run(rawArgv = process.argv.slice(2)) {
             console.log(`[JULES FALLBACK ACTIVATED] ${result.reason}`);
             console.log(`  Fallback Strategy: ${result.type}`);
             console.log(`  Disallow Re-Delegation: ${result.disallowJulesReDelegation}`);
+            if (Array.isArray(result.sessions) && result.sessions.length > 0) {
+              console.log(`  Dispatched Sessions (${result.sessions.length}): ${result.sessions.map(s => s.sessionId).join(', ')}`);
+            }
+          } else if (result.partitioned && Array.isArray(result.sessions)) {
+            console.log(`[JULES DISPATCH SUCCESS] Partitioned into ${result.sessions.length} sessions: ${result.sessions.map(s => s.sessionId).join(', ')}`);
+            console.log(`  Status : ${result.status}`);
+            for (const s of result.sessions) {
+              console.log(`  Session: ${s.sessionId} (${s.files.join(', ')})`);
+            }
+            console.log(`  Files  : ${result.files.join(', ')}`);
           } else {
             console.log(`[JULES DISPATCH SUCCESS] Session ID: ${result.sessionId}`);
             console.log(`  Status : ${result.status}`);
