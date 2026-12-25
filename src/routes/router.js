@@ -557,6 +557,15 @@ async function handleSpawnAgent(req, res, ctx) {
 async function handleGetMetrics(req, res, ctx) {
   try {
     const { metrics } = require('../core/metrics');
+    const format = (ctx && ctx.parsedUrl && ctx.parsedUrl.searchParams.get('format') || '').toLowerCase();
+    if (format === 'json') {
+      const snapshot = await metrics.getJsonSnapshotAsync({ forceRefresh: true });
+      return sendJson(res, 200, {
+        daemonRunning: true,
+        source: 'daemon',
+        ...snapshot
+      });
+    }
     const body = await metrics.formatPrometheusAsync();
     res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
     res.end(body);

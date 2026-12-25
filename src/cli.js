@@ -29,6 +29,7 @@ const {
 const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
 const { getAuthHeaders } = require('./core/auth');
+const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run', 'dryRun',
@@ -688,14 +689,55 @@ async function run(rawArgv = process.argv.slice(2)) {
       }
 
       case 'metrics': {
+        const parsedPort = flags.port !== undefined ? parseInt(flags.port, 10) : NaN;
+        const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+          ? parsedPort
+          : getPort();
+        const daemonStatus = await getDaemonStatus(port);
+        let fallbackReason = 'daemon offline';
+
+        if (daemonStatus.running) {
+          const endpoint = flags.json
+            ? `http://127.0.0.1:${port}/metrics?format=json`
+            : `http://127.0.0.1:${port}/metrics`;
+          try {
+            const res = await fetch(endpoint, {
+              headers: getAuthHeaders(port),
+              signal: AbortSignal.timeout(1500)
+            });
+            if (res.ok) {
+              if (flags.json) {
+                const data = await res.json();
+                console.log(JSON.stringify({
+                  daemonRunning: true,
+                  source: 'daemon',
+                  ...data
+                }, null, 2));
+              } else {
+                const text = await res.text();
+                console.log(text);
+              }
+              break;
+            }
+            fallbackReason = `HTTP ${res.status}`;
+          } catch (err) {
+            fallbackReason = err && err.name === 'TimeoutError'
+              ? 'request timed out'
+              : ((err && err.message) || 'request failed');
+          }
+        }
+
         const { metrics } = require('./core/metrics');
         if (flags.json) {
           const gauges = await metrics.gatherFilesystemGauges(getMeshDir(), { includeMailboxCounts: true, forceRefresh: true });
           console.log(JSON.stringify({
             ...gauges,
-            mailboxCounts: Object.fromEntries(gauges.mailboxCounts || [])
+            mailboxCounts: Object.fromEntries(gauges.mailboxCounts || []),
+            daemonRunning: false,
+            source: 'local-fallback'
           }, null, 2));
         } else {
+          console.error(`[INTERCOM NOTICE] Live daemon on port ${port} did not respond (${fallbackReason}); showing local filesystem fallback metrics.`);
           console.log(await metrics.formatPrometheusAsync({ forceRefresh: true }));
         }
         break;
@@ -1543,36 +1585,51 @@ async function runDoctor() {
   console.log(`[DISCRETE FILE-MESH STORAGE]`);
   console.log(`  Mesh Directory               : ${meshDir}`);
   let meshWritable = false;
+  let meshSecurityError = null;
   try {
-    fs.mkdirSync(meshDir, { recursive: true });
+    safeMkdirSync(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
     fs.accessSync(meshDir, fs.constants.R_OK | fs.constants.W_OK);
     meshWritable = true;
-  } catch {}
-  console.log(`  Mesh Storage Permissions     : ${meshWritable ? 'READ/WRITE OK' : 'UNAVAILABLE / READ-ONLY'}`);
-
-  const regAgents = await listActiveAgents();
-  console.log(`  Registry Active Agents       : ${regAgents.length} agents registered`);
-  for (const a of regAgents.slice(0, 5)) {
-    console.log(`    - ${a.name.padEnd(16)} (IDE: ${a.ide.padEnd(10)}, PID: ${String(a.pid).padEnd(6)}, Status: ${a.status})`);
+  } catch (err) {
+    if (err instanceof SecurityError || (err && err.name === 'SecurityError')) {
+      meshSecurityError = err;
+    }
   }
-  const mailboxes = await listActiveMailboxes();
-  const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
-  console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
+  const meshPermStatus = meshSecurityError
+    ? `REJECTED (SECURITY: ${meshSecurityError.message})`
+    : (meshWritable ? 'READ/WRITE OK' : 'UNAVAILABLE / READ-ONLY');
+  console.log(`  Mesh Storage Permissions     : ${meshPermStatus}`);
 
-  const locksDir = path.join(meshDir, 'locks');
   let activeLocks = 0;
-  if (fs.existsSync(locksDir)) {
-    const files = fs.readdirSync(locksDir);
-    activeLocks = files.filter(f => f.endsWith('.lock')).length;
-  }
-  console.log(`  CAS Locks                    : ${activeLocks === 0 ? 'CLEAN (0 active locks)' : `${activeLocks} active locks`}`);
-
-  const dlqDir = path.join(meshDir, 'dlq');
   let dlqCount = 0;
-  if (fs.existsSync(dlqDir)) {
-    dlqCount = fs.readdirSync(dlqDir).filter(f => f.endsWith('.json')).length;
+  if (meshSecurityError) {
+    console.log(`  Registry Active Agents       : SKIPPED (unsafe mesh directory rejected)`);
+    console.log(`  Inbox Queues                 : SKIPPED (unsafe mesh directory rejected)`);
+    console.log(`  CAS Locks                    : SKIPPED (unsafe mesh directory rejected)`);
+    console.log(`  Dead Letter Queue (DLQ)      : SKIPPED (unsafe mesh directory rejected)\n`);
+  } else {
+    const regAgents = await listActiveAgents();
+    console.log(`  Registry Active Agents       : ${regAgents.length} agents registered`);
+    for (const a of regAgents.slice(0, 5)) {
+      console.log(`    - ${a.name.padEnd(16)} (IDE: ${a.ide.padEnd(10)}, PID: ${String(a.pid).padEnd(6)}, Status: ${a.status})`);
+    }
+    const mailboxes = await listActiveMailboxes();
+    const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
+    console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
+
+    const locksDir = path.join(meshDir, 'locks');
+    if (fs.existsSync(locksDir)) {
+      const files = fs.readdirSync(locksDir);
+      activeLocks = files.filter(f => f.endsWith('.lock')).length;
+    }
+    console.log(`  CAS Locks                    : ${activeLocks === 0 ? 'CLEAN (0 active locks)' : `${activeLocks} active locks`}`);
+
+    const dlqDir = path.join(meshDir, 'dlq');
+    if (fs.existsSync(dlqDir)) {
+      dlqCount = fs.readdirSync(dlqDir).filter(f => f.endsWith('.json')).length;
+    }
+    console.log(`  Dead Letter Queue (DLQ)      : ${dlqCount === 0 ? 'CLEAN (0 failed messages)' : `${dlqCount} failed messages`}\n`);
   }
-  console.log(`  Dead Letter Queue (DLQ)      : ${dlqCount === 0 ? 'CLEAN (0 failed messages)' : `${dlqCount} failed messages`}\n`);
 
   // 3. External Cloud & Harness Integrations
   console.log(`[EXTERNAL CLOUD & HARNESS INTEGRATIONS]`);
@@ -1591,7 +1648,11 @@ async function runDoctor() {
   console.log(`  DOS Device Protection        : ENABLED (CON, PRN, AUX, NUL, COM, LPT, CONIN$, CONOUT$)`);
 
   const issues = [];
-  if (!meshWritable) issues.push('mesh directory not writable');
+  if (meshSecurityError) {
+    issues.push(`mesh directory security check failed (${meshSecurityError.message})`);
+  } else if (!meshWritable) {
+    issues.push('mesh directory not writable');
+  }
   if (!status.running) issues.push('HTTP daemon offline');
   if (activeLocks > 0) issues.push(`${activeLocks} active CAS lock(s)`);
   if (dlqCount > 0) issues.push(`${dlqCount} DLQ message(s)`);
