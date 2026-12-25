@@ -993,17 +993,20 @@ function isEnvelopeExpired(msg, now = Date.now()) {
 function buildExpiredDlqRecord(msg) {
   const { normalizeDlqRecord } = require('./dlq');
   let entryId;
+  let originalMessageId;
   if (msg && msg.id !== undefined && msg.id !== null) {
+    const rawId = String(msg.id);
     try {
-      entryId = validateAgentName(String(msg.id));
+      entryId = validateAgentName(rawId);
     } catch {
+      originalMessageId = rawId;
       entryId = `${Date.now()}_${crypto.randomUUID()}`;
     }
   } else {
     entryId = `${Date.now()}_${crypto.randomUUID()}`;
   }
 
-  const record = normalizeDlqRecord({
+  const recordInput = {
     ...msg,
     id: entryId,
     deadLetterReason: 'EXPIRED_TTL',
@@ -1013,7 +1016,12 @@ function buildExpiredDlqRecord(msg) {
     retries: 0,
     retryCount: 0,
     enqueuedAt: (msg && msg.enqueuedAt) || new Date().toISOString()
-  }, {
+  };
+  if (originalMessageId !== undefined) {
+    recordInput.originalMessageId = originalMessageId;
+  }
+
+  const record = normalizeDlqRecord(recordInput, {
     defaultReason: 'EXPIRED_TTL',
     incrementRetries: false
   });
@@ -1045,12 +1053,13 @@ function pruneExpiredInbox(inboxDir, dlqDir = null) {
         let prunedRecord = msg;
         if (dlqDir) {
           const { entryId, record } = buildExpiredDlqRecord(msg);
+          const lockMeshDir = path.dirname(dlqDir);
           withLockSync('dlq_storage', () => {
             if (!fs.existsSync(dlqDir)) safeMkdirSync(dlqDir, { recursive: true, mode: DIR_MODE });
             const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
             atomicWriteFileSync(targetFile, JSON.stringify(record, null, 2), { baseDir: dlqDir });
             metrics.recordDlqEnqueue('EXPIRED_TTL');
-          }, { ttlMs: 5000, timeoutMs: 2000 });
+          }, { meshDir: lockMeshDir, ttlMs: 5000, timeoutMs: 2000 });
           prunedRecord = record;
         }
         try {
@@ -1266,7 +1275,15 @@ async function compactDlqStoreAsync({
             timeMs: entryTimeMs,
             isClaimed
           });
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) {
+            console.error(`[compactDlqStoreAsync] Skipping unsafe entry ${fullFilePath}: ${err.message}`);
+            return;
+          }
+          if (err && err.code !== 'ENOENT') {
+            console.error(`[compactDlqStoreAsync] Failed scanning ${fullFilePath}: ${err.message}`);
+          }
+        }
       })
     );
   }
@@ -1361,6 +1378,7 @@ async function compactDlqStoreAsync({
               report.reclaimedBytes += st.size;
             } catch (err) {
               if (err && err.code === 'ENOENT') continue;
+              throw err;
             }
           } else {
             try {
@@ -1377,7 +1395,7 @@ async function compactDlqStoreAsync({
                     continue;
                   }
                 } catch (err) {
-                  if (err instanceof SecurityError) continue;
+                  if (err instanceof SecurityError) throw err;
                   if (err && err.code === 'ENOENT') continue;
                   // Corrupt non-symlink JSON still eligible for deletion
                 }
@@ -1388,6 +1406,7 @@ async function compactDlqStoreAsync({
               report.reclaimedBytes += st.size;
             } catch (err) {
               if (err && err.code === 'ENOENT') continue;
+              throw err;
             }
           }
         }
@@ -1574,55 +1593,44 @@ async function compactMailboxes(options = {}) {
             prunedExpiredInMailbox += expiredCandidates.length;
             report.prunedExpired += expiredCandidates.length;
           } else {
-            let dlqSafe = true;
-            try {
-              await assertNoSymlinkPath(dlqDir, meshDir);
-            } catch {
-              dlqSafe = false;
-            }
-
-            if (!dlqSafe) {
-              activeMessagesCount += expiredCandidates.length;
-            } else {
-              let committedCount = 0;
-              for (let i = 0; i < expiredCandidates.length; i += dlqCompactBatchSize) {
-                const batch = expiredCandidates.slice(i, i + dlqCompactBatchSize);
-                try {
-                  await withLock('dlq_storage', async () => {
-                    await assertNoSymlinkPath(dlqDir, meshDir);
-                    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-                    for (const { fullFilePath, msg } of batch) {
-                      try {
-                        const { entryId, record } = buildExpiredDlqRecord(msg);
-                        const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
-                        await atomicWriteFile(targetFile, JSON.stringify(record, null, 2), { baseDir: meshDir });
-                        metrics.recordDlqEnqueue('EXPIRED_TTL');
-                        await assertNoSymlinkPath(fullFilePath, meshDir);
-                        await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
-                        invalidateInboxCache(fullDir, fullFilePath);
-                        prunedExpiredInMailbox++;
-                        report.prunedExpired++;
-                        committedCount++;
-                      } catch {
-                        // Leave inbox file intact if DLQ write or unlink fails
-                      }
+            await assertNoSymlinkPath(dlqDir, meshDir);
+            let committedCount = 0;
+            for (let i = 0; i < expiredCandidates.length; i += dlqCompactBatchSize) {
+              const batch = expiredCandidates.slice(i, i + dlqCompactBatchSize);
+              try {
+                await withLock('dlq_storage', async () => {
+                  await assertNoSymlinkPath(dlqDir, meshDir);
+                  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+                  for (const { fullFilePath, msg } of batch) {
+                    try {
+                      const { entryId, record } = buildExpiredDlqRecord(msg);
+                      const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
+                      await atomicWriteFile(targetFile, JSON.stringify(record, null, 2), { baseDir: meshDir });
+                      metrics.recordDlqEnqueue('EXPIRED_TTL');
+                      await assertNoSymlinkPath(fullFilePath, meshDir);
+                      await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                      invalidateInboxCache(fullDir, fullFilePath);
+                      prunedExpiredInMailbox++;
+                      report.prunedExpired++;
+                      committedCount++;
+                    } catch (err) {
+                      if (err instanceof SecurityError) throw err;
+                      // Leave inbox file intact if DLQ write or unlink fails
+                      console.error(`[compactMailboxes] Failed moving expired envelope ${fullFilePath} to DLQ: ${err.message}`);
                     }
-                  }, { ttlMs: 5000, timeoutMs: 2000, meshDir });
-                } catch (err) {
-                  if (err instanceof LockTimeoutError) {
-                    pushSkippedLocked(report, 'dlq');
-                    break;
                   }
-                  if (err instanceof SecurityError) {
-                    break;
-                  }
-                  throw err;
+                }, { ttlMs: 5000, timeoutMs: 2000, meshDir });
+              } catch (err) {
+                if (err instanceof LockTimeoutError) {
+                  pushSkippedLocked(report, 'dlq');
+                  break;
                 }
+                throw err;
               }
-              const unpruned = expiredCandidates.length - committedCount;
-              if (unpruned > 0) {
-                activeMessagesCount += unpruned;
-              }
+            }
+            const unpruned = expiredCandidates.length - committedCount;
+            if (unpruned > 0) {
+              activeMessagesCount += unpruned;
             }
           }
         }
@@ -1724,7 +1732,10 @@ async function compactMailboxes(options = {}) {
               if (st.isSymbolicLink()) return;
               if (st.isFile()) jsonlStat = st;
             } catch (err) {
-              if (err instanceof SecurityError) return;
+              if (err instanceof SecurityError) {
+                console.error(`[compactSingleChannel] Skipping unsafe channel file ${jsonlFile}: ${err.message}`);
+                return;
+              }
             }
             try {
               await assertNoSymlinkPath(legacyFile, meshDir);
@@ -1732,7 +1743,10 @@ async function compactMailboxes(options = {}) {
               if (st.isSymbolicLink()) return;
               if (st.isFile()) legacyStat = st;
             } catch (err) {
-              if (err instanceof SecurityError) return;
+              if (err instanceof SecurityError) {
+                console.error(`[compactSingleChannel] Skipping unsafe channel file ${legacyFile}: ${err.message}`);
+                return;
+              }
             }
 
             const hasJsonl = Boolean(jsonlStat);
@@ -1752,7 +1766,12 @@ async function compactMailboxes(options = {}) {
                 const raw = await retryNtfsOperation(() => safeReadFile(jsonlFile, 'utf8', { baseDir: meshDir }));
                 allMessages.push(...parseChannelLogContent(raw));
               }
-            } catch {
+            } catch (err) {
+              if (err instanceof SecurityError) {
+                console.error(`[compactSingleChannel] Skipping unsafe channel read for #${clean}: ${err.message}`);
+                return;
+              }
+              console.error(`[compactSingleChannel] Failed reading channel #${clean}: ${err.message}`);
               return;
             }
 
