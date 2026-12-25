@@ -916,11 +916,23 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
   }, { meshDir });
 }
 
-function buildMigratedEnvelope(cleanRecipient, item, fallbackIndex = 0) {
+function buildMigratedEnvelope(cleanRecipient, item, fallbackIndex = 0, fallbackBaseEpochMs = null) {
+  const hasValidEpochMs = Boolean(item && Number.isInteger(item.epochMs) && item.epochMs >= 0);
   const rawTimestamp = item && item.timestamp;
-  const validTimestamp = (typeof rawTimestamp === 'string' && !Number.isNaN(Date.parse(rawTimestamp)))
-    ? rawTimestamp
-    : new Date().toISOString();
+  const hasValidTimestamp = typeof rawTimestamp === 'string' && !Number.isNaN(Date.parse(rawTimestamp));
+  let validTimestamp;
+  let derivedEpochMs;
+  if (hasValidTimestamp) {
+    validTimestamp = rawTimestamp;
+    derivedEpochMs = hasValidEpochMs ? item.epochMs : Date.parse(rawTimestamp);
+  } else if (hasValidEpochMs) {
+    derivedEpochMs = item.epochMs;
+    validTimestamp = new Date(item.epochMs).toISOString();
+  } else {
+    const baseMs = Number.isInteger(fallbackBaseEpochMs) ? fallbackBaseEpochMs : Date.now();
+    derivedEpochMs = Math.max(0, baseMs + fallbackIndex);
+    validTimestamp = new Date(derivedEpochMs).toISOString();
+  }
   const rawSender = (item && (item.sender || item.from)) || 'legacy';
   const senderStr = String(rawSender).trim();
   const isSafeColonSender = /^pi:[a-zA-Z0-9_\-]+$/.test(senderStr);
@@ -937,12 +949,9 @@ function buildMigratedEnvelope(cleanRecipient, item, fallbackIndex = 0) {
     type: (item && VALID_TYPES.includes(item.type)) ? item.type : 'task_dispatch',
     priority: (item && VALID_PRIORITIES.includes(item.priority)) ? item.priority : 'NORMAL',
     payload,
-    timestamp: validTimestamp
+    timestamp: validTimestamp,
+    epochMs: derivedEpochMs
   };
-
-  if (item && Number.isInteger(item.epochMs) && item.epochMs >= 0) {
-    envelopeOpts.epochMs = item.epochMs;
-  }
 
   const rawId = (item && typeof item.id === 'string') ? item.id.trim() : '';
   if (rawId && SAFE_IDENTIFIER_REGEX.test(rawId) && !DOS_DEVICE_REGEX.test(rawId)) {
@@ -1058,10 +1067,11 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
           return 0;
         }
         const existingIds = collectExistingDiscreteIdsSync(inboxDir, meshDir);
+        const fallbackBaseEpochMs = Math.max(0, Date.now() - parsed.length);
         for (let idx = 0; idx < parsed.length; idx++) {
           const item = parsed[idx];
           if (!item || typeof item !== 'object') continue;
-          const env = buildMigratedEnvelope(clean, item, idx);
+          const env = buildMigratedEnvelope(clean, item, idx, fallbackBaseEpochMs);
           if (existingIds.has(env.id)) continue;
           const written = writeMessageSync(clean, env, { meshDir, _skipLegacyMigration: true });
           if (!written || !written.path || !fs.existsSync(written.path)) {
@@ -1130,10 +1140,11 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
           return 0;
         }
         const existingIds = await collectExistingDiscreteIdsAsync(inboxDir, meshDir);
+        const fallbackBaseEpochMs = Math.max(0, Date.now() - parsed.length);
         for (let idx = 0; idx < parsed.length; idx++) {
           const item = parsed[idx];
           if (!item || typeof item !== 'object') continue;
-          const env = buildMigratedEnvelope(clean, item, idx);
+          const env = buildMigratedEnvelope(clean, item, idx, fallbackBaseEpochMs);
           if (existingIds.has(env.id)) continue;
           const written = await writeMessage(clean, env, { meshDir, _skipLegacyMigration: true });
           if (!written || !written.path) {
@@ -1195,12 +1206,13 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
     if (env && env.id) seenIds.add(String(env.id));
   }
 
+  const fallbackBaseEpochMs = Math.max(0, Date.now() - legacyItems.length);
   for (let idx = 0; idx < legacyItems.length; idx++) {
     const item = legacyItems[idx];
     if (!item || typeof item !== 'object') continue;
     const rawId = (typeof item.id === 'string' && item.id.trim()) ? item.id.trim() : '';
     if (rawId && seenIds.has(rawId)) continue;
-    const normalized = buildMigratedEnvelope(cleanRecipient, item, idx);
+    const normalized = buildMigratedEnvelope(cleanRecipient, item, idx, fallbackBaseEpochMs);
     if (seenIds.has(normalized.id)) continue;
     seenIds.add(normalized.id);
     merged.push(normalized);
