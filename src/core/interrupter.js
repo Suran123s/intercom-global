@@ -113,6 +113,7 @@ class Interrupter {
         // which has already written the Safe-Path envelope and flag file to the mesh.
         details.tiersExecuted.push('mesh');
         details.tiersExecuted.push('safe_path_envelope');
+        details.tiersExecuted.push('safe_path_flag_file');
       } else {
         details.httpDaemonNotice = 'Daemon offline or unreachable; Safe-Path file-mesh will deliver interrupt';
       }
@@ -123,9 +124,9 @@ class Interrupter {
     if (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh) {
       details.tiersAttempted.push('mesh');
       try {
-        const meshDir = this._explicitMeshDir || getMeshDir();
-        // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
         if (!httpSuccess) {
+          const meshDir = this._explicitMeshDir || getMeshDir();
+          // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
           const interruptEnvelope = MessageEnvelope.create({
             sender: cleanSender,
             recipient: cleanTarget,
@@ -143,26 +144,26 @@ class Interrupter {
             details.tiersExecuted.push('mesh');
           }
           details.tiersExecuted.push('safe_path_envelope');
-        }
 
-        // 2. Write atomic interrupt flag file (idempotent write ensures flag exists on disk)
-        const dir = this.interruptsDir;
-        await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-        const flagFile = path.join(dir, `${cleanTarget}.flag`);
-        const flagContent = JSON.stringify({
-          target: cleanTarget,
-          sender: cleanSender,
-          reason,
-          timestamp,
-          active: true
-        }, null, 2);
+          // 2. Write atomic interrupt flag file only if not already written by daemon
+          const dir = this.interruptsDir;
+          await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+          const flagFile = path.join(dir, `${cleanTarget}.flag`);
+          const flagContent = JSON.stringify({
+            target: cleanTarget,
+            sender: cleanSender,
+            reason,
+            timestamp,
+            active: true
+          }, null, 2);
 
-        await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
-        if (!details.tiersExecuted.includes('mesh')) {
-          details.tiersExecuted.push('mesh');
-        }
-        if (!details.tiersExecuted.includes('safe_path_flag_file')) {
-          details.tiersExecuted.push('safe_path_flag_file');
+          await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
+          if (!details.tiersExecuted.includes('mesh')) {
+            details.tiersExecuted.push('mesh');
+          }
+          if (!details.tiersExecuted.includes('safe_path_flag_file')) {
+            details.tiersExecuted.push('safe_path_flag_file');
+          }
         }
       } catch (e) {
         details.meshError = e.message;
