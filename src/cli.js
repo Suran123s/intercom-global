@@ -656,7 +656,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         }
 
         const registered = await listActiveAgents();
-        const mailboxes = await listActiveMailboxes();
+        const mailboxes = await listActiveMailboxes({ mode: 'totals' });
 
         console.log('\n=== CONNECTED FAST-PATH PEERS ===');
         if (connected.length === 0) {
@@ -1623,7 +1623,7 @@ async function runDoctor() {
     for (const a of regAgents.slice(0, 5)) {
       console.log(`    - ${a.name.padEnd(16)} (IDE: ${a.ide.padEnd(10)}, PID: ${String(a.pid).padEnd(6)}, Status: ${a.status})`);
     }
-    const mailboxes = await listActiveMailboxes();
+    const mailboxes = await listActiveMailboxes({ mode: 'totals' });
     const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
     console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
 

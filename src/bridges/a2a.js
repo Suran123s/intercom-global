@@ -1313,7 +1313,7 @@ function isJsonRpcRequest(payload) {
 
 async function generateAgentCard(host = `http://localhost:${getPort()}`) {
   const canonicalHost = resolveCanonicalBaseUrl(host, getPort());
-  const mailboxes = await listActiveMailboxes({ excludeEphemeral: true });
+  const mailboxes = await listActiveMailboxes({ excludeEphemeral: true, mode: 'totals' });
   const skills = [
     {
       id: "universal-mesh-relay",
