@@ -461,18 +461,23 @@ class LruCache {
 const MAX_INBOX_DIR_CACHE_ENTRIES = 500;
 const MAX_FILE_CACHE_ENTRIES = 5000;
 const MAX_CHANNEL_METADATA_CACHE_ENTRIES = 500;
+const MAX_MAILBOX_SUMMARY_CACHE_ENTRIES = 500;
 
 const inboxDirCache = new LruCache(MAX_INBOX_DIR_CACHE_ENTRIES);
 const fileEnvelopeCache = new LruCache(MAX_FILE_CACHE_ENTRIES);
 const channelMetadataCache = new LruCache(MAX_CHANNEL_METADATA_CACHE_ENTRIES);
+const mailboxSummaryCache = new LruCache(MAX_MAILBOX_SUMMARY_CACHE_ENTRIES);
 
 /**
- * Invalidates cached inbox directory and optional envelope file entries.
+ * Invalidates cached inbox directory, mailbox summary, and optional envelope file entries.
  * @param {string} inboxDir
  * @param {string} [filePath]
  */
 function invalidateInboxCache(inboxDir, filePath = null) {
-  if (inboxDir) inboxDirCache.delete(inboxDir);
+  if (inboxDir) {
+    inboxDirCache.delete(inboxDir);
+    mailboxSummaryCache.delete(path.resolve(inboxDir));
+  }
   if (filePath) fileEnvelopeCache.delete(filePath);
 }
 
@@ -487,19 +492,21 @@ function invalidateChannelMetadataCache(...filePaths) {
 }
 
 /**
- * Resets the in-memory inbox, file payload, and channel metadata caches
+ * Resets the in-memory inbox, file payload, channel metadata, and mailbox summary caches
  */
 function clearMeshCache() {
   inboxDirCache.clear();
   fileEnvelopeCache.clear();
   channelMetadataCache.clear();
+  mailboxSummaryCache.clear();
 }
 
 function getMeshCacheStats() {
   return {
     inboxDirCache: inboxDirCache.getStats(),
     fileEnvelopeCache: fileEnvelopeCache.getStats(),
-    channelMetadataCache: channelMetadataCache.getStats()
+    channelMetadataCache: channelMetadataCache.getStats(),
+    mailboxSummaryCache: mailboxSummaryCache.getStats()
   };
 }
 
@@ -588,6 +595,25 @@ async function writeMessage(recipient, envelopeData, options = {}) {
   const meshDir = (options && options.meshDir) || getMeshDir();
   const envelope = normalizeEnvelope(cleanRecipient, envelopeData);
 
+  if (!options || options._skipLegacyMigration !== true) {
+    const legacyFile = getInboxFile(cleanRecipient, meshDir);
+    let hasLegacy = false;
+    try {
+      await fs.promises.access(legacyFile);
+      hasLegacy = true;
+    } catch {}
+    if (hasLegacy) {
+      try {
+        await migrateLegacyMailboxAsync(cleanRecipient, {
+          meshDir,
+          timeoutMs: options && options.timeoutMs
+        });
+      } catch (migErr) {
+        if (migErr instanceof SecurityError) throw migErr;
+      }
+    }
+  }
+
   const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
   const finalFilePath = resolveSafePath(inboxDir, finalFileName);
@@ -620,6 +646,20 @@ function writeMessageSync(recipient, envelopeData, options = {}) {
   const cleanRecipient = validateAgentName(recipient);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const envelope = normalizeEnvelope(cleanRecipient, envelopeData);
+
+  if (!options || options._skipLegacyMigration !== true) {
+    const legacyFile = getInboxFile(cleanRecipient, meshDir);
+    if (fs.existsSync(legacyFile)) {
+      try {
+        migrateLegacyMailboxSync(cleanRecipient, {
+          meshDir,
+          timeoutMs: options && options.timeoutMs
+        });
+      } catch (migErr) {
+        if (migErr instanceof SecurityError) throw migErr;
+      }
+    }
+  }
 
   const inboxDir = getInboxDir(cleanRecipient, meshDir);
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
@@ -662,6 +702,26 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
   const timeoutMs = options.timeoutMs || 15000;
 
   return await withLock(cleanRecipient, async () => {
+    if (!options || options._skipLegacyMigration !== true) {
+      const legacyFile = getInboxFile(cleanRecipient, meshDir);
+      let hasLegacy = false;
+      try {
+        await fs.promises.access(legacyFile);
+        hasLegacy = true;
+      } catch {}
+      if (hasLegacy) {
+        try {
+          await migrateLegacyMailboxAsync(cleanRecipient, {
+            meshDir,
+            timeoutMs,
+            _alreadyLocked: true
+          });
+        } catch (migErr) {
+          if (migErr instanceof SecurityError) throw migErr;
+        }
+      }
+    }
+
     const inboxDir = getInboxDir(cleanRecipient, meshDir);
     const results = [];
     const now = Date.now();
@@ -690,7 +750,7 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
       });
     }
 
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
     return results;
   }, { ttlMs: lockTtlMs, timeoutMs, meshDir });
 }
@@ -714,6 +774,21 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
   const timeoutMs = options.timeoutMs || 15000;
 
   return withLockSync(cleanRecipient, () => {
+    if (!options || options._skipLegacyMigration !== true) {
+      const legacyFile = getInboxFile(cleanRecipient, meshDir);
+      if (fs.existsSync(legacyFile)) {
+        try {
+          migrateLegacyMailboxSync(cleanRecipient, {
+            meshDir,
+            timeoutMs,
+            _alreadyLocked: true
+          });
+        } catch (migErr) {
+          if (migErr instanceof SecurityError) throw migErr;
+        }
+      }
+    }
+
     const inboxDir = getInboxDir(cleanRecipient, meshDir);
     const results = [];
     const now = Date.now();
@@ -742,7 +817,7 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
       });
     }
 
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
     return results;
   }, { ttlMs: lockTtlMs, timeoutMs, meshDir });
 }
@@ -839,38 +914,116 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
   }, { meshDir });
 }
 
-function buildMigratedEnvelope(cleanRecipient, item) {
+function buildMigratedEnvelope(cleanRecipient, item, fallbackIndex = 0) {
   const rawTimestamp = item && item.timestamp;
   const validTimestamp = (typeof rawTimestamp === 'string' && !Number.isNaN(Date.parse(rawTimestamp)))
     ? rawTimestamp
     : new Date().toISOString();
   const rawSender = (item && (item.sender || item.from)) || 'legacy';
-  const senderStr = String(rawSender);
-  const cleanSender = (SAFE_IDENTIFIER_REGEX.test(senderStr) && !DOS_DEVICE_REGEX.test(senderStr))
+  const senderStr = String(rawSender).trim();
+  const isSafeColonSender = /^pi:[a-zA-Z0-9_\-]+$/.test(senderStr);
+  const cleanSender = ((SAFE_IDENTIFIER_REGEX.test(senderStr) || isSafeColonSender) && !DOS_DEVICE_REGEX.test(senderStr))
     ? senderStr
     : sanitizeAgentName(senderStr);
+  const payload = (item && item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload))
+    ? { ...item.payload }
+    : { message: (item && item.message !== undefined) ? item.message : ((item && item.body !== undefined) ? item.body : '') };
+
   const envelopeOpts = {
     sender: cleanSender,
     recipient: cleanRecipient,
     type: (item && VALID_TYPES.includes(item.type)) ? item.type : 'task_dispatch',
     priority: (item && VALID_PRIORITIES.includes(item.priority)) ? item.priority : 'NORMAL',
-    payload: (item && item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload))
-      ? { ...item.payload }
-      : { message: (item && item.message !== undefined) ? item.message : ((item && item.body !== undefined) ? item.body : '') },
+    payload,
     timestamp: validTimestamp
   };
-  if (item && typeof item.id === 'string' && UUID_REGEX.test(item.id)) {
-    envelopeOpts.id = item.id;
+
+  if (item && Number.isInteger(item.epochMs) && item.epochMs >= 0) {
+    envelopeOpts.epochMs = item.epochMs;
   }
+
+  const rawId = (item && typeof item.id === 'string') ? item.id.trim() : '';
+  if (rawId && SAFE_IDENTIFIER_REGEX.test(rawId) && !DOS_DEVICE_REGEX.test(rawId)) {
+    envelopeOpts.id = rawId;
+  } else {
+    const hash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({
+        idx: fallbackIndex,
+        sender: cleanSender,
+        timestamp: rawTimestamp !== undefined ? rawTimestamp : null,
+        payload
+      }))
+      .digest('hex')
+      .slice(0, 16);
+    envelopeOpts.id = `legacy_${hash}`;
+  }
+
   if (item && item.read !== undefined) envelopeOpts.read = Boolean(item.read);
   if (item && item.readAt !== undefined) envelopeOpts.readAt = item.readAt;
   if (item && item.status !== undefined) envelopeOpts.status = item.status;
   if (item && item.statusUpdatedAt !== undefined) envelopeOpts.statusUpdatedAt = item.statusUpdatedAt;
   if (item && item.result !== undefined) envelopeOpts.result = item.result;
+  if (item && item.correlationId !== undefined) envelopeOpts.correlationId = item.correlationId;
+  if (item && item.parentId !== undefined) envelopeOpts.parentId = item.parentId;
+  if (item && item.ttl !== undefined) envelopeOpts.ttl = item.ttl;
+  if (item && item.expiresAt !== undefined) envelopeOpts.expiresAt = item.expiresAt;
   if (item && item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata)) {
     envelopeOpts.metadata = { ...item.metadata };
   }
-  return MessageEnvelope.create(envelopeOpts);
+
+  // Preserve legacy #session routing tags (e.g. "claude#s2") so SessionBridge maintains session isolation after migration
+  const rawRecipientTag = (item && typeof item.recipient === 'string' && item.recipient.includes('#'))
+    ? item.recipient.trim()
+    : ((item && typeof item.to === 'string' && item.to.includes('#')) ? item.to.trim() : '');
+  if (rawRecipientTag) {
+    const hashIdx = rawRecipientTag.indexOf('#');
+    const tagSession = rawRecipientTag.slice(hashIdx + 1).trim();
+    const hasMetaSession = Boolean(envelopeOpts.metadata && (envelopeOpts.metadata.sessionId || envelopeOpts.metadata.targetSession));
+    if (tagSession && !hasMetaSession) {
+      envelopeOpts.metadata = { ...(envelopeOpts.metadata || {}), targetSession: tagSession };
+    }
+  }
+
+  const env = new MessageEnvelope(envelopeOpts);
+  return validateEnvelopeFilenameFields(env);
+}
+
+function collectExistingDiscreteIdsSync(inboxDir, meshDir) {
+  const existingIds = new Set();
+  if (!fs.existsSync(inboxDir)) return existingIds;
+  assertNoSymlinkPathSync(inboxDir, meshDir);
+  try {
+    const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir));
+    for (const f of files) {
+      if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (sepIdx > 0) {
+        existingIds.add(f.slice(sepIdx + 1, -5));
+      }
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  return existingIds;
+}
+
+async function collectExistingDiscreteIdsAsync(inboxDir, meshDir) {
+  const existingIds = new Set();
+  try {
+    await assertNoSymlinkPath(inboxDir, meshDir);
+    const files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
+    for (const f of files) {
+      if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (sepIdx > 0) {
+        existingIds.add(f.slice(sepIdx + 1, -5));
+      }
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  return existingIds;
 }
 
 /**
@@ -885,22 +1038,35 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
   const legacyFile = getInboxFile(clean, meshDir);
   if (!fs.existsSync(legacyFile)) return 0;
 
-  return withLockSync(clean, () => {
+  const lockOpts = { meshDir };
+  if (options && typeof options.timeoutMs === 'number') lockOpts.timeoutMs = options.timeoutMs;
+  if (options && typeof options.ttlMs === 'number') lockOpts.ttlMs = options.ttlMs;
+
+  const runUnderLegacyLock = () => {
     return withLockSync(getLegacyInboxLockKey(clean), () => {
       assertNoSymlinkPathSync(legacyFile, meshDir);
       if (!fs.existsSync(legacyFile)) return 0;
 
+      const inboxDir = path.join(meshDir, 'inbox', clean);
       let count = 0;
       try {
         const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
         const parsed = JSON.parse(content);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          for (const item of parsed) {
-            if (!item || typeof item !== 'object') continue;
-            const env = buildMigratedEnvelope(clean, item);
-            writeMessageSync(clean, env, { meshDir });
-            count++;
+        if (!Array.isArray(parsed)) {
+          return 0;
+        }
+        const existingIds = collectExistingDiscreteIdsSync(inboxDir, meshDir);
+        for (let idx = 0; idx < parsed.length; idx++) {
+          const item = parsed[idx];
+          if (!item || typeof item !== 'object') continue;
+          const env = buildMigratedEnvelope(clean, item, idx);
+          if (existingIds.has(env.id)) continue;
+          const written = writeMessageSync(clean, env, { meshDir, _skipLegacyMigration: true });
+          if (!written || !written.path || !fs.existsSync(written.path)) {
+            throw new Error(`Migration verification failed for discrete envelope "${env.id}"`);
           }
+          existingIds.add(env.id);
+          count++;
         }
         retryNtfsOperationSync(() => {
           try {
@@ -910,12 +1076,18 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
             throw unlinkErr;
           }
         });
+        invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
       }
       return count;
-    }, { meshDir });
-  }, { meshDir });
+    }, lockOpts);
+  };
+
+  if (options && options._alreadyLocked === true) {
+    return runUnderLegacyLock();
+  }
+  return withLockSync(clean, runUnderLegacyLock, lockOpts);
 }
 
 /**
@@ -934,7 +1106,11 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
     return 0;
   }
 
-  return await withLock(clean, async () => {
+  const lockOpts = { meshDir };
+  if (options && typeof options.timeoutMs === 'number') lockOpts.timeoutMs = options.timeoutMs;
+  if (options && typeof options.ttlMs === 'number') lockOpts.ttlMs = options.ttlMs;
+
+  const runUnderLegacyLock = async () => {
     return await withLock(getLegacyInboxLockKey(clean), async () => {
       await assertNoSymlinkPath(legacyFile, meshDir);
       try {
@@ -943,17 +1119,27 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
         return 0;
       }
 
+      const inboxDir = path.join(meshDir, 'inbox', clean);
       let count = 0;
       try {
         const content = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
         const parsed = JSON.parse(content);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          for (const item of parsed) {
-            if (!item || typeof item !== 'object') continue;
-            const env = buildMigratedEnvelope(clean, item);
-            await writeMessage(clean, env, { meshDir });
-            count++;
+        if (!Array.isArray(parsed)) {
+          return 0;
+        }
+        const existingIds = await collectExistingDiscreteIdsAsync(inboxDir, meshDir);
+        for (let idx = 0; idx < parsed.length; idx++) {
+          const item = parsed[idx];
+          if (!item || typeof item !== 'object') continue;
+          const env = buildMigratedEnvelope(clean, item, idx);
+          if (existingIds.has(env.id)) continue;
+          const written = await writeMessage(clean, env, { meshDir, _skipLegacyMigration: true });
+          if (!written || !written.path) {
+            throw new Error(`Migration verification failed for discrete envelope "${env.id}"`);
           }
+          await fs.promises.access(written.path);
+          existingIds.add(env.id);
+          count++;
         }
         await retryNtfsOperation(async () => {
           try {
@@ -963,12 +1149,71 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
             throw unlinkErr;
           }
         });
+        invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
       }
       return count;
-    }, { meshDir });
-  }, { meshDir });
+    }, lockOpts);
+  };
+
+  if (options && options._alreadyLocked === true) {
+    return await runUnderLegacyLock();
+  }
+  return await withLock(clean, runUnderLegacyLock, lockOpts);
+}
+
+function readLegacyMailboxArraySync(legacyFile, meshDir) {
+  if (!fs.existsSync(legacyFile)) return null;
+  try {
+    const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
+    const parsed = JSON.parse(content);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+}
+
+async function readLegacyMailboxArrayAsync(legacyFile, meshDir) {
+  try {
+    const content = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
+    const parsed = JSON.parse(content);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+}
+
+function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRecipient, resolvedOrder, limit) {
+  const merged = [...discreteEnvelopes];
+  const seenIds = new Set();
+  for (const env of discreteEnvelopes) {
+    if (env && env.id) seenIds.add(String(env.id));
+  }
+
+  for (let idx = 0; idx < legacyItems.length; idx++) {
+    const item = legacyItems[idx];
+    if (!item || typeof item !== 'object') continue;
+    const rawId = (typeof item.id === 'string' && item.id.trim()) ? item.id.trim() : '';
+    if (rawId && seenIds.has(rawId)) continue;
+    const normalized = buildMigratedEnvelope(cleanRecipient, item, idx);
+    if (seenIds.has(normalized.id)) continue;
+    seenIds.add(normalized.id);
+    merged.push(normalized);
+  }
+
+  merged.sort((a, b) => {
+    const tsA = Number.isInteger(a.epochMs) ? a.epochMs : (Date.parse(a.timestamp) || 0);
+    const tsB = Number.isInteger(b.epochMs) ? b.epochMs : (Date.parse(b.timestamp) || 0);
+    if (tsA !== tsB) return resolvedOrder === 'desc' ? (tsB - tsA) : (tsA - tsB);
+    const idA = String(a.id || '');
+    const idB = String(b.id || '');
+    return resolvedOrder === 'desc' ? idB.localeCompare(idA) : idA.localeCompare(idB);
+  });
+
+  return limit !== null ? merged.slice(0, limit) : merged;
 }
 
 /**
@@ -1075,7 +1320,7 @@ function pruneExpiredInbox(inboxDir, dlqDir = null) {
   }
 
   if (changed) {
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
   }
 
   return { active, pruned };
@@ -1659,7 +1904,7 @@ async function compactMailboxes(options = {}) {
               try {
                 await assertNoSymlinkPath(fullDir, meshDir);
                 await retryNtfsOperation(() => fs.promises.rmdir(fullDir));
-                inboxDirCache.delete(fullDir);
+                invalidateInboxCache(fullDir);
                 report.prunedEmptyMailboxes.push(entryName);
               } catch {}
             }
@@ -2003,9 +2248,24 @@ function readInboxSync(recipient, options = {}) {
   const cleanRecipient = validateAgentName(recipient);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const inboxDir = path.join(meshDir, 'inbox', cleanRecipient);
+  const legacyFile = getInboxFile(cleanRecipient, meshDir);
   const envelopes = [];
   const limit = (options && typeof options.limit === 'number') ? options.limit : null;
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? 'desc' : 'asc');
+
+  if (fs.existsSync(legacyFile)) {
+    try {
+      const migTimeout = (options && typeof options.migrationLockTimeoutMs === 'number')
+        ? options.migrationLockTimeoutMs
+        : 500;
+      migrateLegacyMailboxSync(cleanRecipient, { meshDir, timeoutMs: migTimeout });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
+  const legacyStillExists = fs.existsSync(legacyFile);
+  const effectiveDiscreteLimit = legacyStillExists ? null : limit;
 
   if (fs.existsSync(inboxDir)) {
     assertNoSymlinkPathSync(inboxDir, meshDir);
@@ -2017,11 +2277,11 @@ function readInboxSync(recipient, options = {}) {
       if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
         if (dirCached.allLoaded) {
           const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
-          const sliced = limit !== null ? list.slice(0, limit) : list;
+          const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
           envelopes.push(...sliced.map(cloneEnvelope));
           cacheHandled = true;
-        } else if (dirCached.limit !== null && limit !== null && dirCached.limit >= limit && dirCached.order === resolvedOrder) {
-          envelopes.push(...dirCached.envelopes.slice(0, limit).map(cloneEnvelope));
+        } else if (dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
+          envelopes.push(...dirCached.envelopes.slice(0, effectiveDiscreteLimit).map(cloneEnvelope));
           cacheHandled = true;
         }
       }
@@ -2045,13 +2305,13 @@ function readInboxSync(recipient, options = {}) {
         });
 
         const messageFiles = parsedFiles.map(p => p.file);
-        const allLoaded = limit === null || messageFiles.length <= limit;
+        const allLoaded = effectiveDiscreteLimit === null || messageFiles.length <= effectiveDiscreteLimit;
         let targetFiles = messageFiles;
 
         if (!allLoaded) {
           targetFiles = resolvedOrder === 'desc'
-            ? messageFiles.slice(-limit)
-            : messageFiles.slice(0, limit);
+            ? messageFiles.slice(-effectiveDiscreteLimit)
+            : messageFiles.slice(0, effectiveDiscreteLimit);
         }
 
         const loadedEnvelopes = [];
@@ -2086,7 +2346,7 @@ function readInboxSync(recipient, options = {}) {
             allDesc
           });
           const list = resolvedOrder === 'desc' ? allDesc : allAsc;
-          const sliced = limit !== null ? list.slice(0, limit) : list;
+          const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
           envelopes.push(...sliced.map(cloneEnvelope));
         } else {
           if (resolvedOrder === 'desc') {
@@ -2095,7 +2355,7 @@ function readInboxSync(recipient, options = {}) {
           inboxDirCache.set(inboxDir, {
             mtimeMs: dirStat.mtimeMs,
             allLoaded: false,
-            limit,
+            limit: effectiveDiscreteLimit,
             order: resolvedOrder,
             envelopes: loadedEnvelopes
           });
@@ -2107,19 +2367,11 @@ function readInboxSync(recipient, options = {}) {
       }
   }
 
-  // If no discrete messages found, check legacy file (mesh/<recipient>.json)
-  if (envelopes.length === 0) {
-    const legacyFile = getInboxFile(cleanRecipient, meshDir);
-    if (fs.existsSync(legacyFile)) {
-      try {
-        const content = safeReadFileSync(legacyFile, 'utf8', { baseDir: meshDir });
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) {
-          return limit !== null ? parsed.slice(0, limit) : parsed;
-        }
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
-      }
+  // Fallback non-destructive read-merge if legacy file still exists (e.g., lock contention or read-only FS)
+  if (legacyStillExists) {
+    const legacyItems = readLegacyMailboxArraySync(legacyFile, meshDir);
+    if (legacyItems && legacyItems.length > 0) {
+      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit);
     }
   }
 
@@ -2543,9 +2795,36 @@ async function readInboxAsync(recipient, options = {}) {
   const cleanRecipient = validateAgentName(recipient);
   const meshDir = (options && options.meshDir) || getMeshDir();
   const inboxDir = path.join(meshDir, "inbox", cleanRecipient);
+  const legacyFile = getInboxFile(cleanRecipient, meshDir);
   const envelopes = [];
   const limit = (options && typeof options.limit === "number") ? options.limit : null;
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? "desc" : "asc");
+
+  let hasLegacyBefore = false;
+  try {
+    await fs.promises.access(legacyFile);
+    hasLegacyBefore = true;
+  } catch {}
+  if (hasLegacyBefore) {
+    try {
+      const migTimeout = (options && typeof options.migrationLockTimeoutMs === 'number')
+        ? options.migrationLockTimeoutMs
+        : 1500;
+      await migrateLegacyMailboxAsync(cleanRecipient, { meshDir, timeoutMs: migTimeout });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
+  let legacyStillExists = false;
+  if (hasLegacyBefore) {
+    try {
+      await fs.promises.access(legacyFile);
+      legacyStillExists = true;
+    } catch {}
+  }
+  const effectiveDiscreteLimit = legacyStillExists ? null : limit;
+
   try {
     await assertNoSymlinkPath(inboxDir, meshDir);
     const dirStat = await fs.promises.lstat(inboxDir);
@@ -2558,11 +2837,11 @@ async function readInboxAsync(recipient, options = {}) {
     if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
       if (dirCached.allLoaded) {
         const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
-        const sliced = limit !== null ? list.slice(0, limit) : list;
+        const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
         envelopes.push(...sliced.map(cloneEnvelope));
         cacheHandled = true;
-      } else if (dirCached.limit !== null && limit !== null && dirCached.limit >= limit && dirCached.order === resolvedOrder) {
-        envelopes.push(...dirCached.envelopes.slice(0, limit).map(cloneEnvelope));
+      } else if (dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
+        envelopes.push(...dirCached.envelopes.slice(0, effectiveDiscreteLimit).map(cloneEnvelope));
         cacheHandled = true;
       }
     }
@@ -2586,13 +2865,13 @@ async function readInboxAsync(recipient, options = {}) {
       });
 
       const messageFiles = parsedFiles.map((p) => p.file);
-      const allLoaded = limit === null || messageFiles.length <= limit;
+      const allLoaded = effectiveDiscreteLimit === null || messageFiles.length <= effectiveDiscreteLimit;
       let targetFiles = messageFiles;
 
       if (!allLoaded) {
         targetFiles = resolvedOrder === 'desc'
-          ? messageFiles.slice(-limit)
-          : messageFiles.slice(0, limit);
+          ? messageFiles.slice(-effectiveDiscreteLimit)
+          : messageFiles.slice(0, effectiveDiscreteLimit);
       }
 
       const READ_INBOX_CONCURRENCY = 16;
@@ -2660,7 +2939,7 @@ async function readInboxAsync(recipient, options = {}) {
           allDesc
         });
         const list = resolvedOrder === 'desc' ? allDesc : allAsc;
-        const sliced = limit !== null ? list.slice(0, limit) : list;
+        const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
         envelopes.push(...sliced.map(cloneEnvelope));
       } else {
         if (resolvedOrder === 'desc') {
@@ -2669,7 +2948,7 @@ async function readInboxAsync(recipient, options = {}) {
         inboxDirCache.set(inboxDir, {
           mtimeMs: dirStat.mtimeMs,
           allLoaded: false,
-          limit,
+          limit: effectiveDiscreteLimit,
           order: resolvedOrder,
           envelopes: loadedEnvelopes
         });
@@ -2680,16 +2959,11 @@ async function readInboxAsync(recipient, options = {}) {
     if (err instanceof SecurityError) throw err;
   }
 
-  if (envelopes.length === 0) {
-    const legacyFile = getInboxFile(cleanRecipient, meshDir);
-    try {
-      const content = await safeReadFile(legacyFile, 'utf8', { baseDir: meshDir });
-      const parsed = JSON.parse(content);
-      if (Array.isArray(parsed)) {
-        return limit !== null ? parsed.slice(0, limit) : parsed;
-      }
-    } catch (err) {
-      if (err instanceof SecurityError) throw err;
+  // Fallback non-destructive read-merge if legacy file still exists (e.g., lock contention or read-only FS)
+  if (legacyStillExists) {
+    const legacyItems = await readLegacyMailboxArrayAsync(legacyFile, meshDir);
+    if (legacyItems && legacyItems.length > 0) {
+      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit);
     }
   }
 
@@ -3481,16 +3755,16 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
       checking = true;
       try {
         if (forceInvalidate) {
-          inboxDirCache.delete(inboxDir);
+          invalidateInboxCache(inboxDir);
         } else {
           try {
             const st = await fs.promises.stat(inboxDir);
             if (st.mtimeMs !== lastMtimeMs) {
               lastMtimeMs = st.mtimeMs;
-              inboxDirCache.delete(inboxDir);
+              invalidateInboxCache(inboxDir);
             }
           } catch {
-            inboxDirCache.delete(inboxDir);
+            invalidateInboxCache(inboxDir);
           }
         }
 
@@ -3584,7 +3858,7 @@ function clearInboxSync(agentName, options = {}) {
       }
     }, { meshDir });
 
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
 
     return count;
   }, { meshDir });
@@ -3673,15 +3947,25 @@ async function clearInbox(agentName, options = {}) {
       } catch {}
     }, { meshDir });
 
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
 
     return count;
   }, { meshDir });
 }
 
 /**
- * Lists all active mailboxes and message counts
- * @returns {Promise<Array<{ name: string, total: number, unread: number }>>}
+ * Lists all active mailboxes and message counts.
+ * Supports lightweight listing modes:
+ * - 'names': directory names under inbox/ and legacy root .json filenames (zero envelope reads)
+ * - 'totals': counts ENVELOPE_FILENAME_REGEX files per mailbox without JSON parsing
+ * - 'full' (default): returns { name, total, unread } backed by bounded mailboxSummaryCache
+ *
+ * @param {object} [options]
+ * @param {'names'|'totals'|'full'} [options.mode='full']
+ * @param {boolean} [options.excludeEphemeral=false]
+ * @param {string} [options.meshDir]
+ * @param {number} [options.migrationLockTimeoutMs]
+ * @returns {Promise<Array<{ name: string, total?: number, unread?: number }>>}
  */
 const EPHEMERAL_MAILBOX_REGEX = /^(?:(?:test|worker|stress|wake|ephem|fuzz|dry[-_]agent|tmp|agent|alpha|architect|beta|coordinator|reviewer|challenger|auditor|discrete|tui[-_]churn|target_agent|locktest|a2a[-_]http|cron|benchmark|subagent|batch|brand|ended|epipe|burst|chrono|adv|sse|resilience|interrupt|mtime|locked|fallback|merge|offline|online|simulated|tester|explorer|executor|subworker|unit|recursion|crash|mimo|external_daemon|orchestrator|peer|task[-_]unit)[_-])|^(?:test|worker|fuzz|ephem|tester|\d+)$|[_-]\d{8,}$|[_-][0-9a-f]{5,}$/i;
 
@@ -3691,60 +3975,281 @@ function isEphemeralMailboxName(name) {
 
 async function listActiveMailboxes(options = {}) {
   const excludeEphemeral = Boolean(options && options.excludeEphemeral);
+  const rawMode = options && options.mode;
+  const mode = (rawMode === 'names' || rawMode === 'totals' || rawMode === 'full') ? rawMode : 'full';
   const meshDir = (options && options.meshDir) || getMeshDir();
   const inboxBase = path.join(meshDir, 'inbox');
   const mailboxes = [];
   const seen = new Set();
 
+  // Mode 'names': read only directory names under inbox/ and legacy root .json filenames (zero envelope reads)
+  if (mode === 'names') {
+    if (fs.existsSync(inboxBase)) {
+      await assertNoSymlinkPath(inboxBase, meshDir);
+      try {
+        const entries = await fs.promises.readdir(inboxBase, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isSymbolicLink()) {
+            throw new SecurityError(`Symlink rejected in mesh path: "${path.join(inboxBase, entry.name)}"`);
+          }
+          if (!entry.isDirectory()) continue;
+          if (excludeEphemeral && isEphemeralMailboxName(entry.name)) continue;
+          mailboxes.push({ name: entry.name });
+          seen.add(entry.name);
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+
+    if (fs.existsSync(meshDir)) {
+      try {
+        const rootEntries = await fs.promises.readdir(meshDir, { withFileTypes: true });
+        for (const entry of rootEntries) {
+          const rf = entry.name;
+          if (!rf.endsWith('.json') || rf === 'dlq.json' || rf === 'daemon.pid') continue;
+          if (entry.isSymbolicLink()) {
+            throw new SecurityError(`Symlink rejected in mesh path: "${path.join(meshDir, rf)}"`);
+          }
+          const name = rf.slice(0, -5);
+          if (excludeEphemeral && isEphemeralMailboxName(name)) continue;
+          if (!seen.has(name)) {
+            mailboxes.push({ name });
+            seen.add(name);
+          }
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+
+    return mailboxes;
+  }
+
+  // Modes 'totals' and 'full': migrate any legacy root .json mailboxes on access (with fallback merge if migration fails)
+  const remainingLegacyFiles = new Map();
+  if (fs.existsSync(meshDir)) {
+    try {
+      const rootEntries = await fs.promises.readdir(meshDir, { withFileTypes: true });
+      const migTimeout = (options && typeof options.migrationLockTimeoutMs === 'number')
+        ? options.migrationLockTimeoutMs
+        : 1500;
+      for (const entry of rootEntries) {
+        const rf = entry.name;
+        if (!rf.endsWith('.json') || rf === 'dlq.json' || rf === 'daemon.pid') continue;
+        const legacyPath = path.join(meshDir, rf);
+        if (entry.isSymbolicLink()) {
+          throw new SecurityError(`Symlink rejected in mesh path: "${legacyPath}"`);
+        }
+        const name = rf.slice(0, -5);
+        if (excludeEphemeral && isEphemeralMailboxName(name)) continue;
+
+        if (SAFE_IDENTIFIER_REGEX.test(name) && !DOS_DEVICE_REGEX.test(name)) {
+          try {
+            await migrateLegacyMailboxAsync(name, { meshDir, timeoutMs: migTimeout });
+          } catch (migErr) {
+            if (migErr instanceof SecurityError) throw migErr;
+          }
+        }
+
+        // Check if legacy file still exists (fallback read-merge needed)
+        try {
+          await fs.promises.access(legacyPath);
+          remainingLegacyFiles.set(name, legacyPath);
+        } catch {}
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
+  // Scan discrete inbox/<agent>/ directories
   if (fs.existsSync(inboxBase)) {
+    await assertNoSymlinkPath(inboxBase, meshDir);
     try {
       const entries = await fs.promises.readdir(inboxBase, { withFileTypes: true });
-      const dirEntries = entries.filter((entry) => {
-        if (!entry.isDirectory()) return false;
-        if (excludeEphemeral && isEphemeralMailboxName(entry.name)) return false;
-        return true;
-      });
+      const dirEntries = [];
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) {
+          throw new SecurityError(`Symlink rejected in mesh path: "${path.join(inboxBase, entry.name)}"`);
+        }
+        if (!entry.isDirectory()) continue;
+        if (excludeEphemeral && isEphemeralMailboxName(entry.name)) continue;
+        dirEntries.push(entry);
+      }
 
       const BATCH_SIZE = 48;
+      const LIST_ENVELOPE_CONCURRENCY = 16;
+
       for (let i = 0; i < dirEntries.length; i += BATCH_SIZE) {
         const batch = dirEntries.slice(i, i + BATCH_SIZE);
         const batchResults = await Promise.all(
           batch.map(async (entry) => {
             try {
               const inboxDir = path.join(inboxBase, entry.name);
+              const resolvedInboxDir = path.resolve(inboxDir);
               await assertNoSymlinkPath(inboxDir, meshDir);
-              const files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
-              let msgCount = 0;
-              let unreadCount = 0;
-              for (const f of files) {
-                if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
-                const fullPath = path.join(inboxDir, f);
-                try {
-                  await assertNoSymlinkPath(fullPath, meshDir);
-                  const fileStat = await fs.promises.lstat(fullPath);
-                  msgCount++;
-                  const cached = fileEnvelopeCache.get(fullPath);
-                  if (cached && cached.mtimeMs === fileStat.mtimeMs) {
-                    const env = cached.envelope;
-                    const isRead = Boolean(env && (env.read === true || (env.metadata && env.metadata.read === true)));
-                    if (!isRead) unreadCount++;
-                  } else {
-                    const content = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
-                    const parsed = JSON.parse(content);
-                    const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
-                    fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
-                    if (!env.read) unreadCount++;
+              const hasFallbackLegacy = remainingLegacyFiles.has(entry.name);
+
+              if (mode === 'totals') {
+                const fileEntries = await retryNtfsOperation(() => fs.promises.readdir(inboxDir, { withFileTypes: true }));
+                let msgCount = 0;
+                const discreteIds = hasFallbackLegacy ? new Set() : null;
+                for (const fe of fileEntries) {
+                  if (!ENVELOPE_FILENAME_REGEX.test(fe.name)) continue;
+                  if (fe.isSymbolicLink()) {
+                    throw new SecurityError(`Symlink rejected in mesh path: "${path.join(inboxDir, fe.name)}"`);
                   }
-                } catch (fileErr) {
-                  if (fileErr instanceof SecurityError) throw fileErr;
-                  if (!fileErr || fileErr.code !== 'ENOENT') {
-                    // File exists but could not be parsed; count conservatively as unread if already counted
-                    unreadCount++;
+                  msgCount++;
+                  if (discreteIds) {
+                    const sepIdx = fe.name.indexOf('_');
+                    if (sepIdx > 0) discreteIds.add(fe.name.slice(sepIdx + 1, -5));
                   }
                 }
+                if (hasFallbackLegacy) {
+                  const legacyItems = await readLegacyMailboxArrayAsync(remainingLegacyFiles.get(entry.name), meshDir);
+                  if (legacyItems) {
+                    for (let idx = 0; idx < legacyItems.length; idx++) {
+                      const item = legacyItems[idx];
+                      if (!item || typeof item !== 'object') continue;
+                      const env = buildMigratedEnvelope(entry.name, item, idx);
+                      if (!discreteIds.has(env.id)) {
+                        discreteIds.add(env.id);
+                        msgCount++;
+                      }
+                    }
+                  }
+                  remainingLegacyFiles.delete(entry.name);
+                }
+                return { name: entry.name, total: msgCount };
               }
+
+              // mode === 'full'
+              const dirStat = await fs.promises.lstat(inboxDir);
+              if (dirStat.isSymbolicLink()) {
+                throw new SecurityError(`Symlink rejected in mesh path: "${inboxDir}"`);
+              }
+
+              if (!hasFallbackLegacy) {
+                const cachedSummary = mailboxSummaryCache.get(resolvedInboxDir);
+                if (cachedSummary && cachedSummary.mtimeMs === dirStat.mtimeMs) {
+                  return {
+                    name: entry.name,
+                    total: cachedSummary.total,
+                    unread: cachedSummary.unread
+                  };
+                }
+              }
+
+              const fileEntries = await retryNtfsOperation(() => fs.promises.readdir(inboxDir, { withFileTypes: true }));
+              const envelopeFiles = [];
+              const discreteIds = hasFallbackLegacy ? new Set() : null;
+              for (const fe of fileEntries) {
+                if (!ENVELOPE_FILENAME_REGEX.test(fe.name)) continue;
+                if (fe.isSymbolicLink()) {
+                  throw new SecurityError(`Symlink rejected in mesh path: "${path.join(inboxDir, fe.name)}"`);
+                }
+                envelopeFiles.push(fe.name);
+                if (discreteIds) {
+                  const sepIdx = fe.name.indexOf('_');
+                  if (sepIdx > 0) discreteIds.add(fe.name.slice(sepIdx + 1, -5));
+                }
+              }
+
+              let msgCount = 0;
+              let unreadCount = 0;
+              let nextIdx = 0;
+              let securityError = null;
+              const workerCount = Math.min(LIST_ENVELOPE_CONCURRENCY, envelopeFiles.length);
+
+              const scanWorker = async () => {
+                while (nextIdx < envelopeFiles.length && !securityError) {
+                  const idx = nextIdx++;
+                  const f = envelopeFiles[idx];
+                  const fullPath = path.join(inboxDir, f);
+                  try {
+                    // Reuse hot fileEnvelopeCache entry if present without evicting or inserting new entries
+                    if (fileEnvelopeCache.has(fullPath)) {
+                      const fileStat = await fs.promises.lstat(fullPath);
+                      if (fileStat.isSymbolicLink()) {
+                        throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
+                      }
+                      const cached = fileEnvelopeCache.get(fullPath);
+                      if (cached && cached.mtimeMs === fileStat.mtimeMs) {
+                        msgCount++;
+                        const env = cached.envelope;
+                        const isRead = Boolean(env && (env.read === true || (env.metadata && env.metadata.read === true)));
+                        if (!isRead) unreadCount++;
+                        continue;
+                      }
+                    }
+
+                    // Bulk scan read: O_NOFOLLOW via safeReadFile with skipParentWalk (inboxDir validated once)
+                    // Do NOT write to fileEnvelopeCache to avoid LRU thrashing on >5000 envelopes.
+                    const content = await retryNtfsOperation(() =>
+                      safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
+                    );
+                    msgCount++;
+                    try {
+                      const parsed = JSON.parse(content);
+                      const isRead = Boolean(parsed && (parsed.read === true || (parsed.metadata && parsed.metadata.read === true)));
+                      if (!isRead) unreadCount++;
+                    } catch {
+                      // File exists but could not be parsed; count conservatively as unread
+                      unreadCount++;
+                    }
+                  } catch (fileErr) {
+                    if (fileErr instanceof SecurityError) {
+                      securityError = fileErr;
+                      return;
+                    }
+                    if (!fileErr || fileErr.code !== 'ENOENT') {
+                      msgCount++;
+                      unreadCount++;
+                    }
+                  }
+                }
+              };
+
+              if (workerCount > 0) {
+                const workers = [];
+                for (let w = 0; w < workerCount; w++) {
+                  workers.push(scanWorker());
+                }
+                await Promise.all(workers);
+              }
+
+              if (securityError) {
+                throw securityError;
+              }
+
+              if (hasFallbackLegacy) {
+                const legacyItems = await readLegacyMailboxArrayAsync(remainingLegacyFiles.get(entry.name), meshDir);
+                if (legacyItems) {
+                  for (let idx = 0; idx < legacyItems.length; idx++) {
+                    const item = legacyItems[idx];
+                    if (!item || typeof item !== 'object') continue;
+                    const env = buildMigratedEnvelope(entry.name, item, idx);
+                    if (!discreteIds.has(env.id)) {
+                      discreteIds.add(env.id);
+                      msgCount++;
+                      const isRead = Boolean(env.read === true || (env.metadata && env.metadata.read === true));
+                      if (!isRead) unreadCount++;
+                    }
+                  }
+                }
+                remainingLegacyFiles.delete(entry.name);
+              } else {
+                mailboxSummaryCache.set(resolvedInboxDir, {
+                  mtimeMs: dirStat.mtimeMs,
+                  total: msgCount,
+                  unread: unreadCount
+                });
+              }
+
               return { name: entry.name, total: msgCount, unread: unreadCount };
-            } catch {
+            } catch (err) {
+              if (err instanceof SecurityError) throw err;
               return null;
             }
           })
@@ -3756,31 +4261,27 @@ async function listActiveMailboxes(options = {}) {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
-  // Also check legacy mesh/*.json files
-  if (fs.existsSync(meshDir)) {
+  // Handle any remaining legacy mesh/*.json files without a discrete directory
+  for (const [name, legacyPath] of remainingLegacyFiles.entries()) {
+    if (seen.has(name)) continue;
     try {
-      const rootFiles = await fs.promises.readdir(meshDir);
-      for (const rf of rootFiles) {
-        if (rf.endsWith('.json') && rf !== 'dlq.json' && rf !== 'daemon.pid') {
-          const name = rf.replace('.json', '');
-          if (excludeEphemeral && isEphemeralMailboxName(name)) continue;
-          if (!seen.has(name)) {
-            try {
-              const content = JSON.parse(await fs.promises.readFile(path.join(meshDir, rf), 'utf8'));
-              mailboxes.push({
-                name,
-                total: Array.isArray(content) ? content.length : 1,
-                unread: Array.isArray(content) ? content.filter(m => !m.read).length : 0
-              });
-              seen.add(name);
-            } catch {}
-          }
-        }
+      const content = JSON.parse(await safeReadFile(legacyPath, 'utf8', { baseDir: meshDir }));
+      const total = Array.isArray(content) ? content.length : 1;
+      if (mode === 'totals') {
+        mailboxes.push({ name, total });
+      } else {
+        const unread = Array.isArray(content) ? content.filter(m => m && !m.read).length : 0;
+        mailboxes.push({ name, total, unread });
       }
-    } catch {}
+      seen.add(name);
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
   return mailboxes;
@@ -4107,41 +4608,130 @@ function writeInbox(agentName, messages) {
     assertNoSymlinkPathSync(target, meshDir);
     atomicWriteFileSync(target, JSON.stringify(messages, null, 2), { baseDir: meshDir });
     const inboxDir = path.join(meshDir, 'inbox', clean);
-    inboxDirCache.delete(inboxDir);
+    invalidateInboxCache(inboxDir);
   }, { meshDir });
 }
 
-function checkAndMarkRead(agentName) {
+function checkAndMarkRead(agentName, options = {}) {
   const clean = sanitizeName(agentName);
-  const meshDir = getMeshDir();
-  const file = getInboxFile(clean, meshDir);
-  assertNoSymlinkPathSync(file, meshDir);
-  if (!fs.existsSync(file)) return [];
-  const lockKey = getLegacyInboxLockKey(agentName);
-  return withLockSync(lockKey, () => {
-    assertNoSymlinkPathSync(file, meshDir);
-    if (!fs.existsSync(file)) return [];
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const markedMessages = [];
+  const seenIds = new Set();
+  const nowIso = new Date().toISOString();
+
+  // 1. Mark unread discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
+  if (SAFE_IDENTIFIER_REGEX.test(clean) && !DOS_DEVICE_REGEX.test(clean)) {
+    const inboxDir = path.join(meshDir, 'inbox', clean);
+    assertNoSymlinkPathSync(inboxDir, meshDir);
+    let inboxDirExists = false;
     try {
-      const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
-      const list = JSON.parse(raw);
-      if (!Array.isArray(list)) return [];
-      const unread = list.filter(m => m && !m.read);
-      if (unread.length > 0) {
-        const nowIso = new Date().toISOString();
-        list.forEach(m => {
-          if (m && !m.read) {
-            m.read = true;
-            if (!m.readAt) m.readAt = nowIso;
-          }
-        });
-        atomicWriteFileSync(file, JSON.stringify(list, null, 2), { baseDir: meshDir });
-      }
-      return unread;
+      const dirStat = fs.lstatSync(inboxDir);
+      inboxDirExists = dirStat.isDirectory();
     } catch (err) {
       if (err instanceof SecurityError) throw err;
-      return [];
     }
-  }, { meshDir });
+
+    if (inboxDirExists) {
+      const discreteMarked = withLockSync(clean, () => {
+        assertNoSymlinkPathSync(inboxDir, meshDir);
+        let files;
+        try {
+          files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir));
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+          return [];
+        }
+
+        const parsedFiles = [];
+        for (const f of files) {
+          if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+          const sepIdx = f.indexOf('_');
+          parsedFiles.push({
+            file: f,
+            ts: parseInt(f.slice(0, sepIdx), 10) || 0,
+            idPart: f.slice(sepIdx + 1, -5)
+          });
+        }
+
+        parsedFiles.sort((a, b) => {
+          if (a.ts !== b.ts) return a.ts - b.ts;
+          return a.idPart.localeCompare(b.idPart);
+        });
+
+        const updatedList = [];
+        for (const item of parsedFiles) {
+          const fullPath = path.join(inboxDir, item.file);
+          try {
+            assertNoSymlinkPathSync(fullPath, meshDir);
+            const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') continue;
+            const alreadyRead = parsed.read === true || (parsed.metadata && parsed.metadata.read === true);
+            if (alreadyRead) continue;
+
+            const updated = {
+              ...parsed,
+              read: true,
+              readAt: parsed.readAt || nowIso
+            };
+            if (updated.metadata && typeof updated.metadata === 'object' && !Array.isArray(updated.metadata)) {
+              updated.metadata = { ...updated.metadata, read: true };
+            }
+
+            atomicWriteFileSync(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
+            invalidateInboxCache(inboxDir, fullPath);
+            updatedList.push(updated);
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
+        }
+        return updatedList;
+      }, { meshDir });
+
+      for (const msg of discreteMarked) {
+        if (msg && msg.id) seenIds.add(String(msg.id));
+        markedMessages.push(msg);
+      }
+    }
+  }
+
+  // 2. Preserve legacy monolithic <meshDir>/<agent>.json support
+  const file = getInboxFile(clean, meshDir);
+  assertNoSymlinkPathSync(file, meshDir);
+  if (fs.existsSync(file)) {
+    const lockKey = getLegacyInboxLockKey(agentName);
+    const legacyUnread = withLockSync(lockKey, () => {
+      assertNoSymlinkPathSync(file, meshDir);
+      if (!fs.existsSync(file)) return [];
+      try {
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list)) return [];
+        const unread = list.filter(m => m && !m.read);
+        if (unread.length > 0) {
+          list.forEach(m => {
+            if (m && !m.read) {
+              m.read = true;
+              if (!m.readAt) m.readAt = nowIso;
+            }
+          });
+          atomicWriteFileSync(file, JSON.stringify(list, null, 2), { baseDir: meshDir });
+        }
+        return unread;
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        return [];
+      }
+    }, { meshDir });
+
+    for (const msg of legacyUnread) {
+      if (msg && msg.id && seenIds.has(String(msg.id))) continue;
+      if (msg && msg.id) seenIds.add(String(msg.id));
+      markedMessages.push(msg);
+    }
+  }
+
+  return markedMessages;
 }
 
 async function checkAndMarkReadAsync(agentName, options = {}) {
@@ -4750,7 +5340,7 @@ const DEFAULT_BROADCAST_CONCURRENCY = 16;
 async function broadcastToAgents(from, targets, message, customDispatcher, options = {}) {
   let targetList = [];
   if (targets === 'all') {
-    const mailboxes = await listActiveMailboxes();
+    const mailboxes = await listActiveMailboxes({ mode: 'names' });
     targetList = mailboxes.map(m => m.name);
   } else if (typeof targets === 'string') {
     targetList = targets.split(',').map(t => t.trim()).filter(Boolean);
