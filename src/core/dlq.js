@@ -34,6 +34,8 @@ const {
   safeMkdirSync,
   safeReadFile,
   safeReadFileSync,
+  safeUnlink,
+  safeUnlinkSync,
   DIR_MODE,
   SecurityError
 } = require('./mesh');
@@ -153,14 +155,35 @@ function getPoisonDir() {
   return path.join(getDlqDir(), 'poison');
 }
 
+function isPathInsideOrEqualLocal(targetPath, baseDir) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const baseWithSep = resolvedBase.endsWith(path.sep) ? resolvedBase : resolvedBase + path.sep;
+  if (process.platform === 'win32') {
+    const normBase = resolvedBase.toLowerCase();
+    const normBaseSep = baseWithSep.toLowerCase();
+    const normTarget = resolvedTarget.toLowerCase();
+    return normTarget === normBase || normTarget.startsWith(normBaseSep);
+  }
+  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(baseWithSep);
+}
+
+function getDlqBaseDir(dlqDir, meshDir = getMeshDir()) {
+  return isPathInsideOrEqualLocal(dlqDir, meshDir) ? meshDir : dlqDir;
+}
+
+function getDlqFileBaseDir(dlqFile, meshDir = getMeshDir()) {
+  return isPathInsideOrEqualLocal(dlqFile, meshDir) ? meshDir : null;
+}
+
 function ensureDlqDir() {
+  const meshDir = getMeshDir();
   const dir = getDlqDir();
-  if (!fs.existsSync(dir)) {
-    try {
-      safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
-    } catch (err) {
-      if (err instanceof SecurityError) throw err;
-    }
+  const baseDir = getDlqBaseDir(dir, meshDir);
+  try {
+    safeMkdirSync(dir, { recursive: true, mode: DIR_MODE, baseDir });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
   }
   return dir;
 }
@@ -227,8 +250,10 @@ function migrateLegacyDlqSync() {
  * @returns {Array<object>}
  */
 function getDlq() {
+  const meshDir = getMeshDir();
   const dlqDir = ensureDlqDir();
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
   const items = [];
   const seenIds = new Set();
 
@@ -244,14 +269,19 @@ function getDlq() {
           items.push(parsed);
           seenIds.add(String(parsed.id));
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   // 2. Check legacy monolithic file for any un-migrated items
+  assertNoSymlinkPathSync(dlqFile, dlqFileBase);
   if (fs.existsSync(dlqFile)) {
     try {
-      const content = safeReadFileSync(dlqFile, 'utf8');
+      const content = safeReadFileSync(dlqFile, 'utf8', { baseDir: dlqFileBase });
       const legacy = JSON.parse(content);
       if (Array.isArray(legacy)) {
         for (const item of legacy) {
@@ -261,7 +291,9 @@ function getDlq() {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
 
   // Sort chronologically
@@ -281,12 +313,14 @@ function getDlq() {
 async function getDlqAsync() {
   const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
   const items = [];
   const seenIds = new Set();
 
   try {
-    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: dlqBaseDir });
     const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
     for (const f of files) {
       if (!f.endsWith('.json') || f.startsWith('.tmp')) continue;
@@ -297,12 +331,16 @@ async function getDlqAsync() {
           items.push(parsed);
           seenIds.add(String(parsed.id));
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   try {
-    const content = await safeReadFile(dlqFile, 'utf8', { baseDir: meshDir });
+    const content = await safeReadFile(dlqFile, 'utf8', { baseDir: dlqFileBase });
     const legacy = JSON.parse(content);
     if (Array.isArray(legacy)) {
       for (const item of legacy) {
@@ -312,7 +350,9 @@ async function getDlqAsync() {
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   items.sort((a, b) => {
     const tA = new Date(a.enqueuedAt || 0).getTime();
@@ -361,21 +401,37 @@ function enqueueDlq(msgObj, failureReason) {
  * Clears all dead-letter messages under directory CAS lock
  */
 function clearDlq() {
+  const meshDir = getMeshDir();
   const dlqDir = ensureDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
   withDlqLockSync(() => {
+    assertNoSymlinkPathSync(dlqDir, dlqBaseDir);
     try {
       const files = retryNtfsOperationSync(() => fs.readdirSync(dlqDir));
       for (const f of files) {
         if (f.endsWith('.json') || f.startsWith('.tmp')) {
+          const target = path.join(dlqDir, f);
           try {
-            retryNtfsOperationSync(() => fs.unlinkSync(path.join(dlqDir, f)));
-          } catch {}
+            assertNoSymlinkPathSync(target, dlqDir);
+            const st = fs.lstatSync(target);
+            if (st.isSymbolicLink()) {
+              throw new SecurityError(`Symlink rejected during DLQ clear: "${target}"`);
+            }
+            if (!st.isFile()) continue;
+            retryNtfsOperationSync(() => safeUnlinkSync(target, { baseDir: dlqDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
 
     // Clear legacy monolithic file if present
+    assertNoSymlinkPathSync(dlqFile, dlqFileBase);
     if (fs.existsSync(dlqFile)) {
       safeWriteJson(dlqFile, []);
     }
@@ -388,25 +444,42 @@ function clearDlq() {
 async function clearDlqAsync() {
   const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
-  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }).catch(() => {});
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
+  await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: dlqBaseDir });
 
   await withDlqLockAsync(async () => {
+    await assertNoSymlinkPath(dlqDir, dlqBaseDir);
     try {
       const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
       for (const f of files) {
         if (f.endsWith('.json') || f.startsWith('.tmp')) {
+          const target = path.join(dlqDir, f);
           try {
-            await retryNtfsOperation(() => fs.promises.unlink(path.join(dlqDir, f)));
-          } catch {}
+            await assertNoSymlinkPath(target, dlqDir);
+            const st = await fs.promises.lstat(target);
+            if (st.isSymbolicLink()) {
+              throw new SecurityError(`Symlink rejected during DLQ clear: "${target}"`);
+            }
+            if (!st.isFile()) continue;
+            await retryNtfsOperation(() => safeUnlink(target, { baseDir: dlqDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
 
+    await assertNoSymlinkPath(dlqFile, dlqFileBase);
     try {
       await fs.promises.access(dlqFile);
-      await atomicWriteFile(dlqFile, JSON.stringify([], null, 2));
-    } catch {}
+      await atomicWriteFile(dlqFile, JSON.stringify([], null, 2), { baseDir: dlqFileBase });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   });
 }
 
@@ -417,9 +490,13 @@ async function clearDlqAsync() {
  */
 function getDlqMessage(id) {
   if (!id) return null;
+  const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
+  assertNoSymlinkPathSync(dlqDir, dlqBaseDir);
   const safeId = validateAgentName(String(id));
   const file = resolveSafePath(dlqDir, `${safeId}.json`);
+  assertNoSymlinkPathSync(file, dlqDir);
   if (fs.existsSync(file)) {
     try {
       return JSON.parse(safeReadFileSync(file, 'utf8', { baseDir: dlqDir }));
@@ -448,9 +525,11 @@ function getDlqMessage(id) {
   }
   // Check monolithic fallback
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
+  assertNoSymlinkPathSync(dlqFile, dlqFileBase);
   if (fs.existsSync(dlqFile)) {
     try {
-      const legacy = JSON.parse(safeReadFileSync(dlqFile, 'utf8'));
+      const legacy = JSON.parse(safeReadFileSync(dlqFile, 'utf8', { baseDir: dlqFileBase }));
       if (Array.isArray(legacy)) {
         return legacy.find(m => String(m.id) === String(id)) || null;
       }
@@ -469,9 +548,13 @@ function getDlqMessage(id) {
  */
 async function getDlqMessageAsync(id) {
   if (!id) return null;
+  const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
+  await assertNoSymlinkPath(dlqDir, dlqBaseDir);
   const safeId = validateAgentName(String(id));
   const file = resolveSafePath(dlqDir, `${safeId}.json`);
+  await assertNoSymlinkPath(file, dlqDir);
   let fileExists = false;
   try {
     await fs.promises.lstat(file);
@@ -493,6 +576,8 @@ async function getDlqMessageAsync(id) {
 
   // Check monolithic fallback only if it exists
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
+  await assertNoSymlinkPath(dlqFile, dlqFileBase);
   try {
     await fs.promises.lstat(dlqFile);
   } catch (err) {
@@ -501,7 +586,7 @@ async function getDlqMessageAsync(id) {
   }
 
   try {
-    const raw = await retryNtfsOperation(() => safeReadFile(dlqFile, 'utf8'));
+    const raw = await retryNtfsOperation(() => safeReadFile(dlqFile, 'utf8', { baseDir: dlqFileBase }));
     const legacy = JSON.parse(raw);
     if (Array.isArray(legacy)) {
       return legacy.find(m => m && String(m.id) === String(id)) || null;
@@ -519,17 +604,31 @@ async function getDlqMessageAsync(id) {
  */
 function deleteDlqMessage(id) {
   if (!id) return false;
+  const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
+  const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
+  const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
   const safeId = validateAgentName(String(id));
   const file = resolveSafePath(dlqDir, `${safeId}.json`);
   return withDlqLockSync(() => {
     let removed = false;
-    if (fs.existsSync(file)) {
-      try {
-        retryNtfsOperationSync(() => fs.unlinkSync(file));
+    assertNoSymlinkPathSync(dlqDir, dlqBaseDir);
+    assertNoSymlinkPathSync(file, dlqDir);
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected during DLQ delete: "${file}"`);
+      }
+      if (st.isFile()) {
+        retryNtfsOperationSync(() => safeUnlinkSync(file, { baseDir: dlqDir }));
         removed = true;
-      } catch {}
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      if (!err || err.code !== 'ENOENT') {
+        // Ignore non-security unlink errors
+      }
     }
     // Fallback for pre-existing legacy expired_<epochMs>_<id>.json files
     if (fs.existsSync(dlqDir)) {
@@ -539,10 +638,17 @@ function deleteDlqMessage(id) {
           if (!f.startsWith('expired_') || !f.endsWith('.json')) continue;
           const legacyExpiredPath = path.join(dlqDir, f);
           try {
+            assertNoSymlinkPathSync(legacyExpiredPath, dlqDir);
             const parsed = JSON.parse(safeReadFileSync(legacyExpiredPath, 'utf8', { baseDir: dlqDir }));
             if (parsed && String(parsed.id) === String(id)) {
-              retryNtfsOperationSync(() => fs.unlinkSync(legacyExpiredPath));
-              removed = true;
+              const st = fs.lstatSync(legacyExpiredPath);
+              if (st.isSymbolicLink()) {
+                throw new SecurityError(`Symlink rejected during DLQ delete: "${legacyExpiredPath}"`);
+              }
+              if (st.isFile()) {
+                retryNtfsOperationSync(() => safeUnlinkSync(legacyExpiredPath, { baseDir: dlqDir }));
+                removed = true;
+              }
             }
           } catch (err) {
             if (err instanceof SecurityError) throw err;
@@ -553,9 +659,10 @@ function deleteDlqMessage(id) {
       }
     }
     // Remove from legacy dlq.json only if it exists and actually contains the item
+    assertNoSymlinkPathSync(dlqFile, dlqFileBase);
     if (fs.existsSync(dlqFile)) {
       try {
-        const parsed = JSON.parse(safeReadFileSync(dlqFile, 'utf8'));
+        const parsed = JSON.parse(safeReadFileSync(dlqFile, 'utf8', { baseDir: dlqFileBase }));
         if (Array.isArray(parsed) && parsed.some(m => String(m.id) === String(id))) {
           const filtered = parsed.filter(m => String(m.id) !== String(id));
           safeWriteJson(dlqFile, filtered);
@@ -639,9 +746,14 @@ function updateMessageStatus(agentName, msgId, status, result = null) {
 
 function getPoisonedDlqMessage(msgId) {
   if (!msgId) return null;
+  const meshDir = getMeshDir();
+  const dlqDir = getDlqDir();
   const poisonDir = getPoisonDir();
+  const poisonBaseDir = isPathInsideOrEqualLocal(poisonDir, meshDir) ? meshDir : dlqDir;
+  assertNoSymlinkPathSync(poisonDir, poisonBaseDir);
   const safeId = validateAgentName(String(msgId));
   const directFile = resolveSafePath(poisonDir, `${safeId}.json`);
+  assertNoSymlinkPathSync(directFile, poisonDir);
 
   try {
     fs.lstatSync(directFile);
@@ -746,9 +858,14 @@ async function updateMessageStatusAsync(agentName, msgId, status, result = null)
  */
 async function getPoisonedDlqMessageAsync(msgId) {
   if (!msgId) return null;
+  const meshDir = getMeshDir();
+  const dlqDir = getDlqDir();
   const poisonDir = getPoisonDir();
+  const poisonBaseDir = isPathInsideOrEqualLocal(poisonDir, meshDir) ? meshDir : dlqDir;
+  await assertNoSymlinkPath(poisonDir, poisonBaseDir);
   const safeId = validateAgentName(String(msgId));
   const directFile = resolveSafePath(poisonDir, `${safeId}.json`);
+  await assertNoSymlinkPath(directFile, poisonDir);
 
   try {
     await fs.promises.lstat(directFile);
