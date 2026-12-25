@@ -268,7 +268,11 @@ class FastQueue extends EventEmitter {
         try {
           await diskFallbackFn(clean, env);
           this.stats.fallbackDelivered++;
-        } catch {}
+          try { metrics.recordFastQueueFallback('unregister_flush'); } catch {}
+        } catch {
+          this.stats.errorsCaught++;
+          try { metrics.recordFastQueueError('unregister_flush'); } catch {}
+        }
       }
     }
 
@@ -314,18 +318,22 @@ class FastQueue extends EventEmitter {
           await worker.handler(envelopeData);
         } catch (err) {
           this.stats.errorsCaught++;
+          worker.stats.droppedToDisk++;
+          try { metrics.recordFastQueueError('worker_handler'); } catch {}
           this.emit('worker:error', { agent: cleanRecipient, error: err.message });
           // Fall back to Safe-Path disk on handler crash (do not retain in memory)
           const { writeMessage } = require('./mesh');
           const fallbackStartMs = performance.now();
           await writeMessage(cleanRecipient, envelopeData);
           this.stats.fallbackDelivered++;
+          try { metrics.recordFastQueueFallback('worker_error'); } catch {}
           try {
             metrics.recordMessageDelivered(
               (envelopeData && envelopeData.type) || 'task_dispatch',
               cleanRecipient,
               'delivered_safe_path',
-              Math.max(0.01, performance.now() - fallbackStartMs)
+              Math.max(0.01, performance.now() - fallbackStartMs),
+              'safe_path_disk'
             );
           } catch {}
           return { mode: 'safe-path-file-mesh', delivered: true, fallback: true, error: err.message };
@@ -347,7 +355,9 @@ class FastQueue extends EventEmitter {
 
       // No active worker or subscriber: buffer up to maxQueueDepth cap
       if (q.length >= limit) {
-        q.shift(); // Evict oldest
+        const evicted = q.shift(); // Evict oldest
+        try { metrics.recordFastQueueEviction(); } catch {}
+        this.emit('queue:evicted', { agent: cleanRecipient, maxQueueDepth: limit, evicted });
       }
       q.push(envelopeData);
       this.agentQueues.set(cleanRecipient, q);
@@ -369,12 +379,14 @@ class FastQueue extends EventEmitter {
     const fallbackStartMs = performance.now();
     await writeMessage(cleanRecipient, envelope);
     this.stats.fallbackDelivered++;
+    try { metrics.recordFastQueueFallback('unregistered_agent'); } catch {}
     try {
       metrics.recordMessageDelivered(
         envelope.type || 'task_dispatch',
         cleanRecipient,
         'delivered_safe_path',
-        Math.max(0.01, performance.now() - fallbackStartMs)
+        Math.max(0.01, performance.now() - fallbackStartMs),
+        'safe_path_disk'
       );
     } catch {}
     return { mode: 'safe-path-file-mesh', delivered: true, inMemory: false };
@@ -397,15 +409,18 @@ class FastQueue extends EventEmitter {
           if (result && typeof result.then === 'function') {
             result.catch((err) => {
               this.stats.errorsCaught++;
+              try { metrics.recordFastQueueError('subscriber_handler'); } catch {}
               this.emit('subscriber:error', { agent: clean, error: err?.message || String(err) });
             });
           }
         } catch (err) {
           this.stats.errorsCaught++;
+          try { metrics.recordFastQueueError('subscriber_handler'); } catch {}
           this.emit('subscriber:error', { agent: clean, error: err?.message || String(err) });
         }
       } else {
         this.stats.filteredOut++;
+        try { metrics.recordFastQueueFiltered(); } catch {}
       }
     };
     this.on(eventName, listener);

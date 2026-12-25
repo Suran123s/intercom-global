@@ -17,7 +17,7 @@ const {
   FILE_MODE,
   SecurityError
 } = require('./mesh');
-const { metrics } = require('./metrics');
+const { metrics, logStructuredError } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
 const {
@@ -412,7 +412,8 @@ class IntercomDaemon {
           envelope.type,
           envelope.recipient,
           deliveredCount > 0 ? 'delivered_fast_path' : 'delivered_safe_path',
-          Math.max(0.01, performance.now() - startMs)
+          Math.max(0.01, performance.now() - startMs),
+          deliveredCount > 0 ? 'fast_path_sse' : 'safe_path_disk'
         );
         this._notifyObservers(packet);
         return {
@@ -479,7 +480,7 @@ class IntercomDaemon {
 
     if (deliveredCount > 0) {
       metrics.recordFastQueueDelivery('fast-path-sse');
-      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs);
+      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs, 'fast_path_sse');
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
@@ -489,7 +490,7 @@ class IntercomDaemon {
       };
     }
 
-    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs);
+    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs, 'safe_path_disk');
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
@@ -643,7 +644,15 @@ class IntercomDaemon {
           break;
         }
       }
-    } catch {}
+    } catch (err) {
+      try { metrics.recordBackgroundError('sse_backlog'); } catch {}
+      logStructuredError({
+        event: 'background_error',
+        subsystem: 'sse_backlog',
+        route: '/api/intercom/events',
+        err
+      });
+    }
   }
 
   /**
@@ -721,7 +730,13 @@ class IntercomDaemon {
     this._compactionRunning = true;
     try {
       return await this._compactFn({ ...this.compactOptions });
-    } catch {
+    } catch (err) {
+      try { metrics.recordBackgroundError('compaction'); } catch {}
+      logStructuredError({
+        event: 'background_error',
+        subsystem: 'compaction',
+        err
+      });
       return null;
     } finally {
       this._compactionRunning = false;

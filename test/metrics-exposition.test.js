@@ -174,23 +174,25 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
       assert.ok(body.includes('# TYPE intercom_dlq_poison_messages gauge'));
       assert.match(body, /intercom_dlq_poison_messages 1\b/);
 
-      // Cumulative histogram buckets [1, 5, 10, 25, 50, 100, 250, 500, 1000, +Inf]
+      // Cumulative histogram buckets [1, 5, 10, 25, 50, 100, 250, 500, 1000, +Inf] split by transport
       const expectedLes = [...DEFAULT_LATENCY_BUCKETS.map(String), '+Inf'];
-      let prevBucketCount = -1;
-      for (const le of expectedLes) {
-        const escapedLe = le.replace('+', '\\+');
-        const m = body.match(new RegExp(`intercom_delivery_latency_ms_bucket\\{transport="atomic_discrete",le="${escapedLe}"\\} (\\d+)`));
-        assert.ok(m, `Missing histogram bucket for le="${le}"`);
-        const val = Number(m[1]);
-        assert.ok(val >= prevBucketCount, `Histogram buckets must be cumulative/non-decreasing (le=${le}: ${val} < ${prevBucketCount})`);
-        prevBucketCount = val;
-      }
+      for (const transport of ['fast_path_sse', 'safe_path_disk']) {
+        let prevBucketCount = -1;
+        for (const le of expectedLes) {
+          const escapedLe = le.replace('+', '\\+');
+          const m = body.match(new RegExp(`intercom_delivery_latency_ms_bucket\\{transport="${transport}",le="${escapedLe}"\\} (\\d+)`));
+          assert.ok(m, `Missing histogram bucket for transport="${transport}", le="${le}"`);
+          const val = Number(m[1]);
+          assert.ok(val >= prevBucketCount, `Histogram buckets must be cumulative/non-decreasing (${transport}, le=${le}: ${val} < ${prevBucketCount})`);
+          prevBucketCount = val;
+        }
 
-      const countMatch = body.match(/intercom_delivery_latency_ms_count\{transport="atomic_discrete"\} (\d+)/);
-      const sumMatch = body.match(/intercom_delivery_latency_ms_sum\{transport="atomic_discrete"\} ([0-9.]+)/);
-      assert.ok(countMatch && Number(countMatch[1]) >= 2, 'Expected at least 2 histogram observations');
-      assert.ok(sumMatch && Number(sumMatch[1]) > 0, 'Expected positive latency sum');
-      assert.equal(prevBucketCount, Number(countMatch[1]), '+Inf bucket count must equal _count');
+        const countMatch = body.match(new RegExp(`intercom_delivery_latency_ms_count\\{transport="${transport}"\\} (\\d+)`));
+        const sumMatch = body.match(new RegExp(`intercom_delivery_latency_ms_sum\\{transport="${transport}"\\} ([0-9.]+)`));
+        assert.ok(countMatch && Number(countMatch[1]) >= 1, `Expected at least 1 histogram observation for ${transport}`);
+        assert.ok(sumMatch && Number(sumMatch[1]) > 0, `Expected positive latency sum for ${transport}`);
+        assert.equal(prevBucketCount, Number(countMatch[1]), `+Inf bucket count must equal _count for ${transport}`);
+      }
     } finally {
       sseClient.close();
     }

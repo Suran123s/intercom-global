@@ -23,6 +23,7 @@ const { CONTROL_CHARS_REGEX, DOS_DEVICE_REGEX } = require('../core/safe-fs');
 const { getMessageStatus, getMessageStatusAsync } = require('../core/dlq');
 const { getPort, getMeshDir } = require('../config');
 const { resolveCanonicalBaseUrl } = require('../core/auth');
+const { metrics, logStructuredError } = require('../core/metrics');
 
 const DEFAULT_MAX_A2A_TASKS = 1000;
 const DEFAULT_A2A_TASK_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -831,7 +832,11 @@ function reconcileTaskWithMesh(taskRecord) {
     );
 
     if (changed) {
-      return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, updatedTask);
+      const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, updatedTask);
+      if (TERMINAL_A2A_STATUSES.has(updatedTask.status)) {
+        try { metrics.recordA2ATask(updatedTask.status); } catch {}
+      }
+      return persisted;
     }
     if (latestTask) {
       cacheTask(tasksDir, safeTaskId, latestTask);
@@ -896,7 +901,11 @@ async function reconcileTaskWithMeshAsync(taskRecord) {
     );
 
     if (changed) {
-      return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, updatedTask);
+      const persisted = await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, updatedTask);
+      if (TERMINAL_A2A_STATUSES.has(updatedTask.status)) {
+        try { metrics.recordA2ATask(updatedTask.status); } catch {}
+      }
+      return persisted;
     }
     if (latestTask) {
       cacheTask(tasksDir, safeTaskId, latestTask);
@@ -966,7 +975,11 @@ function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, status
       );
       if (changed) {
         ensureA2ATasksDir();
-        return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, nextTask);
+        const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, nextTask);
+        if (TERMINAL_A2A_STATUSES.has(nextTask.status)) {
+          try { metrics.recordA2ATask(nextTask.status); } catch {}
+        }
+        return persisted;
       }
       cacheTask(tasksDir, safeTaskId, currentTask);
       return null;
@@ -1038,6 +1051,9 @@ async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = n
     if (changed) {
       await ensureA2ATasksDirAsync();
       await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, nextTask);
+      if (TERMINAL_A2A_STATUSES.has(nextTask.status)) {
+        try { metrics.recordA2ATask(nextTask.status); } catch {}
+      }
       return [nextTask];
     }
     cacheTask(tasksDir, safeTaskId, taskRecord);
@@ -1077,6 +1093,7 @@ function createJsonRpcResult(id, result) {
 }
 
 function createJsonRpcError(id, code, message, data) {
+  try { metrics.recordA2ARpcError(code); } catch {}
   const errorObj = { code, message };
   if (data !== undefined) {
     errorObj.data = data;
@@ -1275,7 +1292,9 @@ function processA2AMessage(payload, dispatchFn) {
 
   const finalizeTask = (resolvedDispatch) => {
     const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
-    return persistTaskRecord(taskRecord, { prune: true });
+    const persisted = persistTaskRecord(taskRecord, { prune: true });
+    try { metrics.recordA2ATask('SUBMITTED'); } catch {}
+    return persisted;
   };
 
   if (dispatched && typeof dispatched.then === 'function') {
@@ -1289,7 +1308,9 @@ async function processA2AMessageAsync(payload, dispatchFn) {
   const taskId = `task-${crypto.randomUUID()}`;
   const resolvedDispatch = await dispatchFn(from, to, text);
   const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
-  return persistTaskRecordAsync(taskRecord, { prune: true });
+  const persisted = await persistTaskRecordAsync(taskRecord, { prune: true });
+  try { metrics.recordA2ATask('SUBMITTED'); } catch {}
+  return persisted;
 }
 
 function getA2ATask(taskId) {
@@ -1399,7 +1420,9 @@ function cancelA2ATask(taskId) {
       updatedTime: new Date().toISOString()
     };
 
-    return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, canceledTask);
+    const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, canceledTask);
+    try { metrics.recordA2ATask('CANCELED'); } catch {}
+    return persisted;
   });
 }
 
@@ -1446,7 +1469,9 @@ async function cancelA2ATaskAsync(taskId) {
       updatedTime: new Date().toISOString()
     };
 
-    return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, canceledTask);
+    const persisted = await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, canceledTask);
+    try { metrics.recordA2ATask('CANCELED'); } catch {}
+    return persisted;
   });
 }
 
@@ -1522,8 +1547,24 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
       return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, err.message);
     }
     if (err && Number.isInteger(err.rpcCode)) {
+      if (err.rpcCode === JSON_RPC_ERRORS.INTERNAL_ERROR) {
+        logStructuredError({
+          event: 'a2a_internal_error',
+          subsystem: 'a2a',
+          route: '/a2a/sendMessage',
+          rpcCode: JSON_RPC_ERRORS.INTERNAL_ERROR,
+          err
+        });
+      }
       return createJsonRpcError(id, err.rpcCode, err.message);
     }
+    logStructuredError({
+      event: 'a2a_internal_error',
+      subsystem: 'a2a',
+      route: '/a2a/sendMessage',
+      rpcCode: JSON_RPC_ERRORS.INTERNAL_ERROR,
+      err
+    });
     return createJsonRpcError(id, JSON_RPC_ERRORS.INTERNAL_ERROR, 'Internal error');
   }
 }

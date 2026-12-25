@@ -207,8 +207,11 @@ class DlqRetryDaemon {
           if (!transient) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned(errorReason || 'FATAL_ERROR'); } catch {}
             continue;
           }
 
@@ -222,8 +225,11 @@ class DlqRetryDaemon {
           if (retryCount >= this.maxRetries) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned('MAX_RETRIES_EXCEEDED'); } catch {}
             continue;
           }
 
@@ -241,7 +247,9 @@ class DlqRetryDaemon {
               claimedUntil
             }, null, 2));
             ready.push({ file, filePath, item: cleanItem, retryCount, claimToken });
-          } catch {}
+          } catch {
+            try { metrics.recordDlqIoError('claim_write'); } catch {}
+          }
         }
 
         return ready;
@@ -291,20 +299,26 @@ class DlqRetryDaemon {
           if (delivered) {
             try {
               await retryNtfsOperation(() => fs.promises.unlink(filePath));
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('unlink'); } catch {}
+            }
             this.stats.retried++;
-            metrics.recordMessageDelivered(
-              item.type || 'task_dispatch',
-              item.recipient || item.to || 'unknown',
-              'dlq_retried',
-              Math.max(0.01, performance.now() - retryStartMs)
-            );
+            try {
+              metrics.recordMessageDelivered(
+                item.type || 'task_dispatch',
+                item.recipient || item.to || 'unknown',
+                'dlq_retried',
+                Math.max(0.01, performance.now() - retryStartMs),
+                'dlq_retry'
+              );
+            } catch {}
             return;
           }
 
           const errMsg = (deliveryError && deliveryError.message)
             ? deliveryError.message
             : String(deliveryError);
+          try { metrics.recordDlqRetryFailure(deliveryError || errMsg); } catch {}
           const nextRetryCount = retryCount + 1;
           const isTransient = this.isTransientError(errMsg);
           const updated = {
@@ -323,14 +337,19 @@ class DlqRetryDaemon {
             try {
               await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned(deliveryError || errMsg); } catch {}
           } else {
             const delay = this.calculateBackoff(nextRetryCount);
             updated.nextRetryAt = Date.now() + delay;
             try {
               await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('reschedule_write'); } catch {}
+            }
           }
         }, lockOpts);
       }
@@ -346,7 +365,9 @@ class DlqRetryDaemon {
       if (this.isProcessing) return;
       try {
         await this.processDlqOnce();
-      } catch {}
+      } catch {
+        try { metrics.recordDlqIoError('poll_tick'); } catch {}
+      }
     }, intervalMs);
     this.timer.unref?.();
   }
