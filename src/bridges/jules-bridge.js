@@ -379,7 +379,7 @@ function parseSessionListOutput(rawOutput) {
 
       if (upper.includes('COMPLETED') || upper.includes('DONE')) status = 'COMPLETED';
       else if (upper.includes('PLANNING')) status = 'PLANNING';
-      else if (upper.includes('EXECUTING') || upper.includes('RUNNING')) status = 'EXECUTING';
+      else if (upper.includes('EXECUTING') || upper.includes('RUNNING') || upper.includes('IN_PROGRESS')) status = 'EXECUTING';
       else if (upper.includes('TESTING')) status = 'TESTING';
       else if (upper.includes('QUEUED')) status = 'QUEUED';
       else if (upper.includes('FAILED') || upper.includes('ERROR')) status = 'FAILED';
