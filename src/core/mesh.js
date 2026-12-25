@@ -2813,9 +2813,37 @@ async function readInboxMessageAsync(recipient, messageId, options = {}) {
   return null;
 }
 
+const postAckHooks = new Set();
+
+/**
+ * Registers a decoupled post-ack listener invoked after ackMessage succeeds.
+ * Returns an unsubscribe function.
+ * @param {Function} hookFn
+ * @returns {Function}
+ */
+function registerPostAckHook(hookFn) {
+  if (typeof hookFn !== 'function') {
+    throw new TypeError('Post-ack hook must be a function');
+  }
+  postAckHooks.add(hookFn);
+  return () => {
+    postAckHooks.delete(hookFn);
+  };
+}
+
+/**
+ * Unregisters a previously registered post-ack listener.
+ * @param {Function} hookFn
+ * @returns {boolean}
+ */
+function unregisterPostAckHook(hookFn) {
+  return postAckHooks.delete(hookFn);
+}
+
 /**
  * Acknowledges a discrete message by moving it to archive or unlinking,
- * recording a bounded acknowledgement tombstone, and cleaning mirrored Antigravity copies.
+ * recording a bounded acknowledgement tombstone, cleaning mirrored Antigravity copies,
+ * and notifying registered post-ack hooks.
  * @param {string} agentName 
  * @param {string} messageId 
  * @param {object} options { unlink: boolean }
@@ -2859,6 +2887,34 @@ async function ackMessage(agentName, messageId, options = {}) {
       if (!targetFile) return { acked: false, targetFile: null };
 
       const srcPath = path.join(inboxDir, targetFile);
+      const nowIso = new Date().toISOString();
+      let parsedEnvelope = null;
+
+      try {
+        const raw = await retryNtfsOperation(() => safeReadFile(srcPath, 'utf8', { baseDir: meshDir }));
+        const candidate = JSON.parse(raw);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedEnvelope = candidate;
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        if (err && err.code === 'ENOENT') {
+          invalidateInboxCache(inboxDir, srcPath);
+          return { acked: false, targetFile: null };
+        }
+      }
+
+      const existingStatus = parsedEnvelope && typeof parsedEnvelope.status === 'string'
+        ? parsedEnvelope.status.toUpperCase()
+        : '';
+      const preserveTerminal = existingStatus === 'COMPLETED' || existingStatus === 'FAILED';
+      const effectiveStatus = preserveTerminal ? existingStatus : 'ACKNOWLEDGED';
+      const effectiveStatusUpdatedAt = (preserveTerminal && parsedEnvelope && parsedEnvelope.statusUpdatedAt)
+        ? parsedEnvelope.statusUpdatedAt
+        : nowIso;
+      const effectiveResult = parsedEnvelope && parsedEnvelope.result !== undefined
+        ? parsedEnvelope.result
+        : null;
 
       if (options.unlink === true) {
         let removed = false;
@@ -2872,33 +2928,88 @@ async function ackMessage(agentName, messageId, options = {}) {
           }
         });
         invalidateInboxCache(inboxDir, srcPath);
-        return { acked: removed, targetFile };
+        return {
+          acked: removed,
+          targetFile,
+          status: effectiveStatus,
+          result: effectiveResult,
+          statusUpdatedAt: effectiveStatusUpdatedAt
+        };
       }
 
       // Move to archive/<date>/<agentName>/<targetFile>
-      const today = new Date().toISOString().slice(0, 10);
+      const today = nowIso.slice(0, 10);
       const archiveDir = path.join(meshDir, 'archive', today, cleanRecipient);
       await safeMkdir(archiveDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
       const destPath = resolveSafePath(archiveDir, targetFile);
 
-      try {
-        await retryNtfsOperation(() => safeRename(srcPath, destPath, { baseDir: meshDir }));
-      } catch (err) {
-        if (err && err.code === 'ENOENT') {
-          invalidateInboxCache(inboxDir, srcPath);
-          return { acked: false, targetFile: null };
+      if (parsedEnvelope) {
+        const stampedEnvelope = {
+          ...parsedEnvelope,
+          read: true,
+          status: effectiveStatus,
+          statusUpdatedAt: effectiveStatusUpdatedAt
+        };
+        if (stampedEnvelope.metadata && typeof stampedEnvelope.metadata === 'object') {
+          stampedEnvelope.metadata = { ...stampedEnvelope.metadata, read: true };
         }
-        throw err;
+        await atomicWriteFile(destPath, JSON.stringify(stampedEnvelope, null, 2), {
+          baseDir: meshDir,
+          mode: FILE_MODE
+        });
+        await retryNtfsOperation(async () => {
+          try {
+            await fs.promises.unlink(srcPath);
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return;
+            throw err;
+          }
+        });
+      } else {
+        try {
+          await retryNtfsOperation(() => safeRename(srcPath, destPath, { baseDir: meshDir }));
+        } catch (err) {
+          if (err && err.code === 'ENOENT') {
+            invalidateInboxCache(inboxDir, srcPath);
+            return { acked: false, targetFile: null };
+          }
+          throw err;
+        }
       }
 
       invalidateInboxCache(inboxDir, srcPath);
-      return { acked: true, targetFile };
+      return {
+        acked: true,
+        targetFile,
+        status: effectiveStatus,
+        result: effectiveResult,
+        statusUpdatedAt: effectiveStatusUpdatedAt
+      };
     }, { meshDir });
 
     if (!lockResult.acked) return false;
 
     if (isAntigravity) {
       await removeMirroredAntigravityCopy(cleanRecipient, lockResult.targetFile, targetId, inboxDir);
+    }
+
+    if (postAckHooks.size > 0) {
+      const ackEvent = {
+        agent: cleanRecipient,
+        messageId: targetId,
+        status: lockResult.status || 'ACKNOWLEDGED',
+        result: lockResult.result !== undefined ? lockResult.result : null,
+        statusUpdatedAt: lockResult.statusUpdatedAt || new Date().toISOString(),
+        unlinked: options.unlink === true,
+        meshDir
+      };
+      for (const hook of Array.from(postAckHooks)) {
+        try {
+          await hook(ackEvent);
+        } catch {
+          // Isolate post-ack hook failures so ackMessage never fails or rolls back
+        }
+      }
     }
 
     return true;
@@ -5210,6 +5321,8 @@ module.exports = {
   readInboxMessageAsync,
   readInboxMessageSync,
   ackMessage,
+  registerPostAckHook,
+  unregisterPostAckHook,
   recordAckTombstone,
   readAckTombstones,
   readAckTombstonesSync,

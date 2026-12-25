@@ -506,8 +506,19 @@ async function handleTaskAck(req, res, ctx) {
 // 12. Task Status Check
 async function handleTaskStatus(req, res, ctx) {
   try {
-    const parts = ctx.parsedUrl.pathname.replace('/api/intercom/status/', '').split('/');
-    const [agent, messageId] = parts;
+    const suffix = ctx.parsedUrl.pathname.slice('/api/intercom/status/'.length);
+    const parts = suffix.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
+    }
+    let agent;
+    let messageId;
+    try {
+      agent = decodeURIComponent(parts[0]);
+      messageId = decodeURIComponent(parts[1]);
+    } catch {
+      return sendError(res, 'Malformed status URI encoding', 400);
+    }
     if (!agent || !messageId) {
       return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
     }

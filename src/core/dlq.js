@@ -9,6 +9,9 @@ const {
   readInboxAsync,
   readInboxMessageSync,
   readInboxMessageAsync,
+  readAckTombstones,
+  readAckTombstonesSync,
+  ENVELOPE_FILENAME_REGEX,
   safeWriteJson,
   acquireLockSync,
   releaseLockSync,
@@ -770,15 +773,195 @@ function getPoisonedDlqMessage(msgId) {
   }
 }
 
+const ARCHIVE_DATE_DIR_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const TERMINAL_ARCHIVED_STATUSES = new Set(['COMPLETED', 'FAILED', 'DLQ_FAILED', 'DLQ_POISONED']);
+
+function matchesRecipient(record, agentName) {
+  if (!record || typeof record !== 'object' || !agentName) return false;
+  const target = String(agentName).trim().toLowerCase();
+  if (!target) return false;
+  const rawRecipient = (typeof record.to === 'string' && record.to.trim())
+    ? record.to.trim()
+    : ((typeof record.recipient === 'string' && record.recipient.trim()) ? record.recipient.trim() : '');
+  if (!rawRecipient) return false;
+  return rawRecipient.toLowerCase() === target;
+}
+
+function normalizeArchivedEnvelope(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const currentStatus = typeof parsed.status === 'string' ? parsed.status.toUpperCase() : '';
+  const resolvedStatus = TERMINAL_ARCHIVED_STATUSES.has(currentStatus)
+    ? currentStatus
+    : 'ACKNOWLEDGED';
+  return {
+    ...parsed,
+    read: parsed.read !== undefined ? parsed.read : true,
+    status: resolvedStatus
+  };
+}
+
+function readArchivedMessageSync(cleanAgent, targetId) {
+  const meshDir = getMeshDir();
+  const archiveRoot = path.join(meshDir, 'archive');
+  if (!fs.existsSync(archiveRoot)) return null;
+
+  assertNoSymlinkPathSync(archiveRoot, meshDir);
+  let dateEntries;
+  try {
+    dateEntries = retryNtfsOperationSync(() => fs.readdirSync(archiveRoot, { withFileTypes: true }));
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+
+  const dateDirs = dateEntries
+    .filter((entry) => !entry.isSymbolicLink() && entry.isDirectory() && ARCHIVE_DATE_DIR_REGEX.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  for (const dateDir of dateDirs) {
+    const datePath = resolveSafePath(archiveRoot, dateDir);
+    const agentArchiveDir = resolveSafePath(datePath, cleanAgent);
+    if (!fs.existsSync(agentArchiveDir)) continue;
+
+    assertNoSymlinkPathSync(agentArchiveDir, meshDir);
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(agentArchiveDir);
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      continue;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+
+    let files;
+    try {
+      files = retryNtfsOperationSync(() => fs.readdirSync(agentArchiveDir));
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      continue;
+    }
+
+    for (const f of files) {
+      if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (f.slice(sepIdx + 1, -5) !== targetId) continue;
+
+      const fullPath = resolveSafePath(agentArchiveDir, f);
+      try {
+        const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
+        const parsed = JSON.parse(raw);
+        if (parsed && String(parsed.id) === targetId) {
+          return normalizeArchivedEnvelope(parsed);
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+  }
+
+  return null;
+}
+
+async function readArchivedMessageAsync(cleanAgent, targetId) {
+  const meshDir = getMeshDir();
+  const archiveRoot = path.join(meshDir, 'archive');
+  try {
+    const rootStat = await fs.promises.lstat(archiveRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && err.code === 'ENOENT') return null;
+    return null;
+  }
+
+  await assertNoSymlinkPath(archiveRoot, meshDir);
+  let dateEntries;
+  try {
+    dateEntries = await retryNtfsOperation(() => fs.promises.readdir(archiveRoot, { withFileTypes: true }));
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return null;
+  }
+
+  const dateDirs = dateEntries
+    .filter((entry) => !entry.isSymbolicLink() && entry.isDirectory() && ARCHIVE_DATE_DIR_REGEX.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  for (const dateDir of dateDirs) {
+    const datePath = resolveSafePath(archiveRoot, dateDir);
+    const agentArchiveDir = resolveSafePath(datePath, cleanAgent);
+    let dirStat;
+    try {
+      dirStat = await fs.promises.lstat(agentArchiveDir);
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      continue;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+    await assertNoSymlinkPath(agentArchiveDir, meshDir);
+
+    let files;
+    try {
+      files = await retryNtfsOperation(() => fs.promises.readdir(agentArchiveDir));
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      continue;
+    }
+
+    for (const f of files) {
+      if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+      const sepIdx = f.indexOf('_');
+      if (f.slice(sepIdx + 1, -5) !== targetId) continue;
+
+      const fullPath = resolveSafePath(agentArchiveDir, f);
+      try {
+        const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+        const parsed = JSON.parse(raw);
+        if (parsed && String(parsed.id) === targetId) {
+          return normalizeArchivedEnvelope(parsed);
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+    }
+  }
+
+  return null;
+}
+
 function getMessageStatus(agentName, msgId) {
-  const found = readInboxMessageSync(agentName, msgId);
+  const cleanAgent = validateAgentName(agentName);
+  if (msgId === undefined || msgId === null || String(msgId).trim() === '') return null;
+  const targetId = validateAgentName(String(msgId));
+
+  const found = readInboxMessageSync(cleanAgent, targetId);
   if (found) return found;
 
-  const inDlq = getDlqMessage(msgId);
-  if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
+  const inDlq = getDlqMessage(targetId);
+  if (inDlq && matchesRecipient(inDlq, cleanAgent)) {
+    return { ...inDlq, status: 'DLQ_FAILED' };
+  }
 
-  const poisonItem = getPoisonedDlqMessage(msgId);
-  if (poisonItem) return { ...poisonItem, status: 'DLQ_POISONED' };
+  const poisonItem = getPoisonedDlqMessage(targetId);
+  if (poisonItem && matchesRecipient(poisonItem, cleanAgent)) {
+    return { ...poisonItem, status: 'DLQ_POISONED' };
+  }
+
+  const archived = readArchivedMessageSync(cleanAgent, targetId);
+  if (archived) return archived;
+
+  const tombstones = readAckTombstonesSync(cleanAgent);
+  if (tombstones.has(targetId)) {
+    return {
+      id: targetId,
+      to: cleanAgent,
+      status: 'ACKNOWLEDGED',
+      read: true,
+      tombstoned: true
+    };
+  }
 
   return null;
 }
@@ -884,10 +1067,15 @@ async function getPoisonedDlqMessageAsync(msgId) {
 }
 
 /**
- * Asynchronously looks up message status across the recipient's inbox, DLQ, and poison-pill DLQ.
+ * Asynchronously looks up message status across the recipient's inbox,
+ * recipient-scoped DLQ and poison-pill DLQ, archives, and active ack tombstones.
  */
 async function getMessageStatusAsync(agentName, msgId) {
-  const found = await readInboxMessageAsync(agentName, msgId);
+  const cleanAgent = validateAgentName(agentName);
+  if (msgId === undefined || msgId === null || String(msgId).trim() === '') return null;
+  const targetId = validateAgentName(String(msgId));
+
+  const found = await readInboxMessageAsync(cleanAgent, targetId);
   if (found) {
     if (typeof found.toJSON === 'function') {
       const serialized = found.toJSON();
@@ -900,11 +1088,29 @@ async function getMessageStatusAsync(agentName, msgId) {
     return found;
   }
 
-  const inDlq = await getDlqMessageAsync(msgId);
-  if (inDlq) return { ...inDlq, status: 'DLQ_FAILED' };
+  const inDlq = await getDlqMessageAsync(targetId);
+  if (inDlq && matchesRecipient(inDlq, cleanAgent)) {
+    return { ...inDlq, status: 'DLQ_FAILED' };
+  }
 
-  const poisonItem = await getPoisonedDlqMessageAsync(msgId);
-  if (poisonItem) return { ...poisonItem, status: 'DLQ_POISONED' };
+  const poisonItem = await getPoisonedDlqMessageAsync(targetId);
+  if (poisonItem && matchesRecipient(poisonItem, cleanAgent)) {
+    return { ...poisonItem, status: 'DLQ_POISONED' };
+  }
+
+  const archived = await readArchivedMessageAsync(cleanAgent, targetId);
+  if (archived) return archived;
+
+  const tombstones = await readAckTombstones(cleanAgent);
+  if (tombstones.has(targetId)) {
+    return {
+      id: targetId,
+      to: cleanAgent,
+      status: 'ACKNOWLEDGED',
+      read: true,
+      tombstoned: true
+    };
+  }
 
   return null;
 }
