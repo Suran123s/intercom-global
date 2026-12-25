@@ -105,6 +105,40 @@ const NODE_STANDALONE_INFO_FLAGS = new Set([
   '--help'
 ]);
 
+const NODE_VALUE_FLAGS = new Set([
+  '--conditions',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--max-http-header-size',
+  '--stack-size',
+  '--openssl-config',
+  '--icu-data-dir',
+  '--redirect-warnings',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--report-signal',
+  '--title',
+  '--heapsnapshot-signal',
+  '--diagnostic-dir',
+  '--disable-warning',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--cpu-prof-interval',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--heap-prof-interval',
+  '--v8-pool-size',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--tls-cipher-list',
+  '--network-family-autoselection-attempt-timeout',
+  '--build-snapshot',
+  '--snapshot-blob'
+]);
+
 const DEFAULT_TRUSTED_SENDERS = new Set([
   'master',
   'controller',
@@ -245,6 +279,7 @@ function validateSpawnArgs(args, options = {}) {
   const sanitized = [];
   let seenDoubleDash = false;
   let firstPositional = null;
+  let expectingFlagValue = false;
 
   for (const arg of normalizedArgs) {
     if (typeof arg !== 'string') {
@@ -260,7 +295,9 @@ function validateSpawnArgs(args, options = {}) {
       };
     }
     if (isNodeCommand) {
-      if (!seenDoubleDash && arg === '--') {
+      if (expectingFlagValue) {
+        expectingFlagValue = false;
+      } else if (!seenDoubleDash && arg === '--') {
         seenDoubleDash = true;
       } else if (!seenDoubleDash && arg.startsWith('--')) {
         const eqIdx = arg.indexOf('=');
@@ -271,6 +308,9 @@ function validateSpawnArgs(args, options = {}) {
             ok: false,
             reason: `Policy guardrail rejected spawn args: Node.js flag "${normalizedFlag}" is not permitted`
           };
+        }
+        if (eqIdx === -1 && NODE_VALUE_FLAGS.has(normalizedFlag)) {
+          expectingFlagValue = true;
         }
       } else if (!seenDoubleDash && arg.startsWith('-')) {
         const eqIdx = arg.indexOf('=');
@@ -284,6 +324,9 @@ function validateSpawnArgs(args, options = {}) {
             ok: false,
             reason: `Policy guardrail rejected spawn args: Node.js flag "${rawFlag}" is not permitted`
           };
+        }
+        if (eqIdx === -1 && arg === '-C') {
+          expectingFlagValue = true;
         }
       } else if (firstPositional === null && arg.trim() !== '') {
         firstPositional = arg;

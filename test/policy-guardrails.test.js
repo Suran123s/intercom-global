@@ -521,6 +521,9 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['inspect', 'script.js'],
     ['INSPECT', 'script.js'],
     ['--no-warnings', 'inspect', 'script.js'],
+    ['--max-old-space-size', '4096', 'inspect', 'script.js'],
+    ['--max_old_space_size', '4096', 'inspect', 'script.js'],
+    ['--conditions', 'development', 'inspect', 'script.js'],
     ['--', 'inspect', 'script.js']
   ];
 
@@ -553,6 +556,7 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--'],
     ['--no-warnings'],
     ['--no-warnings', '--'],
+    ['--max-old-space-size', '4096'],
     [''],
     ['--', '']
   ];
@@ -590,6 +594,7 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
   assert.strictEqual(validateSpawnArgs(['-h'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['--help'], { command: 'node.exe' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['-c', 'app_server.js'], { command: 'node.exe' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--max-old-space-size', '4096', 'script.js'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(null, { command: 'opencode' }).ok, true);
   assert.strictEqual(validateSpawnArgs(undefined, { command: 'opencode' }).ok, true);
   assert.strictEqual(validateSpawnArgs([], { command: 'opencode' }).ok, true);
