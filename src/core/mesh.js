@@ -824,8 +824,27 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
   }, { ttlMs: lockTtlMs, timeoutMs, meshDir });
 }
 
+function findDiscreteFilenameCandidates(files, targetId) {
+  const suffix = `_${targetId}.json`;
+  const matched = [];
+  const fallback = [];
+  for (const f of files) {
+    if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
+    if (/^\d+_/.test(f) && f.endsWith(suffix)) {
+      const sepIdx = f.indexOf('_');
+      if (f.slice(sepIdx + 1, -5) === targetId) {
+        matched.push(f);
+        continue;
+      }
+    }
+    fallback.push(f);
+  }
+  return { matched, fallback };
+}
+
 /**
  * Atomically updates a discrete inbox envelope matching msgId under mailbox CAS lock.
+ * Matches ${epochMs}_${id}.json suffix first (O(1) disk I/O), falling back to full scan only if unmatched.
  * Invalidates both fileEnvelopeCache and inboxDirCache.
  * @param {string} agentName
  * @param {string} msgId
@@ -841,32 +860,43 @@ function updateDiscreteEnvelopeSync(agentName, msgId, updaterFn, options = {}) {
   if (!fs.existsSync(inboxDir)) return null;
 
   const targetId = String(msgId);
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
+
   return withLockSync(cleanRecipient, () => {
     if (!fs.existsSync(inboxDir)) return null;
     const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir));
+    const { matched, fallback } = findDiscreteFilenameCandidates(files, targetId);
 
-    for (const f of files) {
-      if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
-      const fullPath = path.join(inboxDir, f);
-      try {
-        const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
-        const parsed = JSON.parse(raw);
-        if (parsed && String(parsed.id) === targetId) {
-          const updated = updaterFn(parsed);
-          atomicWriteFileSync(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
-          invalidateInboxCache(inboxDir, fullPath);
-          return updated;
+    const tryUpdateFiles = (candidateFiles) => {
+      for (const f of candidateFiles) {
+        const fullPath = path.join(inboxDir, f);
+        try {
+          const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
+          const parsed = JSON.parse(raw);
+          if (parsed && String(parsed.id) === targetId) {
+            const updated = updaterFn(parsed);
+            atomicWriteFileSync(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir, fsync: shouldFsync });
+            invalidateInboxCache(inboxDir, fullPath);
+            return updated;
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
         }
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
       }
-    }
-    return null;
+      return null;
+    };
+
+    const suffixHit = tryUpdateFiles(matched);
+    if (suffixHit !== null) return suffixHit;
+    return tryUpdateFiles(fallback);
   }, { meshDir });
 }
 
 /**
  * Asynchronously and atomically updates a discrete inbox envelope matching msgId under mailbox CAS lock.
+ * Matches ${epochMs}_${id}.json suffix first (O(1) disk I/O), falling back to full scan only if unmatched.
  * Uses setTimeout-backed async CAS lock (never blocks event loop with Atomics.wait).
  * @param {string} agentName
  * @param {string} msgId
@@ -887,6 +917,10 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
   }
 
   const targetId = String(msgId);
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
+
   return withLock(cleanRecipient, async () => {
     await assertNoSymlinkPath(inboxDir, meshDir);
     let files;
@@ -896,24 +930,31 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
       return null;
     }
 
-    for (const f of files) {
-      if (f.startsWith('.tmp') || f.endsWith('.tmp') || !f.endsWith('.json')) continue;
-      const fullPath = path.join(inboxDir, f);
-      try {
-        const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
-        const parsed = JSON.parse(raw);
-        if (parsed && String(parsed.id) === targetId) {
-          const updated = updaterFn(parsed);
-          await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
-          invalidateInboxCache(inboxDir, fullPath);
-          return updated;
+    const { matched, fallback } = findDiscreteFilenameCandidates(files, targetId);
+
+    const tryUpdateFiles = async (candidateFiles) => {
+      for (const f of candidateFiles) {
+        const fullPath = path.join(inboxDir, f);
+        try {
+          const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+          const parsed = JSON.parse(raw);
+          if (parsed && String(parsed.id) === targetId) {
+            const updated = updaterFn(parsed);
+            await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir, fsync: shouldFsync });
+            invalidateInboxCache(inboxDir, fullPath);
+            return updated;
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
         }
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
       }
-    }
-    return null;
-  }, { meshDir });
+      return null;
+    };
+
+    const suffixHit = await tryUpdateFiles(matched);
+    if (suffixHit !== null) return suffixHit;
+    return await tryUpdateFiles(fallback);
+  }, { meshDir, renew: true });
 }
 
 function buildMigratedEnvelope(cleanRecipient, item, fallbackIndex = 0, fallbackBaseEpochMs = null) {
@@ -3909,7 +3950,8 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
         lockDir,
         resourceName: cleanName,
         token,
-        ownerPid: process.pid
+        ownerPid: process.pid,
+        ttlMs
       };
     } catch (err) {
       if (err instanceof SecurityError) {
@@ -3966,6 +4008,73 @@ async function verifyLockOwnershipAsync(metaFile, lockDir, token, baseDir = null
     return meta.token === token;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Ownership-verified lock lease renewal helper.
+ * Refreshes metadata.json timestamps only when the caller's token matches the active lock.
+ * Returns false if ownership was lost, the lock was reclaimed, or metadata cannot be verified.
+ * @param {object} lockHandle
+ * @param {number} [ttlMs]
+ * @returns {Promise<boolean>}
+ */
+async function renewLock(lockHandle, ttlMs) {
+  if (!lockHandle || !lockHandle.lockDir || !lockHandle.token) return false;
+  const { lockDir, token } = lockHandle;
+  const metaFile = path.join(lockDir, 'metadata.json');
+  const baseDir = path.dirname(path.dirname(lockDir));
+
+  let guardDir = null;
+  const guardDeadline = Date.now() + 250;
+  while (Date.now() < guardDeadline) {
+    guardDir = await tryAcquireReclaimGuardAsync(lockDir, baseDir);
+    if (guardDir) break;
+    if (!fs.existsSync(lockDir)) return false;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  if (!guardDir) return false;
+
+  try {
+    const dirStat = await fs.promises.lstat(lockDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected at lock directory: "${lockDir}"`);
+    }
+    const raw = await safeReadFile(metaFile, 'utf8', { baseDir });
+    const meta = parseLockMetadata(raw);
+    if (!meta || typeof meta.token !== 'string' || meta.token !== token) {
+      return false;
+    }
+
+    const effectiveTtl = (Number.isFinite(ttlMs) && ttlMs > 0)
+      ? ttlMs
+      : (Number.isFinite(meta.ttlMs) && meta.ttlMs > 0
+        ? meta.ttlMs
+        : (Number.isFinite(lockHandle.ttlMs) && lockHandle.ttlMs > 0 ? lockHandle.ttlMs : 3000));
+    const now = Date.now();
+    const updatedMeta = {
+      ...meta,
+      ownerPid: process.pid,
+      createdAt: now,
+      renewedAt: now,
+      ttlMs: effectiveTtl
+    };
+
+    await safeAtomicWriteFile(metaFile, JSON.stringify(updatedMeta, null, 2), {
+      encoding: 'utf8',
+      mode: FILE_MODE,
+      baseDir,
+      fsync: false
+    });
+
+    lockHandle.ttlMs = effectiveTtl;
+    lockHandle.renewedAt = now;
+    return true;
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    return false;
+  } finally {
+    await releaseReclaimGuardAsync(guardDir);
   }
 }
 
@@ -4051,7 +4160,8 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
         lockDir,
         resourceName: cleanName,
         token,
-        ownerPid: process.pid
+        ownerPid: process.pid,
+        ttlMs
       };
     } catch (err) {
       if (err instanceof SecurityError) throw err;
@@ -4149,18 +4259,79 @@ function releaseLockSync(lockHandle) {
 }
 
 /**
- * Executes a function within the scope of a CAS advisory lock
+ * Executes a function within the scope of a CAS advisory lock.
+ * Supports optional cooperative lease renewal heartbeat via options.renew / options.heartbeat / options.renewIntervalMs.
  * @param {string} resourceName 
  * @param {Function} fn 
  * @param {object} [options]
  * @returns {Promise<any>}
  */
 async function withLock(resourceName, fn, options = {}) {
-  const ttlMs = options.ttlMs || 5000;
+  const ttlMs = (options && Number.isFinite(options.ttlMs) && options.ttlMs > 0) ? options.ttlMs : 5000;
   const lockHandle = await acquireLock(resourceName, ttlMs, options);
+  lockHandle.leaseLost = false;
+
+  const renewEnabled = Boolean(
+    options && (
+      options.renew === true ||
+      options.heartbeat === true ||
+      (Number.isFinite(options.renewIntervalMs) && options.renewIntervalMs > 0)
+    )
+  );
+
+  let stopped = false;
+  let timer = null;
+  let renewInFlight = null;
+
+  if (renewEnabled) {
+    const renewIntervalMs = (options && Number.isFinite(options.renewIntervalMs) && options.renewIntervalMs > 0)
+      ? Math.max(20, Math.floor(options.renewIntervalMs))
+      : Math.max(50, Math.floor(ttlMs / 3));
+
+    const scheduleRenewal = () => {
+      if (stopped) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (stopped) return;
+        renewInFlight = (async () => {
+          try {
+            const ok = await renewLock(lockHandle, ttlMs);
+            if (!ok) {
+              lockHandle.leaseLost = true;
+              if (typeof options.onLeaseLost === 'function') {
+                try { options.onLeaseLost(lockHandle); } catch {}
+              }
+              return;
+            }
+            if (!stopped) {
+              scheduleRenewal();
+            }
+          } catch {
+            lockHandle.leaseLost = true;
+          }
+        })().finally(() => {
+          renewInFlight = null;
+        });
+      }, renewIntervalMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    };
+
+    scheduleRenewal();
+  }
+
   try {
     return await fn(lockHandle);
   } finally {
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (renewInFlight) {
+      try { await renewInFlight; } catch {}
+    }
     await releaseLock(lockHandle);
   }
 }
@@ -5360,9 +5531,17 @@ function checkAndMarkRead(agentName, options = {}) {
 async function checkAndMarkReadAsync(agentName, options = {}) {
   const validatedLegacy = validateLegacyAgentName(agentName);
   const meshDir = (options && options.meshDir) || getMeshDir();
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
+  const chunkSize = (options && Number.isFinite(options.chunkSize) && options.chunkSize > 0)
+    ? Math.floor(options.chunkSize)
+    : 50;
   const markedMessages = [];
   const seenIds = new Set();
   const nowIso = new Date().toISOString();
+
+  const isAlreadyRead = (obj) => Boolean(obj && (obj.read === true || (obj.metadata && obj.metadata.read === true)));
 
   // 1. Mark unread v2 discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
   let cleanDiscrete = null;
@@ -5373,74 +5552,208 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
   if (cleanDiscrete) {
     const inboxDir = path.join(meshDir, 'inbox', cleanDiscrete);
     await assertNoSymlinkPath(inboxDir, meshDir);
-    let inboxDirExists = false;
+    let dirStatBefore = null;
     try {
       const dirStat = await fs.promises.lstat(inboxDir);
-      inboxDirExists = dirStat.isDirectory();
+      if (dirStat.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected in mesh path: "${inboxDir}"`);
+      }
+      if (dirStat.isDirectory()) {
+        dirStatBefore = dirStat;
+      }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
     }
 
-    if (inboxDirExists) {
-      const discreteMarked = await withLock(cleanDiscrete, async () => {
-        await assertNoSymlinkPath(inboxDir, meshDir);
-        let files;
-        try {
-          files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
-        } catch (err) {
-          if (err instanceof SecurityError) throw err;
-          return [];
-        }
+    if (dirStatBefore) {
+      // Pre-identify unread candidates outside the mailbox lock using fileEnvelopeCache
+      let files = [];
+      try {
+        files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        files = [];
+      }
 
-        const parsedFiles = [];
-        for (const f of files) {
-          if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
-          const sepIdx = f.indexOf('_');
-          parsedFiles.push({
-            file: f,
-            ts: parseInt(f.slice(0, sepIdx), 10) || 0,
-            idPart: f.slice(sepIdx + 1, -5)
-          });
-        }
-
-        parsedFiles.sort((a, b) => {
-          if (a.ts !== b.ts) return a.ts - b.ts;
-          return a.idPart.localeCompare(b.idPart);
+      const parsedFiles = [];
+      const scannedFileNames = new Set();
+      for (const f of files) {
+        if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
+        scannedFileNames.add(f);
+        const sepIdx = f.indexOf('_');
+        parsedFiles.push({
+          file: f,
+          ts: parseInt(f.slice(0, sepIdx), 10) || 0,
+          idPart: f.slice(sepIdx + 1, -5)
         });
+      }
 
-        const updatedList = [];
-        for (const item of parsedFiles) {
-          const fullPath = path.join(inboxDir, item.file);
+      parsedFiles.sort((a, b) => {
+        if (a.ts !== b.ts) return a.ts - b.ts;
+        return a.idPart.localeCompare(b.idPart);
+      });
+
+      const SCAN_CONCURRENCY = 16;
+      const workerCount = Math.min(SCAN_CONCURRENCY, parsedFiles.length);
+      const candidateFlags = new Array(parsedFiles.length).fill(false);
+      let nextIndex = 0;
+      let securityError = null;
+
+      const scanWorker = async () => {
+        while (nextIndex < parsedFiles.length && !securityError) {
+          const idx = nextIndex++;
+          const fullPath = path.join(inboxDir, parsedFiles[idx].file);
           try {
-            await assertNoSymlinkPath(fullPath, meshDir);
-            const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
+            const fileStat = await fs.promises.lstat(fullPath);
+            if (fileStat.isSymbolicLink()) {
+              throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
+            }
+            const cachedFile = fileEnvelopeCache.get(fullPath);
+            if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+              if (!isAlreadyRead(cachedFile.envelope)) {
+                candidateFlags[idx] = true;
+              }
+              continue;
+            }
+            const raw = await retryNtfsOperation(() =>
+              safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
+            );
             const parsed = JSON.parse(raw);
             if (!parsed || typeof parsed !== 'object') continue;
-            const alreadyRead = parsed.read === true || (parsed.metadata && parsed.metadata.read === true);
-            if (alreadyRead) continue;
-
-            const updated = {
-              ...parsed,
-              read: true,
-              readAt: parsed.readAt || nowIso
-            };
-            if (updated.metadata && typeof updated.metadata === 'object' && !Array.isArray(updated.metadata)) {
-              updated.metadata = { ...updated.metadata, read: true };
+            const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+            fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+            if (!isAlreadyRead(parsed)) {
+              candidateFlags[idx] = true;
             }
-
-            await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir });
-            invalidateInboxCache(inboxDir, fullPath);
-            updatedList.push(updated);
           } catch (err) {
-            if (err instanceof SecurityError) throw err;
+            if (err instanceof SecurityError) {
+              securityError = err;
+              return;
+            }
           }
         }
-        return updatedList;
-      }, { meshDir, ttlMs: 5000, timeoutMs: 10000 });
+      };
 
-      for (const msg of discreteMarked) {
-        if (msg && msg.id) seenIds.add(String(msg.id));
-        markedMessages.push(msg);
+      if (workerCount > 0) {
+        const workers = [];
+        for (let i = 0; i < workerCount; i++) {
+          workers.push(scanWorker());
+        }
+        await Promise.all(workers);
+      }
+
+      if (securityError) {
+        throw securityError;
+      }
+
+      const unreadCandidates = [];
+      for (let i = 0; i < parsedFiles.length; i++) {
+        if (candidateFlags[i]) {
+          unreadCandidates.push(parsedFiles[i]);
+        }
+      }
+
+      // Detect any new files that arrived while pre-scanning outside the lock
+      try {
+        const dirStatAfter = await fs.promises.lstat(inboxDir);
+        if (dirStatAfter.mtimeMs !== dirStatBefore.mtimeMs) {
+          const latestFiles = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
+          const newlyArrived = [];
+          for (const f of latestFiles) {
+            if (scannedFileNames.has(f) || !ENVELOPE_FILENAME_REGEX.test(f)) continue;
+            const sepIdx = f.indexOf('_');
+            newlyArrived.push({
+              file: f,
+              ts: parseInt(f.slice(0, sepIdx), 10) || 0,
+              idPart: f.slice(sepIdx + 1, -5)
+            });
+          }
+          if (newlyArrived.length > 0) {
+            newlyArrived.sort((a, b) => {
+              if (a.ts !== b.ts) return a.ts - b.ts;
+              return a.idPart.localeCompare(b.idPart);
+            });
+            unreadCandidates.push(...newlyArrived);
+          }
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
+
+      // Rewrite unread candidates in bounded chunks under a lease-renewed mailbox lock
+      for (let offset = 0; offset < unreadCandidates.length; offset += chunkSize) {
+        const chunk = unreadCandidates.slice(offset, offset + chunkSize);
+        const chunkMarked = await withLock(cleanDiscrete, async (lockHandle) => {
+          await assertNoSymlinkPath(inboxDir, meshDir);
+          const updatedList = [];
+          let anyMutated = false;
+
+          for (const item of chunk) {
+            if (lockHandle.leaseLost) break;
+            const fullPath = path.join(inboxDir, item.file);
+            try {
+              const fileStat = await fs.promises.lstat(fullPath);
+              if (fileStat.isSymbolicLink()) {
+                throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
+              }
+              const cachedFile = fileEnvelopeCache.get(fullPath);
+              if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs && isAlreadyRead(cachedFile.envelope)) {
+                continue;
+              }
+
+              const raw = await retryNtfsOperation(() =>
+                safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
+              );
+              const parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== 'object') continue;
+              if (isAlreadyRead(parsed)) {
+                fileEnvelopeCache.set(fullPath, {
+                  mtimeMs: fileStat.mtimeMs,
+                  envelope: freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed))
+                });
+                continue;
+              }
+
+              const updated = {
+                ...parsed,
+                read: true,
+                readAt: parsed.readAt || nowIso
+              };
+              if (updated.metadata && typeof updated.metadata === 'object' && !Array.isArray(updated.metadata)) {
+                updated.metadata = { ...updated.metadata, read: true };
+              }
+
+              await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), {
+                baseDir: meshDir,
+                fsync: shouldFsync
+              });
+              anyMutated = true;
+
+              try {
+                const updatedStat = await fs.promises.lstat(fullPath);
+                fileEnvelopeCache.set(fullPath, {
+                  mtimeMs: updatedStat.mtimeMs,
+                  envelope: freezeEnvelopeDeep(buildEnvelopeFromParsed(updated))
+                });
+              } catch {
+                fileEnvelopeCache.delete(fullPath);
+              }
+              updatedList.push(updated);
+            } catch (err) {
+              if (err instanceof SecurityError) throw err;
+            }
+          }
+
+          if (anyMutated) {
+            inboxDirCache.delete(inboxDir);
+          }
+          return updatedList;
+        }, { meshDir, ttlMs: 5000, timeoutMs: 10000, renew: true });
+
+        for (const msg of chunkMarked) {
+          if (msg && msg.id) seenIds.add(String(msg.id));
+          markedMessages.push(msg);
+        }
       }
     }
   }
@@ -5480,14 +5793,14 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
           }
         }
         if (mutated) {
-          await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir });
+          await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir, fsync: shouldFsync });
         }
         return unread;
       } catch (err) {
         if (err instanceof SecurityError) throw err;
         return [];
       }
-    }, { meshDir, ttlMs: 3000, timeoutMs: 10000 });
+    }, { meshDir, ttlMs: 3000, timeoutMs: 10000, renew: true });
 
     for (const msg of legacyMarked) {
       if (msg && msg.id && seenIds.has(String(msg.id))) continue;
@@ -6420,6 +6733,7 @@ module.exports = {
   MAX_TOMBSTONE_ENTRIES,
   acquireLock,
   acquireLockSync,
+  renewLock,
   releaseLock,
   releaseLockSync,
   withLock,
