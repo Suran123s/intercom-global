@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
@@ -13,10 +14,11 @@ const {
   isAclAuthorized,
   writeMcpAclFile
 } = require('../src/mcp/server');
-const { writeMessage, readInbox } = require('../src/core/mesh');
+const { writeMessage, readInbox, getInboxFile } = require('../src/core/mesh');
+const { registerAgent } = require('../src/core/registry');
 const { MessageEnvelope } = require('../src/core/message');
 const { consumeInterruptFlag } = require('../src/core/interrupter');
-const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+const { withIsolatedMeshEnv, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
 test('resolveBoundPrincipal binds INTERCOM_AGENT_ID, INTERCOM_AGENT_NAME, and rejects missing or unsafe identities', (t) => {
   const prevId = process.env.INTERCOM_AGENT_ID;
@@ -382,4 +384,230 @@ test('MCP ACL: loadMcpAcl rejects symlinked, group-writable, and world-writable 
     const loadedExt = loadMcpAcl({ aclFile: extAclPath, auditLogger: () => {} });
     assert.strictEqual(loadedExt.rules.length, 1);
   }
+});
+
+test('loadMcpAcl normalizes non-object, array, shorthand-map, and INTERCOM_MCP_ACL env inputs', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-acl-norm-');
+  const prevEnv = process.env.INTERCOM_MCP_ACL;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.INTERCOM_MCP_ACL;
+    else process.env.INTERCOM_MCP_ACL = prevEnv;
+  });
+  delete process.env.INTERCOM_MCP_ACL;
+
+  // Non-object options.acl
+  assert.deepStrictEqual(loadMcpAcl({ acl: 'invalid' }), { rules: [] });
+  assert.deepStrictEqual(loadMcpAcl({ acl: 123 }), { rules: [] });
+
+  // Array format with valid and invalid entries
+  const fromArray = loadMcpAcl({
+    acl: [
+      { caller: 'sup', action: 'READ', target: 'worker-1' },
+      { caller: '', action: 'read', target: 'worker-1' },
+      null
+    ]
+  });
+  assert.deepStrictEqual(fromArray, {
+    rules: [{ caller: 'sup', actions: ['read'], targets: ['worker-1'] }]
+  });
+
+  // Shorthand map format
+  const fromShorthand = loadMcpAcl({
+    acl: {
+      supervisor: {
+        read: ['worker-1', 'worker-2'],
+        interrupt: '*'
+      },
+      ignoredScalar: 'not-a-map',
+      ignoredArray: ['x']
+    }
+  });
+  assert.strictEqual(fromShorthand.rules.length, 2);
+  assert.strictEqual(isAclAuthorized(fromShorthand, 'supervisor', 'read', 'worker-2'), true);
+  assert.strictEqual(isAclAuthorized(fromShorthand, 'supervisor', 'interrupt', 'any-agent'), true);
+  assert.strictEqual(isAclAuthorized(fromShorthand, 'supervisor', 'clear', 'worker-1'), false);
+
+  // Valid INTERCOM_MCP_ACL JSON env var
+  process.env.INTERCOM_MCP_ACL = JSON.stringify([
+    { caller: 'env-sup', actions: ['watch'], targets: ['worker-9'] }
+  ]);
+  const fromEnv = loadMcpAcl({ meshDir, auditLogger: () => {} });
+  assert.strictEqual(isAclAuthorized(fromEnv, 'env-sup', 'watch', 'worker-9'), true);
+
+  // Invalid INTERCOM_MCP_ACL JSON env var fails closed and logs audit error
+  const logs = [];
+  process.env.INTERCOM_MCP_ACL = '{invalid-json';
+  const fromBadEnv = loadMcpAcl({ meshDir, auditLogger: (m) => logs.push(m) });
+  assert.deepStrictEqual(fromBadEnv, { rules: [] });
+  assert.ok(logs.some((l) => l.includes('[MCP AUDIT ERROR]') && /INTERCOM_MCP_ACL/.test(l)));
+});
+
+test('send_message and intercom_send deliver via Fast-Path HTTP when daemon responds 200', async (t) => {
+  const receivedBodies = [];
+  const mockDaemon = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk.toString(); });
+    req.on('end', () => {
+      if (req.url === '/api/intercom/send' && req.method === 'POST') {
+        receivedBodies.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+        return res.end(JSON.stringify({ status: 'DELIVERED_FAST_PATH' }));
+      }
+      res.writeHead(404, { 'Connection': 'close' });
+      res.end();
+    });
+  });
+
+  const port = await listenEphemeral(mockDaemon);
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-fastpath-', { port });
+  t.after(async () => {
+    await closeServer(mockDaemon);
+  });
+
+  const { handler } = createMcpToolHandler({
+    agentId: 'fast-sender',
+    meshDir,
+    auditLogger: () => {}
+  });
+
+  const sendRes = await handler({
+    params: {
+      name: 'send_message',
+      arguments: { recipient: 'fast-target', message: 'via fast path', priority: 'HIGH' }
+    }
+  });
+  assert.strictEqual(sendRes.isError, undefined);
+  const parsed = JSON.parse(sendRes.content[0].text);
+  assert.strictEqual(parsed.status, 'DELIVERED_FAST_PATH');
+  assert.strictEqual(parsed.envelope.sender, 'fast-sender');
+  assert.strictEqual(parsed.envelope.recipient, 'fast-target');
+
+  const legacyRes = await handler({
+    params: {
+      name: 'intercom_send',
+      arguments: { to: 'fast-target', message: 'legacy fast path' }
+    }
+  });
+  assert.strictEqual(legacyRes.isError, undefined);
+  assert.match(legacyRes.content[0].text, /Delivered message to fast-target/);
+  assert.strictEqual(receivedBodies.length, 2);
+});
+
+test('receive_messages with ack=true rewrites legacy inbox file to mark messages read', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-legacy-ack-');
+  const agent = 'legacy-worker';
+  const legacyFile = getInboxFile(agent, meshDir);
+  fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify([
+      {
+        id: 'legacy-msg-1',
+        from: 'coordinator',
+        to: agent,
+        message: 'legacy unread task',
+        read: false,
+        timestamp: new Date().toISOString()
+      }
+    ], null, 2),
+    'utf8'
+  );
+
+  const { handler } = createMcpToolHandler({
+    agentId: agent,
+    meshDir,
+    auditLogger: () => {}
+  });
+
+  const recvRes = await handler({
+    params: {
+      name: 'receive_messages',
+      arguments: { ack: true }
+    }
+  });
+  assert.strictEqual(recvRes.isError, undefined);
+  const parsed = JSON.parse(recvRes.content[0].text);
+  assert.strictEqual(parsed.count, 1);
+  assert.strictEqual(parsed.messages[0].id, 'legacy-msg-1');
+
+  const updatedList = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+  assert.strictEqual(updatedList[0].read, true);
+});
+
+test('get_agent_status, list_agents filters, unknown tool, and top-level error boundary', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-status-list-');
+
+  await registerAgent({ name: 'alpha-worker', role: 'worker', ide: 'vscode', meshDir });
+  await registerAgent({ name: 'beta-reviewer', role: 'reviewer', ide: 'cursor', meshDir });
+  // Create an ephemeral mailbox alongside a regular mailbox
+  await writeMessage('test_ephemeral_box', MessageEnvelope.create({
+    sender: 'sys',
+    recipient: 'test_ephemeral_box',
+    type: 'task_dispatch',
+    payload: { message: 'temp' }
+  }), { meshDir });
+  await writeMessage('steady-box', MessageEnvelope.create({
+    sender: 'sys',
+    recipient: 'steady-box',
+    type: 'task_dispatch',
+    payload: { message: 'steady' }
+  }), { meshDir });
+
+  const { handler } = createMcpToolHandler({
+    agentId: 'alpha-worker',
+    meshDir,
+    auditLogger: () => {}
+  });
+
+  // get_agent_status: registered agent
+  const foundStatus = await handler({
+    params: { name: 'get_agent_status', arguments: { agent: 'alpha-worker' } }
+  });
+  assert.strictEqual(foundStatus.isError, undefined);
+  const card = JSON.parse(foundStatus.content[0].text);
+  assert.strictEqual(card.name, 'alpha-worker');
+  assert.strictEqual(card.role, 'worker');
+  assert.strictEqual(card.ide, 'vscode');
+
+  // get_agent_status: missing agent
+  const missingStatus = await handler({
+    params: { name: 'get_agent_status', arguments: { agent: 'missing-agent' } }
+  });
+  assert.strictEqual(missingStatus.isError, undefined);
+  const missingPayload = JSON.parse(missingStatus.content[0].text);
+  assert.match(missingPayload.error, /not registered/i);
+
+  // list_agents: role & ide filters + include_ephemeral=false
+  const byRole = await handler({
+    params: { name: 'list_agents', arguments: { role: 'reviewer' } }
+  });
+  const byRoleData = JSON.parse(byRole.content[0].text);
+  assert.strictEqual(byRoleData.activeAgents.length, 1);
+  assert.strictEqual(byRoleData.activeAgents[0].name, 'beta-reviewer');
+  assert.ok(!byRoleData.mailboxes.some((m) => m.name === 'test_ephemeral_box'));
+
+  const byIde = await handler({
+    params: { name: 'list_agents', arguments: { ide: 'vscode', include_ephemeral: true } }
+  });
+  const byIdeData = JSON.parse(byIde.content[0].text);
+  assert.strictEqual(byIdeData.activeAgents.length, 1);
+  assert.strictEqual(byIdeData.activeAgents[0].name, 'alpha-worker');
+  assert.ok(byIdeData.mailboxes.some((m) => m.name === 'test_ephemeral_box'));
+
+  // Unknown tool
+  const unknownRes = await handler({
+    params: { name: 'no_such_tool', arguments: {} }
+  });
+  assert.strictEqual(unknownRes.isError, true);
+  assert.strictEqual(unknownRes.content[0].text, 'Unknown tool: no_such_tool');
+
+  // Top-level catch boundary (invalid recipient throws SecurityError)
+  const catchRes = await handler({
+    params: {
+      name: 'send_message',
+      arguments: { recipient: '../escape-attempt', message: 'boom' }
+    }
+  });
+  assert.strictEqual(catchRes.isError, true);
+  assert.match(catchRes.content[0].text, /Error executing send_message:/);
 });

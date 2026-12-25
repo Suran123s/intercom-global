@@ -15,6 +15,7 @@ const crypto = require('crypto');
 const {
   enqueueDlq,
   getDlq,
+  getDlqMessage,
   deleteDlqMessage,
   migrateLegacyDlqSync,
   getMessageStatus,
@@ -22,7 +23,16 @@ const {
   getDlqFile
 } = require('../src/core/dlq');
 const { DlqRetryDaemon, processDlqRetries } = require('../src/core/dlq-retry');
-const { readInbox, safeWriteJson, atomicWriteFileSync } = require('../src/core/mesh');
+const {
+  readInbox,
+  safeWriteJson,
+  atomicWriteFileSync,
+  pruneExpiredInbox,
+  compactMailboxes,
+  acquireLock,
+  releaseLock
+} = require('../src/core/mesh');
+const { spawnSync } = require('child_process');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
@@ -443,5 +453,200 @@ describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
     assert.equal(stateAfterA.failureReason, stateAfterB.failureReason);
     assert.equal(stateAfterA.nextRetryAt, stateAfterB.nextRetryAt);
     assert.deepEqual(stateAfterA, stateAfterB);
+  });
+
+  test('pruneExpiredInbox writes canonical normalized <id>.json DLQ records accessible by getDlqMessage, deleteDlqMessage, and CLI', (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-prune-expired-norm-');
+    const inboxDir = path.join(ctx.meshDir, 'inbox', 'expired_sync_agent');
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(inboxDir, { recursive: true });
+
+    const now = Date.now();
+    const expiredId = 'expired_sync_msg_01';
+    const msg = {
+      id: expiredId,
+      from: 'orchestrator',
+      to: 'expired_sync_agent',
+      epochMs: now - 30000,
+      ttl: 5000,
+      payload: { message: 'timed out in inbox' }
+    };
+    fs.writeFileSync(path.join(inboxDir, `${msg.epochMs}_${expiredId}.json`), JSON.stringify(msg), 'utf8');
+
+    const { active, pruned } = pruneExpiredInbox(inboxDir, dlqDir);
+    assert.equal(active.length, 0);
+    assert.equal(pruned.length, 1);
+
+    const canonicalFile = path.join(dlqDir, `${expiredId}.json`);
+    assert.equal(fs.existsSync(canonicalFile), true, 'Expired DLQ record must be written as <entryId>.json');
+
+    const fetched = getDlqMessage(expiredId);
+    assert.ok(fetched, 'getDlqMessage must resolve normalized expired record');
+    assert.equal(fetched.id, expiredId);
+    assert.equal(fetched.deadLetterReason, 'EXPIRED_TTL');
+    assert.equal(fetched.failureReason, 'EXPIRED_TTL');
+    assert.equal(fetched.lastError, 'EXPIRED_TTL');
+    assert.equal(fetched.isTransient, false);
+    assert.equal(fetched.retries, 0);
+    assert.equal(fetched.retryCount, 0);
+    assert.equal(typeof fetched.enqueuedAt, 'string');
+
+    // Verify CLI dlq list and dlq show succeed with EXPIRED_TTL and valid timestamp
+    const cliPath = path.join(__dirname, '../bin/intercom.js');
+    const listOut = spawnSync(process.execPath, [cliPath, 'dlq', 'list'], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: ctx.env
+    });
+    assert.equal(listOut.status, 0, `CLI dlq list failed: ${listOut.stderr}`);
+    assert.match(listOut.stdout, /EXPIRED_TTL/);
+    assert.equal(listOut.stdout.includes('Unknown error'), false);
+    assert.equal(listOut.stdout.includes('Enqueued : N/A'), false);
+
+    const showOut = spawnSync(process.execPath, [cliPath, 'dlq', 'show', expiredId], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: ctx.env
+    });
+    assert.equal(showOut.status, 0, `CLI dlq show failed: ${showOut.stderr}`);
+    assert.match(showOut.stdout, new RegExp(expiredId));
+    assert.match(showOut.stdout, /EXPIRED_TTL/);
+
+    assert.equal(deleteDlqMessage(expiredId), true);
+    assert.equal(getDlqMessage(expiredId), null);
+    assert.equal(fs.existsSync(canonicalFile), false);
+  });
+
+  test('compactMailboxes writes normalized expired DLQ records under dlq_storage lock and preserves inbox on lock timeout', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-compact-expired-norm-');
+    const inboxDir = path.join(ctx.meshDir, 'inbox', 'compact_expired_agent');
+    const dlqDir = path.join(ctx.meshDir, 'dlq');
+    fs.mkdirSync(inboxDir, { recursive: true });
+
+    const now = Date.now();
+    const expiredId = 'compact_expired_01';
+    const inboxFile = path.join(inboxDir, `${now - 60000}_${expiredId}.json`);
+    fs.writeFileSync(inboxFile, JSON.stringify({
+      id: expiredId,
+      from: 'sender_alpha',
+      to: 'compact_expired_agent',
+      epochMs: now - 60000,
+      ttl: 1000,
+      payload: { message: 'expired during compaction' }
+    }), 'utf8');
+
+    // While dlq_storage is locked, compactMailboxes must leave inbox file intact and record 'dlq' in skippedLocked
+    const handle = await acquireLock('dlq_storage', { ttlMs: 5000, timeoutMs: 2000, meshDir: ctx.meshDir });
+    try {
+      const lockedReport = await compactMailboxes({ meshDir: ctx.meshDir, dryRun: false });
+      assert.ok(lockedReport.skippedLocked.includes('dlq'));
+      assert.equal(lockedReport.prunedExpired, 0);
+      assert.equal(fs.existsSync(inboxFile), true, 'Expired inbox file must remain intact when dlq_storage lock times out');
+    } finally {
+      await releaseLock(handle);
+    }
+
+    // Once unlocked, compactMailboxes normalizes and writes <id>.json and removes inbox file
+    const report = await compactMailboxes({ meshDir: ctx.meshDir, dryRun: false });
+    assert.equal(report.prunedExpired, 1);
+    assert.equal(fs.existsSync(inboxFile), false);
+    assert.equal(fs.existsSync(path.join(dlqDir, `${expiredId}.json`)), true);
+
+    const record = getDlqMessage(expiredId);
+    assert.ok(record);
+    assert.equal(record.deadLetterReason, 'EXPIRED_TTL');
+    assert.equal(record.failureReason, 'EXPIRED_TTL');
+    assert.equal(record.lastError, 'EXPIRED_TTL');
+    assert.equal(record.isTransient, false);
+    assert.equal(record.retries, 0);
+    assert.equal(record.retryCount, 0);
+    assert.equal(typeof record.enqueuedAt, 'string');
+
+    // DlqRetryDaemon moves non-transient expired record to poison/ preserving EXPIRED_TTL reason
+    const daemon = new DlqRetryDaemon();
+    await daemon.processDlqOnce();
+    assert.equal(daemon.stats.poisoned, 1);
+    const poisonFile = path.join(daemon.poisonDir, `${expiredId}.json`);
+    assert.equal(fs.existsSync(poisonFile), true);
+    const poisoned = JSON.parse(fs.readFileSync(poisonFile, 'utf8'));
+    assert.equal(poisoned.failureReason, 'EXPIRED_TTL');
+    assert.equal(poisoned.lastError, 'EXPIRED_TTL');
+  });
+
+  test('getDlqMessage and deleteDlqMessage support legacy expired_<epochMs>_<id>.json files', (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-legacy-expired-fallback-');
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(dlqDir, { recursive: true });
+
+    const legacyId = 'legacy_expired_id_99';
+    const legacyPath = path.join(dlqDir, `expired_1700000000000_${legacyId}.json`);
+    fs.writeFileSync(legacyPath, JSON.stringify({
+      id: legacyId,
+      from: 'old_sender',
+      to: 'old_recipient',
+      deadLetterReason: 'EXPIRED_TTL'
+    }, null, 2), 'utf8');
+
+    const found = getDlqMessage(legacyId);
+    assert.ok(found, 'getDlqMessage must fall back to legacy expired_*.json files');
+    assert.equal(found.id, legacyId);
+    assert.equal(found.deadLetterReason, 'EXPIRED_TTL');
+
+    const cliPath = path.join(__dirname, '../bin/intercom.js');
+    const showOut = spawnSync(process.execPath, [cliPath, 'dlq', 'show', legacyId], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: ctx.env
+    });
+    assert.equal(showOut.status, 0, `CLI dlq show must succeed for legacy expired_ file: ${showOut.stderr}`);
+    assert.match(showOut.stdout, new RegExp(legacyId));
+
+    assert.equal(deleteDlqMessage(legacyId), true, 'deleteDlqMessage must unlink matching legacy expired_*.json file');
+    assert.equal(fs.existsSync(legacyPath), false);
+    assert.equal(getDlqMessage(legacyId), null);
+  });
+
+  test('concurrent DlqRetryDaemon claim protects DLQ item from deletion during compactMailboxes commit', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-concurrent-claim-compact-');
+    const daemon = new DlqRetryDaemon();
+    const msgId = crypto.randomUUID();
+
+    daemon.enqueueDeadLetter({
+      id: msgId,
+      sender: 'coordinator',
+      recipient: 'claim_target',
+      lastError: 'EBUSY: transient lock contention',
+      enqueuedAt: '2020-01-01T00:00:00.000Z',
+      payload: { keep: true }
+    });
+    const dlqFile = path.join(daemon.dlqDir, `${msgId}.json`);
+    const oldDate = new Date('2020-01-01T00:00:00.000Z');
+    fs.utimesSync(dlqFile, oldDate, oldDate);
+
+    let deliveryStartedResolve;
+    const deliveryStarted = new Promise((resolve) => { deliveryStartedResolve = resolve; });
+    let releaseDelivery;
+    const deliveryGate = new Promise((resolve) => { releaseDelivery = resolve; });
+
+    // Start DlqRetryDaemon so it claims the item and pauses in Phase 2
+    const retryPromise = daemon.processDlqOnce(async () => {
+      deliveryStartedResolve();
+      await deliveryGate;
+    });
+    await deliveryStarted;
+
+    // Run compactMailboxes with dlqTtlMs=0 while item is actively claimed
+    const compactReport = await compactMailboxes({
+      meshDir: ctx.meshDir,
+      dryRun: false,
+      dlqTtlMs: 0,
+      dlqMaxCount: 1
+    });
+    assert.equal(compactReport.prunedDlqFiles, 0, 'Actively claimed DLQ item must not be pruned by compaction');
+    assert.equal(fs.existsSync(dlqFile), true, 'Claimed DLQ file must remain until retry finishes');
+
+    releaseDelivery();
+    await retryPromise;
+    assert.equal(daemon.stats.retried, 1);
   });
 });

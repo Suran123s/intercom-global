@@ -9,7 +9,7 @@ const { CallToolRequestSchema, ListToolsRequestSchema } = require("@modelcontext
 const { MessageEnvelope } = require('../core/message');
 const {
   writeMessage,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   listActiveMailboxes,
   waitForUnread,
@@ -22,6 +22,7 @@ const {
   atomicWriteFile,
   assertNoSymlinkPath,
   safeReadFile,
+  SecurityError,
   DIR_MODE,
   FILE_MODE
 } = require('../core/mesh');
@@ -490,7 +491,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInbox(agent, { limit });
+        const envelopes = await readInboxAsync(agent, { limit });
         const sliced = envelopes.slice(0, limit);
 
         if (shouldAck && sliced.length > 0) {
@@ -527,7 +528,9 @@ function createMcpToolHandler(options = {}) {
                       await atomicWriteFile(legacyFile, JSON.stringify(list, null, 2), { baseDir: meshDir });
                     }
                   }
-                } catch {}
+                } catch (err) {
+                  if (err instanceof SecurityError) throw err;
+                }
               }, { meshDir });
             }
           }
@@ -659,7 +662,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInbox(forAgent);
+        const envelopes = await readInboxAsync(forAgent);
         const formatted = envelopes.map(e => {
           const raw = (e && typeof e.toJSON === 'function') ? e.toJSON() : e;
           return {

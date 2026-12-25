@@ -7,7 +7,7 @@ const { getBrokerConnectTarget, getMeshDir, getAgentDirPath } = require('../conf
 const {
   writeMessage,
   writeMessageSync,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   sanitizeName,
   validateLegacyAgentName,
@@ -692,7 +692,7 @@ class PiIntercomClient {
           const isDiscreteTarget = SAFE_IDENTIFIER_REGEX.test(validatedTarget);
           let messages = [];
           if (isDiscreteTarget) {
-            messages = await readInbox(validatedTarget, { meshDir });
+            messages = await readInboxAsync(validatedTarget, { meshDir });
           } else {
             const legacyFile = getInboxFile(validatedTarget, meshDir);
             await assertNoSymlinkPath(legacyFile, meshDir);

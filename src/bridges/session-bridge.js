@@ -8,12 +8,13 @@ const { getMeshDir } = require('../config');
 const {
   getInboxFile,
   getLegacyInboxLockKey,
-  readInbox,
+  readInboxAsync,
   ackMessage,
   withLock,
   atomicWriteFile,
   assertNoSymlinkPath,
   safeReadFile,
+  SecurityError,
   validateAgentName
 } = require('../core/mesh');
 const {
@@ -173,7 +174,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
         if (changed) {
           await atomicWriteFile(filePath, JSON.stringify(list, null, 2), { baseDir: meshDir });
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }, { meshDir });
   }
 
@@ -187,7 +190,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       for (const target of discreteTargets) {
         if (closed || childClosed) break;
         try {
-          const discreteMsgs = await readInbox(target, { meshDir });
+          const discreteMsgs = await readInboxAsync(target, { meshDir });
           const legacyReadIds = new Set();
           for (const msg of discreteMsgs) {
             if (!msg || msg.read) continue;
@@ -239,7 +242,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
               : getLegacyInboxLockKey(safeAgent);
             await markLegacyIdsRead(legacyFile, lockKey, legacyReadIds);
           }
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       }
 
       // 1. Session specific legacy fallback (write-gated persistence)
@@ -284,7 +289,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             if (modified) {
               await atomicWriteFile(sessionInboxFile, JSON.stringify(data, null, 2), { baseDir: meshDir });
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }, { meshDir });
       }
 
@@ -345,7 +352,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             if (modified) {
               await atomicWriteFile(inboxFile, JSON.stringify(allMsgs, null, 2), { baseDir: meshDir });
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }, { meshDir });
       }
     } finally {

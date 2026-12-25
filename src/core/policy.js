@@ -90,10 +90,54 @@ const NODE_FORBIDDEN_FLAGS = new Set([
   '--inspect-port',
   '--env-file',
   '--env-file-if-exists',
-  '--experimental-config-file'
+  '--experimental-config-file',
+  '--entry-url',
+  '--experimental-default-config-file',
+  '--debug-port'
 ]);
 
 const NODE_FORBIDDEN_SHORT_FLAG_CHARS = /[epri]/;
+
+const NODE_STANDALONE_INFO_FLAGS = new Set([
+  '-v',
+  '--version',
+  '-h',
+  '--help'
+]);
+
+const NODE_VALUE_FLAGS = new Set([
+  '--conditions',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--max-http-header-size',
+  '--stack-size',
+  '--openssl-config',
+  '--icu-data-dir',
+  '--redirect-warnings',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--report-signal',
+  '--title',
+  '--heapsnapshot-signal',
+  '--diagnostic-dir',
+  '--disable-warning',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--cpu-prof-interval',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--heap-prof-interval',
+  '--v8-pool-size',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--tls-cipher-list',
+  '--network-family-autoselection-attempt-timeout',
+  '--build-snapshot',
+  '--snapshot-blob'
+]);
 
 const DEFAULT_TRUSTED_SENDERS = new Set([
   'master',
@@ -220,10 +264,8 @@ function validateAllowedCommand(command, options = {}) {
  * @returns {{ ok: boolean, args?: string[], reason?: string }}
  */
 function validateSpawnArgs(args, options = {}) {
-  if (args === undefined || args === null) {
-    return { ok: true, args: [] };
-  }
-  if (!Array.isArray(args)) {
+  const normalizedArgs = (args === undefined || args === null) ? [] : args;
+  if (!Array.isArray(normalizedArgs)) {
     return {
       ok: false,
       reason: 'Policy guardrail rejected spawn args: args must be an array of strings'
@@ -235,7 +277,11 @@ function validateSpawnArgs(args, options = {}) {
   const isNodeCommand = cmdBase === 'node' || cmdBase === 'node.exe';
 
   const sanitized = [];
-  for (const arg of args) {
+  let seenDoubleDash = false;
+  let firstPositional = null;
+  let expectingFlagValue = false;
+
+  for (const arg of normalizedArgs) {
     if (typeof arg !== 'string') {
       return {
         ok: false,
@@ -249,9 +295,13 @@ function validateSpawnArgs(args, options = {}) {
       };
     }
     if (isNodeCommand) {
-      const eqIdx = arg.indexOf('=');
-      const rawFlag = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
-      if (rawFlag.startsWith('--')) {
+      if (expectingFlagValue) {
+        expectingFlagValue = false;
+      } else if (!seenDoubleDash && arg === '--') {
+        seenDoubleDash = true;
+      } else if (!seenDoubleDash && arg.startsWith('--')) {
+        const eqIdx = arg.indexOf('=');
+        const rawFlag = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
         const normalizedFlag = rawFlag.replace(/_/g, '-');
         if (NODE_FORBIDDEN_FLAGS.has(normalizedFlag) || normalizedFlag.startsWith('--inspect')) {
           return {
@@ -259,7 +309,12 @@ function validateSpawnArgs(args, options = {}) {
             reason: `Policy guardrail rejected spawn args: Node.js flag "${normalizedFlag}" is not permitted`
           };
         }
-      } else if (rawFlag.startsWith('-')) {
+        if (eqIdx === -1 && NODE_VALUE_FLAGS.has(normalizedFlag)) {
+          expectingFlagValue = true;
+        }
+      } else if (!seenDoubleDash && arg.startsWith('-')) {
+        const eqIdx = arg.indexOf('=');
+        const rawFlag = (eqIdx !== -1 ? arg.slice(0, eqIdx) : arg).toLowerCase();
         if (
           rawFlag === '-' ||
           NODE_FORBIDDEN_FLAGS.has(rawFlag) ||
@@ -270,10 +325,34 @@ function validateSpawnArgs(args, options = {}) {
             reason: `Policy guardrail rejected spawn args: Node.js flag "${rawFlag}" is not permitted`
           };
         }
+        if (eqIdx === -1 && arg === '-C') {
+          expectingFlagValue = true;
+        }
+      } else if (firstPositional === null && arg.trim() !== '') {
+        firstPositional = arg;
+        if (firstPositional.toLowerCase() === 'inspect') {
+          return {
+            ok: false,
+            reason: 'Policy guardrail rejected spawn args: Node.js subcommand "inspect" is not permitted'
+          };
+        }
       }
     }
     sanitized.push(arg);
   }
+
+  if (isNodeCommand && firstPositional === null) {
+    const isStandaloneInfoOnly =
+      sanitized.length > 0 &&
+      sanitized.every((arg) => NODE_STANDALONE_INFO_FLAGS.has(arg));
+    if (!isStandaloneInfoOnly) {
+      return {
+        ok: false,
+        reason: 'Policy guardrail rejected spawn args: Node.js invocation requires an explicit script path (implicit stdin execution is not permitted)'
+      };
+    }
+  }
+
   return { ok: true, args: sanitized };
 }
 
