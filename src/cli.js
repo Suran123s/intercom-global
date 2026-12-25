@@ -370,14 +370,31 @@ async function run(rawArgv = process.argv.slice(2)) {
                 dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
               }
             }
-            if (eventName === 'ping' || eventName === 'shutdown') return;
             if (dataLines.length === 0) return;
             const dataPayload = dataLines.join('\n');
-            try {
-              const parsed = JSON.parse(dataPayload);
-              printMessage(parsed);
-            } catch {
-              console.log(`[RAW]: ${dataPayload}`);
+            switch (eventName) {
+              case 'message': {
+                try {
+                  const parsed = JSON.parse(dataPayload);
+                  printMessage(parsed);
+                } catch {
+                  console.log(`[RAW]: ${dataPayload}`);
+                }
+                break;
+              }
+              case 'interrupt': {
+                try {
+                  const parsed = JSON.parse(dataPayload);
+                  printInterrupt(parsed);
+                } catch {
+                  console.log(`[INTERRUPT RAW]: ${dataPayload}`);
+                }
+                break;
+              }
+              case 'ping':
+              case 'shutdown':
+              default:
+                return;
             }
           };
 
@@ -1373,6 +1390,17 @@ function printMessage(msg) {
   const payloadStr = typeof msg.payload === 'object' ? JSON.stringify(msg.payload, null, 2) : String(msg.payload);
   console.log(`  PAYLOAD:\n${payloadStr}`);
   console.log(`--------------------------------------------------------------------------------`);
+}
+
+function printInterrupt(evt) {
+  const ts = (evt && evt.timestamp) || new Date().toISOString();
+  const target = (evt && (evt.target || evt.agent)) || 'unknown';
+  const priority = (evt && evt.priority) || 'CRITICAL';
+  const reason = (evt && evt.reason) || 'Interrupt requested';
+  console.log(`\n================================================================================`);
+  console.log(`[INTERRUPT ${ts}] TARGET: ${target}  |  PRIORITY: ${priority}`);
+  console.log(`  REASON: ${reason}`);
+  console.log(`================================================================================`);
 }
 
 async function startFileMeshWatcher(agentName, options = {}) {
