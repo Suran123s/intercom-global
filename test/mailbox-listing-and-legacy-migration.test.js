@@ -488,3 +488,35 @@ test('fallback read-merge surfaces unread legacy messages when migration cannot 
   assert.deepStrictEqual(totalsEntry, { name: agent, total: 2 });
   assert.strictEqual(fs.existsSync(legacyFile), true, 'Legacy file must remain intact on fallback');
 });
+
+test('migrating and fallback-merging timestampless legacy entries preserves original array order', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-legacy-order-');
+  clearMeshCache();
+
+  // Reverse-alphabetical IDs without timestamps would flip order if assigned identical epochMs
+  const orderedItems = [
+    { id: 'leg-z-first', from: 'master', message: 'first', read: false },
+    { id: 'leg-m-second', from: 'master', message: 'second', read: false },
+    { id: 'leg-a-third', from: 'master', message: 'third', read: false }
+  ];
+  const expectedIds = orderedItems.map((m) => m.id);
+
+  // 1. Sync migration
+  fs.writeFileSync(getInboxFile('ordersync', meshDir), JSON.stringify(orderedItems));
+  const syncMigrated = readInboxSync('ordersync', { meshDir });
+  assert.deepStrictEqual(syncMigrated.map((m) => m.id), expectedIds);
+
+  // 2. Async migration
+  fs.writeFileSync(getInboxFile('orderasync', meshDir), JSON.stringify(orderedItems));
+  const asyncMigrated = await readInboxAsync('orderasync', { meshDir });
+  assert.deepStrictEqual(asyncMigrated.map((m) => m.id), expectedIds);
+
+  // 3. Fallback read-merge under held lock
+  fs.writeFileSync(getInboxFile('orderfallback', meshDir), JSON.stringify(orderedItems));
+  const lockHandle = await acquireLock('orderfallback', { meshDir, ttlMs: 10000, timeoutMs: 2000 });
+  t.after(async () => {
+    try { await releaseLock(lockHandle); } catch {}
+  });
+  const fallbackMerged = await readInboxAsync('orderfallback', { meshDir, migrationLockTimeoutMs: 60 });
+  assert.deepStrictEqual(fallbackMerged.map((m) => m.id), expectedIds);
+});
