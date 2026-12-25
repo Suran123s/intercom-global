@@ -990,6 +990,15 @@ function isEnvelopeExpired(msg, now = Date.now()) {
   return false;
 }
 
+/**
+ * Checks if a message envelope or legacy inbox entry has been marked read.
+ * @param {object} env
+ * @returns {boolean}
+ */
+function isEnvelopeRead(env) {
+  return Boolean(env && (env.read === true || (env.metadata && env.metadata.read === true)));
+}
+
 function buildExpiredDlqRecord(msg) {
   const { normalizeDlqRecord } = require('./dlq');
   let entryId;
@@ -3446,7 +3455,7 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
   const inboxDir = await getInboxDirAsync(cleanRecipient);
 
   // Check immediately
-  const initial = await readInboxAsync(cleanRecipient);
+  const initial = (await readInboxAsync(cleanRecipient)).filter((msg) => !isEnvelopeRead(msg));
   if (initial.length > 0) return initial;
 
   let lastMtimeMs = 0;
@@ -3494,10 +3503,10 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
           }
         }
 
-        const msgs = await readInboxAsync(cleanRecipient);
-        if (!resolved && msgs.length > 0) {
+        const unread = (await readInboxAsync(cleanRecipient)).filter((msg) => !isEnvelopeRead(msg));
+        if (!resolved && unread.length > 0) {
           cleanup();
-          resolve(msgs);
+          resolve(unread);
           return;
         }
       } catch {
@@ -5204,6 +5213,7 @@ module.exports = {
   HeartbeatRegistry,
   pruneExpiredInbox,
   isEnvelopeExpired,
+  isEnvelopeRead,
   get SubscriptionFilter() {
     return require('./fast-queue').SubscriptionFilter;
   },
