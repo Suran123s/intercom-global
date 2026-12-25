@@ -37,6 +37,33 @@ class LockTimeoutError(TimeoutError):
     """Raised when a CAS directory advisory lock cannot be acquired before timeout."""
 
 
+def _ensure_mesh_dir(mesh_dir: Path) -> Path:
+    """Verify mesh_dir is not a symlink or non-directory, create if missing, and enforce DIR_MODE on POSIX."""
+    mesh_path = Path(mesh_dir)
+    try:
+        st = os.lstat(mesh_path)
+    except FileNotFoundError:
+        try:
+            mesh_path.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+        except FileExistsError:
+            pass
+        st = os.lstat(mesh_path)
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise SecurityError(f"Symlink rejected at mesh directory: {mesh_path}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise SecurityError(f"Non-directory rejected at mesh directory: {mesh_path}")
+
+    if stat.S_ISLNK(st.st_mode):
+        raise SecurityError(f"Symlink rejected at mesh directory: {mesh_path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SecurityError(f"Non-directory rejected at mesh directory: {mesh_path}")
+
+    if sys.platform != "win32" and stat.S_IMODE(st.st_mode) != DIR_MODE:
+        os.chmod(mesh_path, DIR_MODE)
+    return mesh_path
+
+
 def validate_agent_name(agent_name: str) -> str:
     """Strictly validate an agent identifier, rejecting traversal, separators, null/control bytes, and DOS devices."""
     if not isinstance(agent_name, str) or not agent_name or agent_name != agent_name.strip():
@@ -52,6 +79,35 @@ def validate_agent_name(agent_name: str) -> str:
             f"Invalid agent_name {agent_name!r}: only [a-zA-Z0-9_-]+ characters are allowed"
         )
     return agent_name
+
+
+def _sanitize_legacy_name(name: str) -> str:
+    """Mirror Node.js sanitizeName() for legacy monolithic mailbox basenames."""
+    if not isinstance(name, str):
+        return "unknown"
+    cleaned_sep = name.replace("\x00", "").replace("\\", "/")
+    base = cleaned_sep.rstrip("/").split("/")[-1] if cleaned_sep else ""
+    clean = re.sub(r"[^a-zA-Z0-9_\-#.]", "_", base)
+    clean = re.sub(r"^\.+", "", clean)
+    if not clean:
+        return "unknown"
+    if DOS_DEVICE_REGEX.match(clean):
+        clean = f"safe_{clean}"
+    return clean
+
+
+def get_legacy_inbox_lock_key(agent_name: str) -> str:
+    """Derive canonical legacy_inbox_<normalized> lock key matching Node.js getLegacyInboxLockKey()."""
+    raw = str(agent_name or "unknown").lower().strip()
+    if "#" in raw:
+        parts = raw.split("#")
+        agent = _sanitize_legacy_name(parts[0])
+        session = _sanitize_legacy_name("-".join(parts[1:]))
+        base = f"{agent}-{session}"
+    else:
+        base = _sanitize_legacy_name(raw)
+    normalized = re.sub(r"[^a-zA-Z0-9_\-]", "_", base.lower())
+    return f"legacy_inbox_{normalized or 'unknown'}"
 
 
 def _is_contained_path(target: Path, base_dir: Path) -> bool:
@@ -352,11 +408,7 @@ def acquire_lock(
 ) -> dict:
     """Acquire a Node-compatible CAS directory advisory lock under mesh/locks/<resource>.lock."""
     clean_name = validate_agent_name(resource_name)
-    active_mesh_dir = Path(mesh_dir) if mesh_dir is not None else get_mesh_dir()
-    if active_mesh_dir.is_symlink():
-        raise SecurityError(f"Symlink rejected at mesh directory: {active_mesh_dir}")
-    if not active_mesh_dir.exists():
-        active_mesh_dir.mkdir(parents=True, exist_ok=True)
+    active_mesh_dir = _ensure_mesh_dir(Path(mesh_dir) if mesh_dir is not None else get_mesh_dir())
 
     locks_dir = active_mesh_dir / "locks"
     _assert_contained_non_symlink(locks_dir, active_mesh_dir, "locks directory")
@@ -603,8 +655,7 @@ def get_daemon_port(default_port: int = 4150) -> int:
     return default_port
 
 
-MESH_DIR = get_mesh_dir()
-MESH_DIR.mkdir(parents=True, exist_ok=True)
+MESH_DIR = _ensure_mesh_dir(get_mesh_dir())
 
 try:
     from google.antigravity import Agent
@@ -736,7 +787,7 @@ def check_inbox(
     if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
             with with_lock(
-                f"legacy_inbox_{clean_agent}",
+                get_legacy_inbox_lock_key(clean_agent),
                 ttl_ms=lock_ttl_ms,
                 timeout_ms=lock_timeout_ms,
                 mesh_dir=mesh_dir,
@@ -789,8 +840,7 @@ def check_inbox(
 
 
 def main():
-    mesh_dir = get_mesh_dir()
-    mesh_dir.mkdir(parents=True, exist_ok=True)
+    mesh_dir = _ensure_mesh_dir(get_mesh_dir())
     broker_port = get_broker_port()
     daemon_port = get_daemon_port()
 

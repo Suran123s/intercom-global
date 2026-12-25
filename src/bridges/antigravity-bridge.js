@@ -12,6 +12,7 @@ const {
   atomicWriteFileSync,
   withLock,
   withLockSync,
+  getLegacyInboxLockKey,
   validateAgentName,
   resolveSafePath,
   assertNoSymlinkPath,
@@ -348,7 +349,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     const meshDir = (options && options.meshDir) || getMeshDir();
     const legacyPath = path.join(meshDir, 'antigravity.json');
     if (fs.existsSync(legacyPath)) {
-      await withLock('legacy_inbox_antigravity', async () => {
+      await withLock(getLegacyInboxLockKey('antigravity'), async () => {
         if (!fs.existsSync(legacyPath)) return;
         const raw = await retryNtfsOperation(() => safeReadFile(legacyPath, 'utf8', { baseDir: meshDir }));
         const list = JSON.parse(raw);

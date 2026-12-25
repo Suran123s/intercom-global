@@ -122,6 +122,7 @@ class MessageEnvelope {
           : (data.payload || {});
 
     if (data.read !== undefined) this.read = Boolean(data.read);
+    if (data.readAt !== undefined) this.readAt = String(data.readAt);
     if (data.status !== undefined) this.status = String(data.status);
     if (data.statusUpdatedAt !== undefined) this.statusUpdatedAt = String(data.statusUpdatedAt);
     if (data.result !== undefined) this.result = data.result;
@@ -233,6 +234,7 @@ class MessageEnvelope {
     if (this.correlationId) obj.correlationId = this.correlationId;
     if (this.parentId) obj.parentId = this.parentId;
     if (this.metadata) obj.metadata = this.metadata;
+    if (this.readAt !== undefined) obj.readAt = this.readAt;
     if (this.status !== undefined) obj.status = this.status;
     if (this.statusUpdatedAt !== undefined) obj.statusUpdatedAt = this.statusUpdatedAt;
     if (this.result !== undefined) obj.result = this.result;

@@ -365,8 +365,21 @@ function safeMkdirSync(dirPath, options = {}) {
  * @param {object} [options]
  */
 async function safeReadFile(filePath, encoding = 'utf8', options = {}) {
-  const baseDir = options.baseDir || null;
-  await assertNoSymlinkPath(filePath, baseDir);
+  const opts = options || {};
+  const baseDir = opts.baseDir || null;
+  if (!opts.skipParentWalk) {
+    await assertNoSymlinkPath(filePath, baseDir);
+  } else if (IS_WIN || !O_NOFOLLOW) {
+    try {
+      const st = await fs.promises.lstat(filePath);
+      if (st.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected during read: "${filePath}"`);
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      if (err && err.code !== 'ENOENT') throw err;
+    }
+  }
 
   if (IS_WIN || !O_NOFOLLOW) {
     return await fs.promises.readFile(filePath, encoding);

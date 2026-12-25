@@ -7,10 +7,14 @@ const readline = require('readline');
 const { getMeshDir } = require('../config');
 const {
   getInboxFile,
-  readInbox,
+  getLegacyInboxLockKey,
+  readInboxAsync,
   ackMessage,
   withLock,
   atomicWriteFile,
+  assertNoSymlinkPath,
+  safeReadFile,
+  SecurityError,
   validateAgentName
 } = require('../core/mesh');
 const {
@@ -155,7 +159,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     if (!idsSet || idsSet.size === 0 || !fs.existsSync(filePath)) return;
     await withLock(lockKey, async () => {
       try {
-        const raw = await fsPromises.readFile(filePath, 'utf8');
+        await assertNoSymlinkPath(filePath, meshDir);
+        if (!fs.existsSync(filePath)) return;
+        const raw = await safeReadFile(filePath, 'utf8', { baseDir: meshDir });
         const list = JSON.parse(raw);
         if (!Array.isArray(list)) return;
         let changed = false;
@@ -166,9 +172,11 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
           }
         }
         if (changed) {
-          await atomicWriteFile(filePath, JSON.stringify(list, null, 2));
+          await atomicWriteFile(filePath, JSON.stringify(list, null, 2), { baseDir: meshDir });
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }, { meshDir });
   }
 
@@ -182,7 +190,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       for (const target of discreteTargets) {
         if (closed || childClosed) break;
         try {
-          const discreteMsgs = await readInbox(target, { meshDir });
+          const discreteMsgs = await readInboxAsync(target, { meshDir });
           const legacyReadIds = new Set();
           for (const msg of discreteMsgs) {
             if (!msg || msg.read) continue;
@@ -230,18 +238,22 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
           if (legacyReadIds.size > 0) {
             const legacyFile = target === sessionDiscreteTarget ? sessionInboxFile : inboxFile;
             const lockKey = target === sessionDiscreteTarget
-              ? `legacy_inbox_${safeAgent}_${safeSession}`
-              : `legacy_inbox_${safeAgent}`;
+              ? getLegacyInboxLockKey(`${safeAgent}#${safeSession}`)
+              : getLegacyInboxLockKey(safeAgent);
             await markLegacyIdsRead(legacyFile, lockKey, legacyReadIds);
           }
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       }
 
       // 1. Session specific legacy fallback (write-gated persistence)
       if (!closed && !childClosed && fs.existsSync(sessionInboxFile)) {
-        await withLock(`legacy_inbox_${safeAgent}_${safeSession}`, async () => {
+        await withLock(getLegacyInboxLockKey(`${safeAgent}#${safeSession}`), async () => {
           try {
-            const dataStr = await fsPromises.readFile(sessionInboxFile, 'utf8');
+            await assertNoSymlinkPath(sessionInboxFile, meshDir);
+            if (!fs.existsSync(sessionInboxFile)) return;
+            const dataStr = await safeReadFile(sessionInboxFile, 'utf8', { baseDir: meshDir });
             const data = JSON.parse(dataStr);
             if (!Array.isArray(data)) return;
             let modified = false;
@@ -275,17 +287,21 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
 
             if (modified) {
-              await atomicWriteFile(sessionInboxFile, JSON.stringify(data, null, 2));
+              await atomicWriteFile(sessionInboxFile, JSON.stringify(data, null, 2), { baseDir: meshDir });
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }, { meshDir });
       }
 
       // 2. Targeted general legacy fallback (write-gated persistence)
       if (!closed && !childClosed && fs.existsSync(inboxFile)) {
-        await withLock(`legacy_inbox_${safeAgent}`, async () => {
+        await withLock(getLegacyInboxLockKey(safeAgent), async () => {
           try {
-            const allMsgsStr = await fsPromises.readFile(inboxFile, 'utf8');
+            await assertNoSymlinkPath(inboxFile, meshDir);
+            if (!fs.existsSync(inboxFile)) return;
+            const allMsgsStr = await safeReadFile(inboxFile, 'utf8', { baseDir: meshDir });
             const allMsgs = JSON.parse(allMsgsStr);
             if (!Array.isArray(allMsgs)) return;
             let modified = false;
@@ -334,9 +350,11 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
 
             if (modified) {
-              await atomicWriteFile(inboxFile, JSON.stringify(allMsgs, null, 2));
+              await atomicWriteFile(inboxFile, JSON.stringify(allMsgs, null, 2), { baseDir: meshDir });
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }, { meshDir });
       }
     } finally {

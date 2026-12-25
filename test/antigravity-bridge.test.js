@@ -10,7 +10,8 @@ const {
   routeMessageToAntigravity,
   readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
-const { withLock } = require('../src/core/mesh');
+const { withLock, ensureMeshDirs } = require('../src/core/mesh');
+const { SecurityError } = require('../src/core/safe-fs');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 const PY_SDK_PATH = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
@@ -375,4 +376,185 @@ print(json.dumps([m.get("id") for m in msgs]))
   });
   assert.deepStrictEqual(JSON.parse(out2.trim()), ['discrete-sym']);
   assert.strictEqual(JSON.parse(fs.readFileSync(legacyFile, 'utf8'))[0].read, false);
+});
+
+test('antigravity-sdk.py & mesh.js: enforces 0o700 on fresh mesh dirs and tightens existing 0o755 dirs', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-mesh-perms-');
+  const isPosix = process.platform !== 'win32';
+
+  const assertMode700 = (dirPath, label) => {
+    assert.strictEqual(fs.existsSync(dirPath), true, `${label} should exist`);
+    if (isPosix) {
+      const mode = fs.lstatSync(dirPath).mode & 0o777;
+      assert.strictEqual(
+        mode,
+        0o700,
+        `${label} expected mode 0o700, got 0o${mode.toString(8)}`
+      );
+    }
+  };
+
+  // 1. Python module import: fresh creation and existing 0o755 tightening
+  const pyImportFresh = path.join(root, 'py-import-fresh', 'mesh');
+  const pyImportLoose = path.join(root, 'py-import-loose');
+  fs.mkdirSync(pyImportLoose, { recursive: true, mode: 0o755 });
+  if (isPosix) fs.chmodSync(pyImportLoose, 0o755);
+
+  const importScript = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print("IMPORT_OK")
+`;
+  for (const [targetDir, label] of [
+    [pyImportFresh, 'python import fresh mesh_dir'],
+    [pyImportLoose, 'python import existing 0o755 mesh_dir']
+  ]) {
+    const out = execFileSync('python3', ['-B', '-c', importScript, PY_SDK_PATH], {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: targetDir },
+      encoding: 'utf8'
+    });
+    assert.ok(out.includes('IMPORT_OK'));
+    assertMode700(targetDir, label);
+  }
+
+  // 2. Python acquire_lock & main: fresh creation and existing 0o755 tightening
+  const pyLockFresh = path.join(root, 'py-lock-fresh', 'mesh');
+  const pyLockLoose = path.join(root, 'py-lock-loose');
+  fs.mkdirSync(pyLockLoose, { recursive: true, mode: 0o755 });
+  if (isPosix) fs.chmodSync(pyLockLoose, 0o755);
+
+  const pyMainFresh = path.join(root, 'py-main-fresh', 'mesh');
+  const pyMainLoose = path.join(root, 'py-main-loose');
+  fs.mkdirSync(pyMainLoose, { recursive: true, mode: 0o755 });
+  if (isPosix) fs.chmodSync(pyMainLoose, 0o755);
+
+  const lockAndMainScript = `
+import importlib.util, os, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+for lock_target in (Path(sys.argv[2]), Path(sys.argv[3])):
+    handle = mod.acquire_lock("perm_check", ttl_ms=2000, timeout_ms=2000, mesh_dir=lock_target)
+    mod.release_lock(handle)
+
+for main_target in (sys.argv[4], sys.argv[5]):
+    os.environ["INTERCOM_MESH_DIR"] = main_target
+    mod.main()
+
+print("LOCK_AND_MAIN_OK")
+`;
+  const lockMainOut = execFileSync(
+    'python3',
+    ['-B', '-c', lockAndMainScript, PY_SDK_PATH, pyLockFresh, pyLockLoose, pyMainFresh, pyMainLoose],
+    {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+      encoding: 'utf8'
+    }
+  );
+  assert.ok(lockMainOut.includes('LOCK_AND_MAIN_OK'));
+  assertMode700(pyLockFresh, 'python acquire_lock fresh mesh_dir');
+  assertMode700(pyLockLoose, 'python acquire_lock existing 0o755 mesh_dir');
+  assertMode700(pyMainFresh, 'python main fresh mesh_dir');
+  assertMode700(pyMainLoose, 'python main existing 0o755 mesh_dir');
+
+  // 3. Node ensureMeshDirs: fresh creation and existing 0o755 tightening
+  const nodeFresh = path.join(root, 'node-fresh', 'mesh');
+  ensureMeshDirs(nodeFresh);
+  assertMode700(nodeFresh, 'node ensureMeshDirs fresh meshDir');
+  assertMode700(path.join(nodeFresh, 'inbox'), 'node ensureMeshDirs fresh inbox');
+
+  const nodeLoose = path.join(root, 'node-loose');
+  const nodeLooseInbox = path.join(nodeLoose, 'inbox');
+  fs.mkdirSync(nodeLooseInbox, { recursive: true, mode: 0o755 });
+  if (isPosix) {
+    fs.chmodSync(nodeLoose, 0o755);
+    fs.chmodSync(nodeLooseInbox, 0o755);
+  }
+  ensureMeshDirs(nodeLoose);
+  assertMode700(nodeLoose, 'node ensureMeshDirs existing 0o755 meshDir');
+  assertMode700(nodeLooseInbox, 'node ensureMeshDirs existing 0o755 inbox');
+});
+
+test('antigravity-sdk.py & mesh.js: rejects symlinked, dangling-symlink, and non-directory mesh roots', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-mesh-symlink-');
+  const outsideTarget = path.join(root, 'outside-mesh-target');
+  fs.mkdirSync(outsideTarget, { recursive: true });
+
+  const symlinkMesh = path.join(root, 'mesh-symlink');
+  fs.symlinkSync(outsideTarget, symlinkMesh, 'dir');
+
+  const danglingMesh = path.join(root, 'mesh-dangling-symlink');
+  fs.symlinkSync(path.join(root, 'does-not-exist-target'), danglingMesh, 'dir');
+
+  const fileMesh = path.join(root, 'mesh-regular-file');
+  fs.writeFileSync(fileMesh, 'not a directory', 'utf8');
+
+  // 1. Python module import rejects symlink, dangling symlink, and regular file with SecurityError
+  const importRejectScript = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(mod)
+    raise AssertionError("Expected SecurityError during module import")
+except Exception as err:
+    assert type(err).__name__ == "SecurityError", f"Expected SecurityError, got {type(err).__name__}: {err}"
+    print("IMPORT_REJECTED_OK")
+`;
+  for (const badPath of [symlinkMesh, danglingMesh, fileMesh]) {
+    const out = execFileSync('python3', ['-B', '-c', importRejectScript, PY_SDK_PATH], {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: badPath },
+      encoding: 'utf8'
+    });
+    assert.ok(out.includes('IMPORT_REJECTED_OK'), `Import should reject ${badPath}`);
+  }
+
+  // 2. Python acquire_lock and main reject symlink, dangling symlink, and regular file with SecurityError
+  const runtimeRejectScript = `
+import importlib.util, os, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+for bad in sys.argv[2:]:
+    bad_path = Path(bad)
+    try:
+        mod.acquire_lock("symlink_check", ttl_ms=1000, timeout_ms=500, mesh_dir=bad_path)
+        raise AssertionError(f"Expected SecurityError from acquire_lock for {bad}")
+    except mod.SecurityError:
+        pass
+
+    os.environ["INTERCOM_MESH_DIR"] = bad
+    try:
+        mod.main()
+        raise AssertionError(f"Expected SecurityError from main for {bad}")
+    except mod.SecurityError:
+        pass
+
+print("RUNTIME_REJECTED_OK")
+`;
+  const runtimeOut = execFileSync(
+    'python3',
+    ['-B', '-c', runtimeRejectScript, PY_SDK_PATH, symlinkMesh, danglingMesh, fileMesh],
+    {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+      encoding: 'utf8'
+    }
+  );
+  assert.ok(runtimeOut.includes('RUNTIME_REJECTED_OK'));
+
+  // 3. Node ensureMeshDirs rejects symlink and dangling symlink with SecurityError
+  assert.throws(() => ensureMeshDirs(symlinkMesh), SecurityError);
+  assert.throws(() => ensureMeshDirs(danglingMesh), SecurityError);
 });
