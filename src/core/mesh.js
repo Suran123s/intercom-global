@@ -3933,6 +3933,7 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const lockDir = resolveSafePath(locksDir, `${cleanName}.lock`);
   const metaFile = path.join(lockDir, 'metadata.json');
   const startTime = Date.now();
+  const waitStartMs = performance.now();
   const token = crypto.randomUUID();
 
   while (Date.now() - startTime < timeoutMs) {
@@ -3950,6 +3951,7 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
         throw writeErr;
       }
 
+      try { metrics.recordLockWait('async', Math.max(0, performance.now() - waitStartMs)); } catch {}
       return {
         lockDir,
         resourceName: cleanName,
@@ -3964,6 +3966,7 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
       if (err.code !== 'EEXIST') {
         throw err;
       }
+      try { metrics.recordLockContention('async'); } catch {}
 
       let observed = null;
       let isStale = false;
@@ -3983,6 +3986,7 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
               const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
               await safeRename(lockDir, stalePurgeDir, { baseDir: meshDir });
               await cleanupLockDirAsync(stalePurgeDir);
+              try { metrics.recordLockStaleReclaim('async'); } catch {}
             }
           } catch (reclaimErr) {
             if (reclaimErr instanceof SecurityError) throw reclaimErr;
@@ -3998,6 +4002,8 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
     }
   }
 
+  try { metrics.recordLockTimeout('async'); } catch {}
+  try { metrics.recordLockWait('async', Math.max(0, performance.now() - waitStartMs)); } catch {}
   throw new LockTimeoutError(`Lock acquisition timed out after ${timeoutMs}ms for resource "${resourceName}"`);
 }
 
@@ -4145,6 +4151,7 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const lockDir = resolveSafePath(locksDir, `${cleanName}.lock`);
   const metaFile = path.join(lockDir, 'metadata.json');
   const startTime = Date.now();
+  const waitStartMs = performance.now();
   const token = crypto.randomUUID();
 
   while (Date.now() - startTime < timeoutMs) {
@@ -4160,6 +4167,7 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
         cleanupLockDirSync(lockDir);
         throw writeErr;
       }
+      try { metrics.recordLockWait('sync', Math.max(0, performance.now() - waitStartMs)); } catch {}
       return {
         lockDir,
         resourceName: cleanName,
@@ -4170,6 +4178,7 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       if (err.code !== 'EEXIST') throw err;
+      try { metrics.recordLockContention('sync'); } catch {}
 
       let observed = null;
       let isStale = false;
@@ -4189,6 +4198,7 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
               const stalePurgeDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
               safeRenameSync(lockDir, stalePurgeDir, { baseDir: meshDir });
               cleanupLockDirSync(stalePurgeDir);
+              try { metrics.recordLockStaleReclaim('sync'); } catch {}
             }
           } catch (reclaimErr) {
             if (reclaimErr instanceof SecurityError) throw reclaimErr;
@@ -4204,6 +4214,8 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
     }
   }
 
+  try { metrics.recordLockTimeout('sync'); } catch {}
+  try { metrics.recordLockWait('sync', Math.max(0, performance.now() - waitStartMs)); } catch {}
   throw new LockTimeoutError(`Sync lock acquisition timed out after ${timeoutMs}ms for resource "${resourceName}"`);
 }
 

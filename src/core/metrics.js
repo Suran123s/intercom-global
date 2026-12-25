@@ -22,6 +22,64 @@ const MAX_DLQ_REASON_CARDINALITY = 50;
 const DEFAULT_LATENCY_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
 const DEFAULT_GAUGE_CACHE_TTL_MS = 1500;
 
+const VALID_TRANSPORTS = new Set([
+  'atomic_discrete',
+  'fast_path_sse',
+  'safe_path_disk',
+  'dlq_retry',
+  'legacy_http'
+]);
+const VALID_A2A_STATUSES = new Set(['SUBMITTED', 'WORKING', 'COMPLETED', 'FAILED', 'CANCELED']);
+const VALID_LOCK_MODES = new Set(['async', 'sync']);
+const VALID_FAST_QUEUE_FALLBACK_REASONS = new Set(['worker_error', 'unregistered_agent', 'unregister_flush']);
+const VALID_FAST_QUEUE_ERROR_SOURCES = new Set(['worker_handler', 'subscriber_handler', 'unregister_flush']);
+const VALID_DLQ_IO_OPERATIONS = new Set(['move_to_poison', 'claim_write', 'unlink', 'reschedule_write', 'poll_tick']);
+const VALID_BACKGROUND_SUBSYSTEMS = new Set(['compaction', 'sse_backlog', 'a2a_ack_sync']);
+
+function sanitizeErrorMessage(rawMessage) {
+  const str = String(rawMessage || 'Unknown error');
+  return str
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]')
+    .slice(0, 500);
+}
+
+/**
+ * Emits a single structured JSON error record to process.stderr.
+ * Respects INTERCOM_LOG_LEVEL=silent and never logs bearer tokens, auth headers, or payloads.
+ * @param {object} [fields={}]
+ */
+function logStructuredError(fields = {}) {
+  try {
+    const level = String(process.env.INTERCOM_LOG_LEVEL || '').trim().toLowerCase();
+    if (level === 'silent') return;
+
+    const err = fields.err;
+    const errorName = fields.errorName
+      || (err && typeof err === 'object' && err.name ? String(err.name) : 'Error');
+    const rawMsg = fields.message
+      || (typeof err === 'string' ? err : (err && err.message ? err.message : 'Unknown error'));
+    const errorCode = fields.errorCode
+      || (err && typeof err === 'object' && err.code !== undefined ? String(err.code) : undefined);
+
+    const record = {
+      timestamp: new Date().toISOString(),
+      level: 'error',
+      event: String(fields.event || 'error')
+    };
+    if (fields.subsystem) record.subsystem = String(fields.subsystem);
+    if (fields.method) record.method = String(fields.method).toUpperCase().slice(0, 16);
+    if (fields.route) record.route = String(fields.route).slice(0, 64);
+    if (Number.isInteger(fields.statusCode)) record.statusCode = fields.statusCode;
+    if (Number.isInteger(fields.rpcCode)) record.rpcCode = fields.rpcCode;
+    record.errorName = errorName.slice(0, 64);
+    if (errorCode) record.errorCode = errorCode.slice(0, 64);
+    record.message = sanitizeErrorMessage(rawMsg);
+
+    process.stderr.write(`${JSON.stringify(record)}\n`);
+  } catch {}
+}
+
 function normalizeDlqReason(reason) {
   if (!reason) return 'UNKNOWN';
   let fallbackName = '';
@@ -218,7 +276,13 @@ class MetricsRegistry {
   /**
    * Records a delivered message event and its latency with bounded label cardinality.
    */
-  recordMessageDelivered(type = 'task_dispatch', recipient = 'unknown', status = 'delivered', latencyMs = 0) {
+  recordMessageDelivered(
+    type = 'task_dispatch',
+    recipient = 'unknown',
+    status = 'delivered',
+    latencyMs = 0,
+    transport = 'atomic_discrete'
+  ) {
     const boundedRecipient = this._boundRecipientLabel(recipient);
     this.increment('intercom_messages_total', {
       status: String(status || 'delivered').slice(0, 32),
@@ -226,8 +290,70 @@ class MetricsRegistry {
       type: String(type || 'task_dispatch').slice(0, 48)
     });
     if (latencyMs > 0) {
-      this.observe('intercom_delivery_latency_ms', { transport: 'atomic_discrete' }, latencyMs);
+      const cleanTransport = transport
+        ? (VALID_TRANSPORTS.has(String(transport)) ? String(transport) : 'other')
+        : 'atomic_discrete';
+      this.observe('intercom_delivery_latency_ms', { transport: cleanTransport }, latencyMs);
     }
+  }
+
+  /**
+   * Records an HTTP request outcome and (for non-streaming routes) its duration histogram observation.
+   * @param {string} method
+   * @param {string} route Static low-cardinality route template or guard outcome
+   * @param {number|string} status HTTP status code
+   * @param {number|null} [durationMs=null]
+   * @param {object} [options={}] { observeDuration: boolean }
+   */
+  recordHttpRequest(method = 'GET', route = 'unmatched', status = 200, durationMs = null, options = {}) {
+    const cleanMethod = String(method || 'GET').toUpperCase().slice(0, 16);
+    const cleanRoute = String(route || 'unmatched').slice(0, 64);
+    const cleanStatus = String(status || 200).slice(0, 8);
+    this.increment('intercom_http_requests_total', {
+      method: cleanMethod,
+      route: cleanRoute,
+      status: cleanStatus
+    });
+    if (
+      options.observeDuration !== false &&
+      typeof durationMs === 'number' &&
+      Number.isFinite(durationMs) &&
+      durationMs >= 0
+    ) {
+      this.observe('intercom_http_request_duration_ms', {
+        method: cleanMethod,
+        route: cleanRoute
+      }, durationMs);
+    }
+  }
+
+  /**
+   * Records an A2A task lifecycle event (creation or terminal state transition).
+   * @param {string} status
+   */
+  recordA2ATask(status = 'SUBMITTED') {
+    const normalized = String(status || 'SUBMITTED').toUpperCase();
+    const cleanStatus = VALID_A2A_STATUSES.has(normalized) ? normalized : 'OTHER';
+    this.increment('intercom_a2a_tasks_total', { status: cleanStatus });
+  }
+
+  /**
+   * Records an A2A JSON-RPC 2.0 error response by numeric error code.
+   * @param {number|string} code
+   */
+  recordA2ARpcError(code = -32603) {
+    const num = Number(code);
+    const cleanCode = Number.isInteger(num) ? String(num) : 'unknown';
+    this.increment('intercom_a2a_rpc_errors_total', { code: cleanCode });
+  }
+
+  /**
+   * Records a caught background daemon or async sync exception by subsystem.
+   * @param {string} subsystem
+   */
+  recordBackgroundError(subsystem = 'other') {
+    const clean = VALID_BACKGROUND_SUBSYSTEMS.has(String(subsystem)) ? String(subsystem) : 'other';
+    this.increment('intercom_background_errors_total', { subsystem: clean });
   }
 
   /**
@@ -238,11 +364,108 @@ class MetricsRegistry {
   }
 
   /**
+   * Records an in-memory fast-queue overflow eviction (oldest item shifted out).
+   */
+  recordFastQueueEviction() {
+    this.increment('intercom_fast_queue_evictions_total', {});
+  }
+
+  /**
+   * Records a fast-queue fallback to durable disk storage.
+   * @param {string} [reason='unregistered_agent']
+   */
+  recordFastQueueFallback(reason = 'unregistered_agent') {
+    const cleanReason = VALID_FAST_QUEUE_FALLBACK_REASONS.has(String(reason)) ? String(reason) : 'other';
+    this.increment('intercom_fast_queue_fallbacks_total', { reason: cleanReason });
+  }
+
+  /**
+   * Records an error caught inside a fast-queue worker, subscriber, or flush handler.
+   * @param {string} [source='worker_handler']
+   */
+  recordFastQueueError(source = 'worker_handler') {
+    const cleanSource = VALID_FAST_QUEUE_ERROR_SOURCES.has(String(source)) ? String(source) : 'other';
+    this.increment('intercom_fast_queue_errors_total', { source: cleanSource });
+  }
+
+  /**
+   * Records a message filtered out by a FastQueue subscription filter.
+   */
+  recordFastQueueFiltered() {
+    this.increment('intercom_fast_queue_filtered_total', {});
+  }
+
+  /**
    * Records a dead-letter queue enqueue event with normalized bounded error code label.
    */
   recordDlqEnqueue(reason = 'UNKNOWN') {
     const boundedReason = this._boundDlqReasonLabel(reason);
     this.increment('intercom_dlq_enqueued_total', { reason: boundedReason });
+  }
+
+  /**
+   * Records a failed DLQ retry attempt with normalized bounded error code label.
+   * @param {string|Error} [reason='UNKNOWN']
+   */
+  recordDlqRetryFailure(reason = 'UNKNOWN') {
+    const boundedReason = this._boundDlqReasonLabel(reason);
+    this.increment('intercom_dlq_retry_failures_total', { reason: boundedReason });
+  }
+
+  /**
+   * Records a DLQ message transitioned to poison-pill quarantine.
+   * @param {string|Error} [reason='UNKNOWN']
+   */
+  recordDlqPoisoned(reason = 'UNKNOWN') {
+    const boundedReason = this._boundDlqReasonLabel(reason);
+    this.increment('intercom_dlq_poisoned_total', { reason: boundedReason });
+  }
+
+  /**
+   * Records a filesystem or I/O error caught during DLQ retry processing.
+   * @param {string} [operation='unknown']
+   */
+  recordDlqIoError(operation = 'unknown') {
+    const cleanOp = VALID_DLQ_IO_OPERATIONS.has(String(operation)) ? String(operation) : 'other';
+    this.increment('intercom_dlq_io_errors_total', { operation: cleanOp });
+  }
+
+  /**
+   * Records a CAS lock contention event (EEXIST retry).
+   * @param {string} [mode='async']
+   */
+  recordLockContention(mode = 'async') {
+    const cleanMode = VALID_LOCK_MODES.has(String(mode)) ? String(mode) : 'async';
+    this.increment('intercom_lock_contention_total', { mode: cleanMode });
+  }
+
+  /**
+   * Records a CAS stale lock reclaim event.
+   * @param {string} [mode='async']
+   */
+  recordLockStaleReclaim(mode = 'async') {
+    const cleanMode = VALID_LOCK_MODES.has(String(mode)) ? String(mode) : 'async';
+    this.increment('intercom_lock_stale_reclaims_total', { mode: cleanMode });
+  }
+
+  /**
+   * Records a CAS lock acquisition timeout.
+   * @param {string} [mode='async']
+   */
+  recordLockTimeout(mode = 'async') {
+    const cleanMode = VALID_LOCK_MODES.has(String(mode)) ? String(mode) : 'async';
+    this.increment('intercom_lock_timeouts_total', { mode: cleanMode });
+  }
+
+  /**
+   * Records CAS lock wait duration in milliseconds.
+   * @param {string} [mode='async']
+   * @param {number} [durationMs=0]
+   */
+  recordLockWait(mode = 'async', durationMs = 0) {
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return;
+    const cleanMode = VALID_LOCK_MODES.has(String(mode)) ? String(mode) : 'async';
+    this.observe('intercom_lock_wait_duration_ms', { mode: cleanMode }, durationMs);
   }
 
   /**
@@ -500,6 +723,37 @@ class MetricsRegistry {
     return this._applyFilesystemGauges(fsGauges);
   }
 
+  _appendCounterBlock(lines, name, help) {
+    const series = Array.from(this.counters.values()).filter((c) => c.name === name);
+    if (series.length === 0) return;
+    lines.push(`# HELP ${name} ${help}`);
+    lines.push(`# TYPE ${name} counter`);
+    for (const c of series) {
+      lines.push(`${name}${this.formatLabels(c.labels)} ${c.value}`);
+    }
+  }
+
+  _appendHistogramBlock(lines, name, help) {
+    const series = Array.from(this.histograms.values()).filter((h) => h.name === name);
+    if (series.length === 0) return;
+    lines.push(`# HELP ${name} ${help}`);
+    lines.push(`# TYPE ${name} histogram`);
+    for (const h of series) {
+      const lbl = this.formatLabels(h.labels);
+      const buckets = Array.isArray(h.buckets)
+        ? h.buckets
+        : DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }));
+      for (const b of buckets) {
+        const bucketLbl = this.formatLabels({ ...h.labels, le: String(b.le) });
+        lines.push(`${name}_bucket${bucketLbl} ${b.count}`);
+      }
+      const infLbl = this.formatLabels({ ...h.labels, le: '+Inf' });
+      lines.push(`${name}_bucket${infLbl} ${h.count}`);
+      lines.push(`${name}_sum${lbl} ${h.sum.toFixed(2)}`);
+      lines.push(`${name}_count${lbl} ${h.count}`);
+    }
+  }
+
   /**
    * Formats all registered counters, histograms, gauges, and process metrics
    * into Prometheus Text Format 0.0.4.
@@ -611,24 +865,30 @@ class MetricsRegistry {
       lines.push(`intercom_compaction_reclaimed_bytes_total ${this.compactionReclaimedBytes}`);
     }
 
-    // 6b. FastQueue & DLQ enqueue counters (when recorded)
-    const fastCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_fast_queue_delivered_total');
-    if (fastCounters.length > 0) {
-      lines.push('# HELP intercom_fast_queue_delivered_total Total in-memory fast-queue deliveries');
-      lines.push('# TYPE intercom_fast_queue_delivered_total counter');
-      for (const c of fastCounters) {
-        lines.push(`intercom_fast_queue_delivered_total${this.formatLabels(c.labels)} ${c.value}`);
-      }
-    }
+    // 6b. FastQueue & DLQ counters (when recorded)
+    this._appendCounterBlock(lines, 'intercom_fast_queue_delivered_total', 'Total in-memory fast-queue deliveries');
+    this._appendCounterBlock(lines, 'intercom_fast_queue_evictions_total', 'Total buffered messages evicted from FastQueue due to maxQueueDepth overflow');
+    this._appendCounterBlock(lines, 'intercom_fast_queue_fallbacks_total', 'Total FastQueue deliveries fallen back to durable disk storage');
+    this._appendCounterBlock(lines, 'intercom_fast_queue_errors_total', 'Total errors caught inside FastQueue workers, subscribers, or flush handlers');
+    this._appendCounterBlock(lines, 'intercom_fast_queue_filtered_total', 'Total FastQueue messages filtered out by subscription filters');
 
-    const dlqEnqueueCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_dlq_enqueued_total');
-    if (dlqEnqueueCounters.length > 0) {
-      lines.push('# HELP intercom_dlq_enqueued_total Total messages enqueued to dead-letter queue');
-      lines.push('# TYPE intercom_dlq_enqueued_total counter');
-      for (const c of dlqEnqueueCounters) {
-        lines.push(`intercom_dlq_enqueued_total${this.formatLabels(c.labels)} ${c.value}`);
-      }
-    }
+    this._appendCounterBlock(lines, 'intercom_dlq_enqueued_total', 'Total messages enqueued to dead-letter queue');
+    this._appendCounterBlock(lines, 'intercom_dlq_retry_failures_total', 'Total failed DLQ retry delivery attempts');
+    this._appendCounterBlock(lines, 'intercom_dlq_poisoned_total', 'Total DLQ messages quarantined as poison pills');
+    this._appendCounterBlock(lines, 'intercom_dlq_io_errors_total', 'Total filesystem or I/O errors caught during DLQ retry processing');
+
+    // 6b2. CAS lock telemetry (when recorded)
+    this._appendCounterBlock(lines, 'intercom_lock_contention_total', 'Total CAS lock contention retries on EEXIST');
+    this._appendCounterBlock(lines, 'intercom_lock_stale_reclaims_total', 'Total stale CAS locks reclaimed');
+    this._appendCounterBlock(lines, 'intercom_lock_timeouts_total', 'Total CAS lock acquisition timeouts');
+    this._appendHistogramBlock(lines, 'intercom_lock_wait_duration_ms', 'CAS lock acquisition wait duration in milliseconds');
+
+    // 6b3. HTTP, A2A, and background error telemetry (when recorded)
+    this._appendCounterBlock(lines, 'intercom_http_requests_total', 'Total HTTP requests handled by the Intercom daemon router');
+    this._appendHistogramBlock(lines, 'intercom_http_request_duration_ms', 'Non-streaming HTTP request duration in milliseconds');
+    this._appendCounterBlock(lines, 'intercom_a2a_tasks_total', 'Total A2A tasks created and transitioned to terminal states');
+    this._appendCounterBlock(lines, 'intercom_a2a_rpc_errors_total', 'Total A2A JSON-RPC 2.0 error responses by error code');
+    this._appendCounterBlock(lines, 'intercom_background_errors_total', 'Total caught background daemon and async sync errors by subsystem');
 
     // 6c. SSE stream gauges and counters
     lines.push('# HELP intercom_sse_clients_active Current number of active SSE client connections');
@@ -860,5 +1120,6 @@ module.exports = {
   MetricsCollector,
   metrics,
   startMetricsServer,
+  logStructuredError,
   DEFAULT_LATENCY_BUCKETS
 };
