@@ -9,10 +9,14 @@ const {
   withLock,
   withLockSync,
   resolveSafePath,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
   safeReadFile,
   safeReadFileSync,
+  safeUnlink,
+  safeUnlinkSync,
   retryNtfsOperation,
   retryNtfsOperationSync,
   DIR_MODE,
@@ -80,12 +84,10 @@ function getA2ATasksDir() {
 
 function ensureA2ATasksDir() {
   const dir = getA2ATasksDir();
-  if (!fs.existsSync(dir)) {
-    try {
-      safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
-    } catch (err) {
-      if (err instanceof SecurityError) throw err;
-    }
+  try {
+    safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
   }
   return dir;
 }
@@ -221,8 +223,13 @@ function removeMeshIndexEntrySync(tasksDir, meshId, expectedTaskId = null) {
     if (!expectedTaskId || meshIdToTaskId.get(cacheKey) === expectedTaskId) {
       meshIdToTaskId.delete(cacheKey);
     }
-    if (fs.existsSync(filePath)) {
-      retryNtfsOperationSync(() => fs.unlinkSync(filePath));
+    try {
+      retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+    } catch (unlinkErr) {
+      if (unlinkErr instanceof SecurityError) throw unlinkErr;
+      if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
+        // Ignore transient cleanup failure
+      }
     }
   } catch (err) {
     if (err instanceof SecurityError) throw err;
@@ -238,8 +245,9 @@ async function removeMeshIndexEntryAsync(tasksDir, meshId, expectedTaskId = null
       meshIdToTaskId.delete(cacheKey);
     }
     try {
-      await retryNtfsOperation(() => fs.promises.unlink(filePath));
+      await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
     } catch (unlinkErr) {
+      if (unlinkErr instanceof SecurityError) throw unlinkErr;
       if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
         // Ignore transient cleanup failure
       }
@@ -448,6 +456,7 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
   }
   lastDiskPruneAt = now;
 
+  assertNoSymlinkPathSync(tasksDir, tasksDir);
   if (!fs.existsSync(tasksDir)) return 0;
 
   let removed = 0;
@@ -463,7 +472,12 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
         const parsedTaskId = parsed && parsed.taskId ? String(parsed.taskId) : null;
         const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
         if (!isExcluded && isTaskExpired(parsed, now)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(fullPath));
+          try {
+            retryNtfsOperationSync(() => safeUnlinkSync(fullPath, { baseDir: tasksDir }));
+          } catch (unlinkErr) {
+            if (unlinkErr instanceof SecurityError) throw unlinkErr;
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+          }
           if (parsedTaskId) {
             tasks.delete(getCacheKey(tasksDir, parsedTaskId));
           }
@@ -491,7 +505,12 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
       for (let i = 0; i < activeEntries.length && excess > 0; i++) {
         if (activeEntries[i].protected) continue;
         try {
-          retryNtfsOperationSync(() => fs.unlinkSync(activeEntries[i].fullPath));
+          try {
+            retryNtfsOperationSync(() => safeUnlinkSync(activeEntries[i].fullPath, { baseDir: tasksDir }));
+          } catch (unlinkErr) {
+            if (unlinkErr instanceof SecurityError) throw unlinkErr;
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+          }
           if (activeEntries[i].taskId) {
             tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
           }
@@ -500,7 +519,9 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
           }
           removed++;
           excess--;
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       }
     }
   } catch (err) {
@@ -525,6 +546,7 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
 
   const runPrune = async () => {
     lastDiskPruneAt = Date.now();
+    await assertNoSymlinkPath(tasksDir, tasksDir);
     try {
       await fs.promises.lstat(tasksDir);
     } catch {
@@ -546,8 +568,9 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
           const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
           if (!isExcluded && isTaskExpired(parsed, now)) {
             try {
-              await retryNtfsOperation(() => fs.promises.unlink(fullPath));
+              await retryNtfsOperation(() => safeUnlink(fullPath, { baseDir: tasksDir }));
             } catch (unlinkErr) {
+              if (unlinkErr instanceof SecurityError) throw unlinkErr;
               if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
             }
             if (parsedTaskId) {
@@ -577,7 +600,12 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
         for (let i = 0; i < activeEntries.length && excess > 0; i++) {
           if (activeEntries[i].protected) continue;
           try {
-            await retryNtfsOperation(() => fs.promises.unlink(activeEntries[i].fullPath));
+            try {
+              await retryNtfsOperation(() => safeUnlink(activeEntries[i].fullPath, { baseDir: tasksDir }));
+            } catch (unlinkErr) {
+              if (unlinkErr instanceof SecurityError) throw unlinkErr;
+              if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+            }
             if (activeEntries[i].taskId) {
               tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
             }
@@ -586,7 +614,9 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
             }
             removed++;
             excess--;
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
       }
     } catch (err) {
@@ -672,6 +702,7 @@ async function persistTaskRecordAsync(taskRecord, options = {}) {
 
 function loadTaskFromDisk(tasksDir, safeTaskId) {
   const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
+  assertNoSymlinkPathSync(filePath, tasksDir);
   if (!fs.existsSync(filePath)) return null;
 
   try {
@@ -682,8 +713,10 @@ function loadTaskFromDisk(tasksDir, safeTaskId) {
     }
     if (isTaskExpired(parsed)) {
       try {
-        retryNtfsOperationSync(() => fs.unlinkSync(filePath));
-      } catch {}
+        retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       tasks.delete(getCacheKey(tasksDir, safeTaskId));
       if (parsed.metadata && parsed.metadata.meshId) {
         removeMeshIndexEntrySync(tasksDir, parsed.metadata.meshId, safeTaskId);
@@ -715,8 +748,10 @@ async function loadTaskFromDiskAsync(tasksDir, safeTaskId) {
     }
     if (isTaskExpired(parsed)) {
       try {
-        await retryNtfsOperation(() => fs.promises.unlink(filePath));
-      } catch {}
+        await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       tasks.delete(getCacheKey(tasksDir, safeTaskId));
       if (parsed.metadata && parsed.metadata.meshId) {
         await removeMeshIndexEntryAsync(tasksDir, parsed.metadata.meshId, safeTaskId);
@@ -1305,10 +1340,10 @@ function getA2ATask(taskId) {
       tasks.delete(key);
       try {
         const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
-        if (fs.existsSync(filePath)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(filePath));
-        }
-      } catch {}
+        retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
         removeMeshIndexEntrySync(tasksDir, entry.task.metadata.meshId, safeTaskId);
       }
@@ -1338,8 +1373,10 @@ async function getA2ATaskAsync(taskId) {
       tasks.delete(key);
       try {
         const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
-        await retryNtfsOperation(() => fs.promises.unlink(filePath));
-      } catch {}
+        await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
         await removeMeshIndexEntryAsync(tasksDir, entry.task.metadata.meshId, safeTaskId);
       }

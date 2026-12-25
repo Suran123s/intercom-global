@@ -25,6 +25,8 @@ const {
   safeAppendFileSync,
   safeRename,
   safeRenameSync,
+  safeUnlink,
+  safeUnlinkSync,
   safeAtomicWriteFile,
   safeAtomicWriteFileSync,
   isActiveTempFile
@@ -3825,8 +3827,13 @@ function getLegacyInboxLockKey(agentName) {
 function getChannelFile(channelName, meshDir = getMeshDir()) {
   const clean = sanitizeName((channelName || '').replace(/^#/, ''));
   const channelsDir = path.join(meshDir, 'channels');
+  assertNoSymlinkPathSync(channelsDir, meshDir);
   if (!fs.existsSync(channelsDir)) {
-    try { safeMkdirSync(channelsDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir }); } catch {}
+    try {
+      safeMkdirSync(channelsDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
   }
   const resolvedDir = path.resolve(channelsDir);
   return path.join(resolvedDir, `${clean}.jsonl`);
@@ -4461,6 +4468,8 @@ function clearChannel(channelName, options = {}) {
   const meshDir = (options && options.meshDir) || getMeshDir();
   const file = getChannelFile(clean, meshDir);
   const legacyFile = getLegacyChannelFile(clean, meshDir);
+  assertNoSymlinkPathSync(file, meshDir);
+  assertNoSymlinkPathSync(legacyFile, meshDir);
   if (!fs.existsSync(file) && !fs.existsSync(legacyFile)) return true;
   const lockKey = `channel_${clean.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
 
@@ -4468,10 +4477,12 @@ function clearChannel(channelName, options = {}) {
     let ok = true;
     for (const target of [file, legacyFile]) {
       invalidateChannelMetadataCache(target);
-      if (fs.existsSync(target)) {
-        try {
-          retryNtfsOperationSync(() => fs.unlinkSync(target));
-        } catch {
+      assertNoSymlinkPathSync(target, meshDir);
+      try {
+        retryNtfsOperationSync(() => safeUnlinkSync(target, { baseDir: meshDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        if (!err || err.code !== 'ENOENT') {
           ok = false;
         }
       }
@@ -4805,8 +4816,11 @@ class HeartbeatRegistry {
   constructor(meshDir = getMeshDir()) {
     this.meshDir = meshDir || getMeshDir();
     this.heartbeatDir = path.join(this.meshDir, 'heartbeats');
-    if (!fs.existsSync(this.heartbeatDir)) {
-      try { safeMkdirSync(this.heartbeatDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir }); } catch {}
+    assertNoSymlinkPathSync(this.heartbeatDir, this.meshDir);
+    try {
+      safeMkdirSync(this.heartbeatDir, { recursive: true, mode: DIR_MODE, baseDir: this.meshDir });
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
     }
   }
 
@@ -4825,7 +4839,7 @@ class HeartbeatRegistry {
 
     const filePath = resolveSafePath(this.heartbeatDir, `${clean}.json`);
     return withLockSync(`heartbeat_${clean}`, () => {
-      atomicWriteFileSync(filePath, JSON.stringify(record, null, 2));
+      atomicWriteFileSync(filePath, JSON.stringify(record, null, 2), { baseDir: this.meshDir });
       return record;
     }, { meshDir: this.meshDir });
   }
@@ -4838,12 +4852,13 @@ class HeartbeatRegistry {
     const clean = validateAgentName(agent);
     const effectiveTtl = ttlMs ?? 30000;
     const filePath = resolveSafePath(this.heartbeatDir, `${clean}.json`);
+    assertNoSymlinkPathSync(filePath, this.meshDir);
     if (!fs.existsSync(filePath)) {
       return { status: 'unknown', online: false };
     }
 
     try {
-      const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const record = JSON.parse(safeReadFileSync(filePath, 'utf8', { baseDir: this.meshDir }));
       const ageMs = Date.now() - record.epochMs;
       let isOnline = ageMs <= effectiveTtl;
       let status = isOnline ? record.status : 'stale';
@@ -4865,12 +4880,14 @@ class HeartbeatRegistry {
         online: isOnline,
         status
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
       return { status: 'error', online: false };
     }
   }
 
   listLivePeers(ttlMs = 30000, options = {}) {
+    assertNoSymlinkPathSync(this.heartbeatDir, this.meshDir);
     if (!fs.existsSync(this.heartbeatDir)) return [];
     const files = fs.readdirSync(this.heartbeatDir).filter((f) => f.endsWith('.json') && !f.startsWith('.tmp'));
     const live = [];
@@ -4882,7 +4899,8 @@ class HeartbeatRegistry {
         if (st.online) {
           live.push(st);
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
         continue;
       }
     }
@@ -4890,6 +4908,7 @@ class HeartbeatRegistry {
   }
 
   evictStalePeers(ttlMs = 60000, options = {}) {
+    assertNoSymlinkPathSync(this.heartbeatDir, this.meshDir);
     if (!fs.existsSync(this.heartbeatDir)) return [];
     const effectiveTtl = ttlMs ?? 60000;
     const files = fs.readdirSync(this.heartbeatDir).filter((f) => f.endsWith('.json') && !f.startsWith('.tmp'));
@@ -4898,7 +4917,7 @@ class HeartbeatRegistry {
     for (const f of files) {
       const filePath = path.join(this.heartbeatDir, f);
       try {
-        const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const record = JSON.parse(safeReadFileSync(filePath, 'utf8', { baseDir: this.meshDir }));
         const ageMs = Date.now() - record.epochMs;
         let dead = ageMs > effectiveTtl;
 
@@ -4911,10 +4930,17 @@ class HeartbeatRegistry {
         }
 
         if (dead) {
-          try { fs.unlinkSync(filePath); } catch {}
+          try {
+            safeUnlinkSync(filePath, { baseDir: this.meshDir });
+          } catch (unlinkErr) {
+            if (unlinkErr instanceof SecurityError) throw unlinkErr;
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') continue;
+          }
           evicted.push(record.agent);
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
     return evicted;
   }
@@ -5267,6 +5293,8 @@ module.exports = {
   safeAppendFileSync,
   safeRename,
   safeRenameSync,
+  safeUnlink,
+  safeUnlinkSync,
 
   // Errors
   SecurityError,
