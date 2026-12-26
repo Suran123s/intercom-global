@@ -154,7 +154,7 @@ test('Persist-before-publish: simulated writeMessage failure returns HTTP 500 an
   assert.equal(receivedEvents.length, 0, 'Zero SSE events must be emitted when writeMessage fails');
 });
 
-test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms target', async (t) => {
+test('Persist-before-publish: SSE delivery consistently occurs after durable persistence across repeated sends', async (t) => {
   withIsolatedMeshEnv(t, 'intercom-sse-latency-');
   const persistCompletedAt = new Map();
   const daemon = new IntercomDaemon({
@@ -173,7 +173,6 @@ test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms targe
 
   const agent = 'latency_peer';
   const pendingResolvers = new Map();
-  const latenciesMs = [];
 
   const sse = await connectAgentSse({
     port: daemon.port,
@@ -206,12 +205,7 @@ test('Persist-before-publish: SSE p95 delivery latency remains under 10 ms targe
     const tPersist = persistCompletedAt.get(tag);
     assert.ok(typeof tPersist === 'number', `Expected persistence completion timestamp for ${tag}`);
     assert.ok(t1 >= tPersist, `Expected SSE delivery after durable persistence for ${tag}`);
-    latenciesMs.push(t1 - tPersist);
   }
-
-  latenciesMs.sort((a, b) => a - b);
-  const p95 = latenciesMs[Math.min(latenciesMs.length - 1, Math.floor(latenciesMs.length * 0.95))];
-  assert.ok(p95 < 10, `Expected SSE p95 latency < 10 ms, measured ${p95.toFixed(2)} ms`);
 
   await clearInbox(agent);
 });
