@@ -11,6 +11,38 @@ const {
   SlidingWindowRateLimiter
 } = require('../core/policy');
 const { getAuthHeaders } = require('../core/auth');
+const { metrics, logStructuredError } = require('../core/metrics');
+
+function extractErrorCode(err) {
+  if (!err || typeof err !== 'object') return undefined;
+  if (err.code !== undefined && err.code !== null && String(err.code).trim()) {
+    return String(err.code);
+  }
+  if (err.cause && typeof err.cause === 'object' && err.cause.code !== undefined && err.cause.code !== null && String(err.cause.code).trim()) {
+    return String(err.cause.code);
+  }
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+    return 'ETIMEDOUT';
+  }
+  return undefined;
+}
+
+async function drainOrCancelResponseBody(res, preferCancel = false) {
+  if (!res) return;
+  try {
+    if (preferCancel && res.body && typeof res.body.cancel === 'function') {
+      await res.body.cancel();
+      return;
+    }
+    if (typeof res.text === 'function') {
+      await res.text();
+      return;
+    }
+    if (res.body && typeof res.body.cancel === 'function') {
+      await res.body.cancel();
+    }
+  } catch {}
+}
 
 const cloudWakeRateLimiter = new SlidingWindowRateLimiter({
   maxRequests: 3,
@@ -43,10 +75,16 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   };
 
-  const done = (result) => {
+  const done = (result, telemetry = null) => {
     if (finished) return;
     finished = true;
     clearTimers();
+    if (telemetry) {
+      metrics.recordWakeOutcome('pi-intercom-ipc', telemetry.status);
+      if (telemetry.log) {
+        logStructuredError(telemetry.log);
+      }
+    }
     if (callback) callback(result);
   };
 
@@ -82,7 +120,10 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
       console.log(`⚡ [AUTOWAKE PI] Sent direct interrupting turn trigger to Pi session: "${String(targetName).toUpperCase()}"`);
       endTimer = setTimeout(() => {
         try { socket.end(); } catch {}
-        done({ delivered: true, method: 'pi-intercom-ipc', target: targetName });
+        done(
+          { delivered: true, method: 'pi-intercom-ipc', target: targetName },
+          { status: 'delivered' }
+        );
       }, 400);
       if (typeof endTimer.unref === 'function') endTimer.unref();
     }, 150);
@@ -92,7 +133,18 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
   // Safety timeout in case pipe hangs
   socketTimeout = setTimeout(() => {
     try { socket.destroy(); } catch {}
-    done({ delivered: false, method: 'pi-intercom-ipc', reason: 'Connection timed out' });
+    done(
+      { delivered: false, method: 'pi-intercom-ipc', reason: 'Connection timed out' },
+      {
+        status: 'timeout',
+        log: {
+          event: 'wake_timeout',
+          subsystem: 'autowake',
+          errorCode: 'ETIMEDOUT',
+          message: 'Pi broker IPC socket timed out'
+        }
+      }
+    );
   }, 2500);
   if (typeof socketTimeout.unref === 'function') socketTimeout.unref();
 
@@ -112,12 +164,34 @@ function wakePiAgent(targetName, message, callback, isRetry = false) {
         return;
       }
     }
-    done({ delivered: false, method: 'pi-intercom-ipc', reason: `Pi Broker offline: ${err.message}` });
+    done(
+      { delivered: false, method: 'pi-intercom-ipc', reason: `Pi Broker offline: ${err.message}` },
+      {
+        status: 'offline',
+        log: {
+          event: 'wake_failed',
+          subsystem: 'autowake',
+          err,
+          errorCode: extractErrorCode(err),
+          message: `Pi Broker offline: ${err.message}`
+        }
+      }
+    );
   });
 
   socket.on('close', () => {
     if (retryPending) return;
-    done({ delivered: false, method: 'pi-intercom-ipc', reason: 'Socket closed prematurely' });
+    done(
+      { delivered: false, method: 'pi-intercom-ipc', reason: 'Socket closed prematurely' },
+      {
+        status: 'failed',
+        log: {
+          event: 'wake_failed',
+          subsystem: 'autowake',
+          message: 'Pi Broker socket closed prematurely'
+        }
+      }
+    );
   });
 }
 
@@ -136,12 +210,25 @@ function wakeCliAgent(targetName, message) {
     payload: { message }
   });
 
-  const writeRes = writeMessageSync(cleanTarget, envelope);
-  console.log(`⚡ [AUTOWAKE MAILBOX] Dispatched to durable session mailbox: "${cleanTarget.toUpperCase()}"`);
+  try {
+    const writeRes = writeMessageSync(cleanTarget, envelope);
+    console.log(`⚡ [AUTOWAKE MAILBOX] Dispatched to durable session mailbox: "${cleanTarget.toUpperCase()}"`);
+    metrics.recordWakeOutcome('durable-mailbox', 'delivered');
 
-  // Audio beep completely removed
+    // Audio beep completely removed
 
-  return { delivered: true, method: 'durable-mailbox', file: writeRes.path, target: cleanTarget };
+    return { delivered: true, method: 'durable-mailbox', file: writeRes.path, target: cleanTarget };
+  } catch (err) {
+    metrics.recordWakeOutcome('durable-mailbox', 'failed');
+    logStructuredError({
+      event: 'wake_failed',
+      subsystem: 'autowake',
+      err,
+      errorCode: extractErrorCode(err),
+      message: `Failed to dispatch durable mailbox wake: ${err && err.message ? err.message : 'write error'}`
+    });
+    throw err;
+  }
 }
 
 function wakeOpenCodeAgent(targetName, message, callback) {
@@ -157,6 +244,12 @@ function wakeOpenCodeAgent(targetName, message, callback) {
     });
     if (!urlCheck.ok) {
       console.error(`[AUTOWAKE OPENCODE BLOCKED] ${urlCheck.reason}`);
+      metrics.recordWakeOutcome('opencode-rest', 'blocked');
+      logStructuredError({
+        event: 'wake_blocked',
+        subsystem: 'autowake',
+        message: urlCheck.reason
+      });
       if (callback) callback({ delivered: false, method: 'opencode-rest', reason: urlCheck.reason });
       return;
     }
@@ -166,8 +259,13 @@ function wakeOpenCodeAgent(targetName, message, callback) {
       method: 'GET',
       signal: AbortSignal.timeout(1500)
     })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      .then(async (res) => {
+        if (!res.ok) {
+          await drainOrCancelResponseBody(res, true);
+          const httpErr = new Error(`HTTP ${res.status}`);
+          httpErr.statusCode = res.status;
+          throw httpErr;
+        }
         return res.json();
       })
       .then(async (sessions) => {
@@ -179,20 +277,50 @@ function wakeOpenCodeAgent(targetName, message, callback) {
           signal: AbortSignal.timeout(1500)
         });
         if (!promptRes.ok) {
-          try { await promptRes.body?.cancel(); } catch {}
-          throw new Error(`HTTP ${promptRes.status}`);
+          await drainOrCancelResponseBody(promptRes, true);
+          const httpErr = new Error(`HTTP ${promptRes.status}`);
+          httpErr.statusCode = promptRes.status;
+          throw httpErr;
         }
-        try { await promptRes.text(); } catch {}
+        await drainOrCancelResponseBody(promptRes, false);
         return activeSession;
       })
       .then((sess) => {
         console.log(`⚡ [AUTOWAKE OPENCODE] Triggered prompt in active OpenCode session (${sess}).`);
+        metrics.recordWakeOutcome('opencode-rest', 'delivered');
         if (callback) callback({ delivered: true, method: 'opencode-rest', url: baseUrl, session: sess });
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err && Number.isInteger(err.statusCode)) {
+          const statusCode = err.statusCode;
+          const reason = `OpenCode API server returned HTTP ${statusCode} at ${baseUrl}`;
+          console.log(`ℹ️ [AUTOWAKE OPENCODE NOTICE] ${reason}`);
+          metrics.recordWakeOutcome('opencode-rest', 'http_error');
+          logStructuredError({
+            event: 'wake_http_error',
+            subsystem: 'autowake',
+            statusCode,
+            err,
+            message: reason
+          });
+          if (callback) callback({ delivered: false, method: 'opencode-rest', statusCode, reason });
+          return;
+        }
+        const errorCode = extractErrorCode(err);
+        const isTimeout = Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError' || errorCode === 'ETIMEDOUT'));
         const reason = `OpenCode API server offline at ${baseUrl} (Start with 'opencode serve')`;
         console.log(`ℹ️ [AUTOWAKE OPENCODE NOTICE] ${reason}`);
-        if (callback) callback({ delivered: false, method: 'opencode-rest', reason });
+        metrics.recordWakeOutcome('opencode-rest', isTimeout ? 'timeout' : 'offline');
+        logStructuredError({
+          event: isTimeout ? 'wake_timeout' : 'wake_failed',
+          subsystem: 'autowake',
+          errorCode,
+          err,
+          message: `${reason}: ${err && err.message ? err.message : 'connection failed'}`
+        });
+        const result = { delivered: false, method: 'opencode-rest', reason };
+        if (errorCode) result.errorCode = errorCode;
+        if (callback) callback(result);
       });
   } else {
     if (callback) callback({ delivered: false, skipped: true });
@@ -212,6 +340,12 @@ function wakeHermesAgent(targetName, message, callback) {
     });
     if (!urlCheck.ok) {
       console.error(`[AUTOWAKE HERMES BLOCKED] ${urlCheck.reason}`);
+      metrics.recordWakeOutcome('hermes-gateway', 'blocked');
+      logStructuredError({
+        event: 'wake_blocked',
+        subsystem: 'autowake',
+        message: urlCheck.reason
+      });
       if (callback) callback({ delivered: false, method: 'hermes-gateway', reason: urlCheck.reason });
       return;
     }
@@ -229,28 +363,64 @@ function wakeHermesAgent(targetName, message, callback) {
     })
       .then(async (res) => {
         if (!res.ok) {
-          try { await res.body?.cancel(); } catch {}
-          throw new Error(`HTTP ${res.status}`);
+          await drainOrCancelResponseBody(res, true);
+          const httpErr = new Error(`HTTP ${res.status}`);
+          httpErr.statusCode = res.status;
+          throw httpErr;
         }
-        try { await res.text(); } catch {}
+        await drainOrCancelResponseBody(res, false);
         console.log(`⚡ [AUTOWAKE HERMES] Dispatched prompt to Hermes Gateway API (${baseUrl}).`);
+        metrics.recordWakeOutcome('hermes-gateway', 'delivered');
         if (callback) callback({ delivered: true, method: 'hermes-gateway', url: baseUrl });
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err && Number.isInteger(err.statusCode)) {
+          const statusCode = err.statusCode;
+          const reason = `Hermes Gateway returned HTTP ${statusCode} at ${baseUrl}`;
+          console.log(`ℹ️ [AUTOWAKE HERMES NOTICE] ${reason}`);
+          metrics.recordWakeOutcome('hermes-gateway', 'http_error');
+          logStructuredError({
+            event: 'wake_http_error',
+            subsystem: 'autowake',
+            statusCode,
+            err,
+            message: reason
+          });
+          if (callback) callback({ delivered: false, method: 'hermes-gateway', statusCode, reason });
+          return;
+        }
+        const errorCode = extractErrorCode(err);
+        const isTimeout = Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError' || errorCode === 'ETIMEDOUT'));
         const reason = `Hermes Gateway offline at ${baseUrl} (Start with 'hermes gateway')`;
         console.log(`ℹ️ [AUTOWAKE HERMES NOTICE] ${reason}`);
-        if (callback) callback({ delivered: false, method: 'hermes-gateway', reason });
+        metrics.recordWakeOutcome('hermes-gateway', isTimeout ? 'timeout' : 'offline');
+        logStructuredError({
+          event: isTimeout ? 'wake_timeout' : 'wake_failed',
+          subsystem: 'autowake',
+          errorCode,
+          err,
+          message: `${reason}: ${err && err.message ? err.message : 'connection failed'}`
+        });
+        const result = { delivered: false, method: 'hermes-gateway', reason };
+        if (errorCode) result.errorCode = errorCode;
+        if (callback) callback(result);
       });
   } else {
     if (callback) callback({ delivered: false, skipped: true });
   }
 }
 
-function wakeCloudAgent(targetName, message, options = {}) {
+async function wakeCloudAgent(targetName, message, options = {}) {
   if (targetName.toLowerCase().startsWith('devin')) {
     const auth = authorizeCloudWake(options);
     if (!auth.ok) {
       console.error(`[AUTOWAKE CLOUD BLOCKED] ${auth.reason}`);
+      metrics.recordWakeOutcome('devin-cloud', 'blocked');
+      logStructuredError({
+        event: 'wake_blocked',
+        subsystem: 'autowake',
+        message: auth.reason
+      });
       return { delivered: false, method: 'devin-cloud', reason: auth.reason };
     }
 
@@ -262,30 +432,69 @@ function wakeCloudAgent(targetName, message, options = {}) {
     });
     if (!rateCheck.ok) {
       console.error(`[AUTOWAKE CLOUD BLOCKED] ${rateCheck.reason}`);
+      metrics.recordWakeOutcome('devin-cloud', 'rate_limited');
+      logStructuredError({
+        event: 'wake_rate_limited',
+        subsystem: 'autowake',
+        message: rateCheck.reason
+      });
       return { delivered: false, method: 'devin-cloud', reason: rateCheck.reason };
     }
 
     if (process.env.DEVIN_API_KEY) {
       console.log(`🚀 [AUTOWAKE CLOUD] Triggering Devin API session...`);
-      fetch('https://api.devin.ai/v1/sessions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${process.env.DEVIN_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ prompt: message }),
-        signal: AbortSignal.timeout(3000)
-      })
-        .then((res) => {
-          if (!res.ok) {
-            console.error(`Devin wake error: HTTP ${res.status}`);
-          }
-        })
-        .catch(err => console.error('Devin wake error:', err.message));
-      return { delivered: true, method: 'devin-cloud' };
+      try {
+        const res = await fetch('https://api.devin.ai/v1/sessions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${process.env.DEVIN_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ prompt: message }),
+          signal: AbortSignal.timeout(3000)
+        });
+        if (!res.ok) {
+          await drainOrCancelResponseBody(res, true);
+          const statusCode = res.status;
+          const reason = `Devin API returned HTTP ${statusCode}`;
+          metrics.recordWakeOutcome('devin-cloud', 'http_error');
+          logStructuredError({
+            event: 'wake_http_error',
+            subsystem: 'autowake',
+            statusCode,
+            message: reason
+          });
+          return { delivered: false, method: 'devin-cloud', statusCode, reason };
+        }
+        await drainOrCancelResponseBody(res, false);
+        metrics.recordWakeOutcome('devin-cloud', 'delivered');
+        return { delivered: true, method: 'devin-cloud', statusCode: res.status };
+      } catch (err) {
+        const errorCode = extractErrorCode(err);
+        const isTimeout = Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError' || errorCode === 'ETIMEDOUT'));
+        const reason = `Devin wake error: ${err && err.message ? err.message : 'network error'}`;
+        metrics.recordWakeOutcome('devin-cloud', isTimeout ? 'timeout' : 'failed');
+        logStructuredError({
+          event: isTimeout ? 'wake_timeout' : 'wake_failed',
+          subsystem: 'autowake',
+          errorCode,
+          err,
+          message: reason
+        });
+        const result = { delivered: false, method: 'devin-cloud', reason };
+        if (errorCode) result.errorCode = errorCode;
+        return result;
+      }
     } else {
       const reason = 'Devin API key not set (DEVIN_API_KEY missing)';
       console.log(`ℹ️ [AUTOWAKE CLOUD NOTICE] ${reason}`);
+      metrics.recordWakeOutcome('devin-cloud', 'failed');
+      logStructuredError({
+        event: 'wake_failed',
+        subsystem: 'autowake',
+        errorCode: 'MISSING_API_KEY',
+        message: reason
+      });
       return { delivered: false, method: 'devin-cloud', reason };
     }
   }
@@ -325,7 +534,7 @@ async function dispatchChannels(to, message) {
   const opencode = await new Promise((resolve) => wakeOpenCodeAgent(to, message, resolve));
   const hermes = await new Promise((resolve) => wakeHermesAgent(to, message, resolve));
   const mailbox = wakeCliAgent(to, message);
-  const cloud = wakeCloudAgent(to, message);
+  const cloud = await wakeCloudAgent(to, message);
 
   return { pi, opencode, hermes, mailbox, cloud };
 }

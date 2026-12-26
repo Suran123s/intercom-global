@@ -223,7 +223,7 @@ test('wakeCloudAgent requires explicit opt-in or caller token, enforces rate lim
   process.env.DEVIN_API_KEY = 'super-secret-devin-key-12345';
 
   // 1. Blocked by default without opt-in
-  const blocked = wakeCloudAgent('devin', 'run expensive job');
+  const blocked = await wakeCloudAgent('devin', 'run expensive job');
   assert.strictEqual(blocked.delivered, false);
   assert.match(blocked.reason, /INTERCOM_ALLOW_CLOUD_WAKE=1/i);
   assert.ok(!blocked.reason.includes('super-secret-devin-key-12345'));
@@ -231,23 +231,23 @@ test('wakeCloudAgent requires explicit opt-in or caller token, enforces rate lim
 
   // 2. Authorized with caller token
   process.env.INTERCOM_CLOUD_WAKE_TOKEN = 'valid-caller-token';
-  const wrongToken = wakeCloudAgent('devin', 'run job', { callerToken: 'wrong-token' });
+  const wrongToken = await wakeCloudAgent('devin', 'run job', { callerToken: 'wrong-token' });
   assert.strictEqual(wrongToken.delivered, false);
   assert.strictEqual(fetchCalls, 0);
 
-  const okToken = wakeCloudAgent('devin', 'run job', { callerToken: 'valid-caller-token', rateLimit: { maxRequests: 2, windowMs: 60000 } });
+  const okToken = await wakeCloudAgent('devin', 'run job', { callerToken: 'valid-caller-token', rateLimit: { maxRequests: 2, windowMs: 60000 } });
   assert.strictEqual(okToken.delivered, true);
   assert.strictEqual(fetchCalls, 1);
 
   // 3. Second call within budget succeeds via opt-in flag
   delete process.env.INTERCOM_CLOUD_WAKE_TOKEN;
   process.env.INTERCOM_ALLOW_CLOUD_WAKE = '1';
-  const okSecond = wakeCloudAgent('devin', 'run job 2', { rateLimit: { maxRequests: 2, windowMs: 60000 } });
+  const okSecond = await wakeCloudAgent('devin', 'run job 2', { rateLimit: { maxRequests: 2, windowMs: 60000 } });
   assert.strictEqual(okSecond.delivered, true);
   assert.strictEqual(fetchCalls, 2);
 
   // 4. Third call exceeds sliding-window rate limit
-  const rateLimited = wakeCloudAgent('devin', 'run job 3', { rateLimit: { maxRequests: 2, windowMs: 60000 } });
+  const rateLimited = await wakeCloudAgent('devin', 'run job 3', { rateLimit: { maxRequests: 2, windowMs: 60000 } });
   assert.strictEqual(rateLimited.delivered, false);
   assert.match(rateLimited.reason, /rate limit/i);
   assert.ok(!rateLimited.reason.includes('super-secret-devin-key-12345'));
