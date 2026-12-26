@@ -135,8 +135,36 @@ const NODE_VALUE_FLAGS = new Set([
   '--trace-event-file-pattern',
   '--tls-cipher-list',
   '--network-family-autoselection-attempt-timeout',
-  '--build-snapshot',
-  '--snapshot-blob'
+  '--build-snapshot-config',
+  '--snapshot-blob',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--disable-proto',
+  '--heapsnapshot-near-heap-limit',
+  '--localstorage-file',
+  '--max-old-space-size-percentage',
+  '--secure-heap',
+  '--secure-heap-min',
+  '--test-concurrency',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--test-name-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-shard',
+  '--test-skip-pattern',
+  '--test-timeout',
+  '--tls-keylog',
+  '--trace-require-module',
+  '--use-largepages',
+  '--watch-kill-signal',
+  '--watch-path',
+  '--experimental-default-type',
+  '--experimental-sea-config',
+  '--experimental-test-isolation'
 ]);
 
 const DEFAULT_TRUSTED_SENDERS = new Set([
@@ -330,6 +358,12 @@ function validateSpawnArgs(args, options = {}) {
         }
       } else if (firstPositional === null && arg.trim() !== '') {
         firstPositional = arg;
+        if (firstPositional === '-') {
+          return {
+            ok: false,
+            reason: 'Policy guardrail rejected spawn args: Node.js flag "-" (stdin execution) is not permitted'
+          };
+        }
         if (firstPositional.toLowerCase() === 'inspect') {
           return {
             ok: false,
