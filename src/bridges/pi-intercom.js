@@ -25,6 +25,7 @@ const {
 const { MessageEnvelope } = require('../core/message');
 const { verifyBearerToken } = require('../core/auth');
 const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
+const { metrics, createErrorLogThrottler } = require('../core/metrics');
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MiB strict frame cap
 const DEFAULT_REPLY_TTL_MS = 5 * 60 * 1000;
@@ -677,6 +678,19 @@ class PiIntercomClient {
     return targets;
   }
 
+  _recordSyncError(event, operation, key, err) {
+    if (!this._errorLogThrottler) {
+      this._errorLogThrottler = createErrorLogThrottler();
+    }
+    metrics.recordBackgroundError('pi_intercom');
+    this._errorLogThrottler.log(`${event}:${key}`, {
+      subsystem: 'pi_intercom',
+      event,
+      operation,
+      err
+    });
+  }
+
   async syncOnce() {
     if (!this.connected || this.manuallyDisconnected) return;
     if (this.isSyncing) return;
@@ -704,6 +718,9 @@ class PiIntercomClient {
               }
             } catch (err) {
               if (err instanceof SecurityError) throw err;
+              if (!err || err.code !== 'ENOENT') {
+                this._recordSyncError('legacy_read_error', 'syncOnce', legacyFile, err);
+              }
             }
           }
           const legacyAckIds = new Set();
@@ -729,7 +746,10 @@ class PiIntercomClient {
             if (isDiscreteTarget && m.id) {
               try {
                 acked = await ackMessage(validatedTarget, String(m.id), { unlink: false, meshDir });
-              } catch {}
+              } catch (err) {
+                if (err instanceof SecurityError) throw err;
+                this._recordSyncError('discrete_ack_error', 'ackMessage', `${validatedTarget}:${m.id}`, err);
+              }
             }
             if (!acked && m.id !== undefined && m.id !== null) {
               legacyAckIds.add(String(m.id));
@@ -759,13 +779,19 @@ class PiIntercomClient {
                   }
                 } catch (err) {
                   if (err instanceof SecurityError) throw err;
+                  this._recordSyncError('legacy_ack_error', 'markLegacyAck', legacyFile, err);
                 }
               }, { meshDir });
             }
           }
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+          this._recordSyncError('target_sync_error', 'syncOnce', target, err);
+        }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      this._recordSyncError('sync_loop_error', 'syncOnce', this.name || 'pi_intercom', err);
     } finally {
       this.isSyncing = false;
     }
@@ -774,7 +800,9 @@ class PiIntercomClient {
   startMeshSyncLoop(intervalMs = 1000) {
     if (this.syncInterval) return;
     this.syncInterval = setInterval(() => {
-      this.syncOnce();
+      this.syncOnce().catch((err) => {
+        this._recordSyncError('sync_loop_error', 'startMeshSyncLoop', this.name || 'pi_intercom', err);
+      });
     }, intervalMs);
     if (typeof this.syncInterval.unref === 'function') {
       this.syncInterval.unref();

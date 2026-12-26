@@ -895,3 +895,164 @@ test('readAntigravityInboxSync (fresh & cached) and Python check_inbox filter re
   const pyIds = JSON.parse(pyOut.trim());
   assert.deepStrictEqual(pyIds, [freshUnreadEnv.id], 'Python check_inbox must return only the single unread active envelope');
 });
+
+test('syncDualMailboxes and syncDualMailboxesSync prune mirrored expired workspace copies while preserving global copies for compaction', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-mirror-exp-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const pastEpoch = Date.now() - 120000;
+  const expiredAsync = {
+    id: 'mirror-exp-async',
+    epochMs: pastEpoch,
+    ttl: 1000,
+    expiresAt: new Date(pastEpoch + 1000).toISOString(),
+    payload: { message: 'mirrored expired async' }
+  };
+  const expiredSync = {
+    id: 'mirror-exp-sync',
+    epochMs: pastEpoch + 1,
+    ttl: 1000,
+    expiresAt: new Date(pastEpoch + 1001).toISOString(),
+    payload: { message: 'mirrored expired sync' }
+  };
+
+  const fileAsync = `${pastEpoch}_${expiredAsync.id}.json`;
+  const fileSync = `${pastEpoch + 1}_${expiredSync.id}.json`;
+
+  // 1. Async path
+  fs.writeFileSync(path.join(globalDir, fileAsync), JSON.stringify(expiredAsync), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, fileAsync), JSON.stringify(expiredAsync), 'utf8');
+
+  const asyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(asyncReport.prunedExpired, 1, 'mirrored expired workspace copy must be pruned');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileAsync)), false, 'workspace mirror must be unlinked');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, fileAsync)), true, 'global expired file must remain intact for compactMailboxes');
+
+  // 2. Sync path
+  fs.writeFileSync(path.join(globalDir, fileSync), JSON.stringify(expiredSync), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, fileSync), JSON.stringify(expiredSync), 'utf8');
+
+  const syncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.prunedExpired, 1, 'mirrored expired workspace copy must be pruned synchronously');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileSync)), false, 'workspace mirror must be unlinked');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, fileSync)), true, 'global expired file must remain intact for compactMailboxes');
+});
+
+test('syncDualMailboxes and syncDualMailboxesSync skip already-read/terminal asymmetric files and propagate read/terminal state across mirrors', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-reconcile-read-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const now = Date.now();
+
+  // 1. Asymmetric global-only already read & COMPLETED -> must NOT copy to workspace
+  const readOnlyGlobal = { id: 'msg-read-only-g', epochMs: now, read: true, payload: { message: 'already read' } };
+  const completedOnlyGlobal = { id: 'msg-comp-only-g', epochMs: now + 1, status: 'COMPLETED', payload: { message: 'done' } };
+  const fileReadOnly = `${now}_${readOnlyGlobal.id}.json`;
+  const fileCompOnly = `${now + 1}_${completedOnlyGlobal.id}.json`;
+  fs.writeFileSync(path.join(globalDir, fileReadOnly), JSON.stringify(readOnlyGlobal), 'utf8');
+  fs.writeFileSync(path.join(globalDir, fileCompOnly), JSON.stringify(completedOnlyGlobal), 'utf8');
+
+  // 2. Mirrored message marked read=true on global side (async)
+  const mirrorReadAsync = { id: 'msg-mirror-read-async', epochMs: now + 2, read: false, payload: { message: 'mirror read async' } };
+  const fileMirrorReadAsync = `${now + 2}_${mirrorReadAsync.id}.json`;
+  fs.writeFileSync(path.join(globalDir, fileMirrorReadAsync), JSON.stringify({ ...mirrorReadAsync, read: true }), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, fileMirrorReadAsync), JSON.stringify(mirrorReadAsync), 'utf8');
+
+  // 3. Mirrored message marked COMPLETED on workspace side (async)
+  const mirrorCompWs = { id: 'msg-mirror-comp-ws', epochMs: now + 3, status: 'PENDING', payload: { message: 'mirror comp ws' } };
+  const fileMirrorCompWs = `${now + 3}_${mirrorCompWs.id}.json`;
+  fs.writeFileSync(path.join(globalDir, fileMirrorCompWs), JSON.stringify(mirrorCompWs), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, fileMirrorCompWs), JSON.stringify({ ...mirrorCompWs, status: 'COMPLETED' }), 'utf8');
+
+  const asyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileReadOnly)), false, 'read global-only envelope must not copy to workspace');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileCompOnly)), false, 'COMPLETED global-only envelope must not copy to workspace');
+  assert.strictEqual(asyncReport.copiedToWorkspace, 1);
+  assert.strictEqual(asyncReport.copiedToGlobal, 1);
+
+  // Unlink global copy of mirrorReadAsync -> workspace copy must now be read:true so it never resurrects
+  fs.unlinkSync(path.join(globalDir, fileMirrorReadAsync));
+  const wsUpdated = JSON.parse(fs.readFileSync(path.join(workspaceDir, fileMirrorReadAsync), 'utf8'));
+  assert.strictEqual(wsUpdated.read, true);
+  assert.deepStrictEqual(readAntigravityInboxSync({ meshDir, workspaceRoot }).map((m) => m.id), []);
+
+  // Global copy of mirrorCompWs must now be COMPLETED
+  const globalUpdated = JSON.parse(fs.readFileSync(path.join(globalDir, fileMirrorCompWs), 'utf8'));
+  assert.strictEqual(globalUpdated.status, 'COMPLETED');
+
+  // 4. Sync path: mirrored message marked COMPLETED on global side
+  const mirrorSync = { id: 'msg-mirror-comp-sync', epochMs: now + 4, status: 'PENDING', payload: { message: 'mirror comp sync' } };
+  const fileMirrorSync = `${now + 4}_${mirrorSync.id}.json`;
+  fs.writeFileSync(path.join(globalDir, fileMirrorSync), JSON.stringify({ ...mirrorSync, status: 'COMPLETED' }), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, fileMirrorSync), JSON.stringify(mirrorSync), 'utf8');
+
+  const syncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.copiedToWorkspace, 1);
+  fs.unlinkSync(path.join(globalDir, fileMirrorSync));
+  const wsSyncUpdated = JSON.parse(fs.readFileSync(path.join(workspaceDir, fileMirrorSync), 'utf8'));
+  assert.strictEqual(wsSyncUpdated.status, 'COMPLETED');
+  assert.deepStrictEqual(readAntigravityInboxSync({ meshDir, workspaceRoot }).map((m) => m.id), []);
+});
+
+test('readAntigravityInboxSync detects in-place envelope edits without directory mtimeMs changes and reuses cache for unchanged files', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-inplace-cache-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const now = Date.now();
+  const msg = {
+    id: 'msg-cache-stale',
+    epochMs: now,
+    read: false,
+    payload: { message: 'initial unread' }
+  };
+  const fileName = `${now}_${msg.id}.json`;
+  const filePath = path.join(globalDir, fileName);
+  fs.writeFileSync(filePath, JSON.stringify(msg), 'utf8');
+
+  // First read populates agInboxDirCache and agFileCache
+  const firstRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.deepStrictEqual(firstRead.map((m) => m.id), ['msg-cache-stale']);
+
+  // Second read with unchanged file must return same object reference from agFileCache (no re-parse)
+  const secondRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.strictEqual(secondRead.length, 1);
+  assert.strictEqual(secondRead[0], firstRead[0], 'unchanged file should reuse cached parsed envelope');
+
+  // Modify file in place without creating/removing files in directory (directory mtimeMs unchanged)
+  const dirStatBefore = fs.lstatSync(globalDir);
+  fs.writeFileSync(filePath, JSON.stringify({ ...msg, read: true, metadata: { updated: true } }), 'utf8');
+  // Preserve directory mtime explicitly to guarantee directory mtimeMs is identical
+  fs.utimesSync(globalDir, dirStatBefore.atime, dirStatBefore.mtime);
+
+  // Next read MUST detect the updated per-file fingerprint immediately and omit the read message
+  const thirdRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.deepStrictEqual(thirdRead.map((m) => m.id), [], 'in-place update must invalidate cached message immediately');
+});
+

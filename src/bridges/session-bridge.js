@@ -24,9 +24,20 @@ const {
   validateTrustedSender,
   sanitizeStdinPayload
 } = require('../core/policy');
+const { metrics, logStructuredError, createErrorLogThrottler } = require('../core/metrics');
 
 const MAX_PROCESSED_MESSAGE_IDS = 2000;
 const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
+
+async function pathExistsAsync(filePath) {
+  try {
+    await fsPromises.lstat(filePath);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    return true;
+  }
+}
 
 function sanitizeName(name, fallback = "default") {
   if (typeof name !== "string") return fallback;
@@ -113,6 +124,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
   let closed = false;
   let childClosed = false;
+  let errorNotified = false;
   let activePollPromise = null;
 
   const safeWriteStdin = (line) => {
@@ -146,7 +158,18 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
   const processedMessageIds = new Set();
   const rejectedMessageIds = new Set();
+  const pollLogThrottler = createErrorLogThrottler();
   let isPolling = false;
+
+  const recordPollError = (event, operation, key, err) => {
+    metrics.recordBackgroundError('session_bridge');
+    pollLogThrottler.log(`${event}:${key}`, {
+      subsystem: 'session_bridge',
+      event,
+      operation,
+      err
+    });
+  };
 
   const logRejectedOnce = (msgId, reason) => {
     const key = msgId ? String(msgId) : reason;
@@ -156,11 +179,11 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
   };
 
   async function markLegacyIdsRead(filePath, lockKey, idsSet) {
-    if (!idsSet || idsSet.size === 0 || !fs.existsSync(filePath)) return;
+    if (!idsSet || idsSet.size === 0 || !(await pathExistsAsync(filePath))) return;
     await withLock(lockKey, async () => {
       try {
         await assertNoSymlinkPath(filePath, meshDir);
-        if (!fs.existsSync(filePath)) return;
+        if (!(await pathExistsAsync(filePath))) return;
         const raw = await safeReadFile(filePath, 'utf8', { baseDir: meshDir });
         const list = JSON.parse(raw);
         if (!Array.isArray(list)) return;
@@ -176,6 +199,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
         }
       } catch (err) {
         if (err instanceof SecurityError) throw err;
+        recordPollError('legacy_mark_read_error', 'markLegacyIdsRead', filePath, err);
       }
     }, { meshDir });
   }
@@ -228,7 +252,10 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
               let acked = false;
               try {
                 acked = await ackMessage(target, String(msg.id), { unlink: false, meshDir });
-              } catch {}
+              } catch (err) {
+                if (err instanceof SecurityError) throw err;
+                recordPollError('discrete_ack_error', 'ackMessage', `${target}:${msg.id}`, err);
+              }
               if (!acked) {
                 legacyReadIds.add(String(msg.id));
               }
@@ -244,15 +271,16 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
           }
         } catch (err) {
           if (err instanceof SecurityError) throw err;
+          recordPollError('discrete_poll_error', 'pollDiscreteInbox', target, err);
         }
       }
 
       // 1. Session specific legacy fallback (write-gated persistence)
-      if (!closed && !childClosed && fs.existsSync(sessionInboxFile)) {
+      if (!closed && !childClosed && (await pathExistsAsync(sessionInboxFile))) {
         await withLock(getLegacyInboxLockKey(`${safeAgent}#${safeSession}`), async () => {
           try {
             await assertNoSymlinkPath(sessionInboxFile, meshDir);
-            if (!fs.existsSync(sessionInboxFile)) return;
+            if (!(await pathExistsAsync(sessionInboxFile))) return;
             const dataStr = await safeReadFile(sessionInboxFile, 'utf8', { baseDir: meshDir });
             const data = JSON.parse(dataStr);
             if (!Array.isArray(data)) return;
@@ -291,16 +319,17 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
           } catch (err) {
             if (err instanceof SecurityError) throw err;
+            recordPollError('session_legacy_poll_error', 'pollSessionLegacyInbox', sessionInboxFile, err);
           }
         }, { meshDir });
       }
 
       // 2. Targeted general legacy fallback (write-gated persistence)
-      if (!closed && !childClosed && fs.existsSync(inboxFile)) {
+      if (!closed && !childClosed && (await pathExistsAsync(inboxFile))) {
         await withLock(getLegacyInboxLockKey(safeAgent), async () => {
           try {
             await assertNoSymlinkPath(inboxFile, meshDir);
-            if (!fs.existsSync(inboxFile)) return;
+            if (!(await pathExistsAsync(inboxFile))) return;
             const allMsgsStr = await safeReadFile(inboxFile, 'utf8', { baseDir: meshDir });
             const allMsgs = JSON.parse(allMsgsStr);
             if (!Array.isArray(allMsgs)) return;
@@ -354,26 +383,13 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
           } catch (err) {
             if (err instanceof SecurityError) throw err;
+            recordPollError('general_legacy_poll_error', 'pollGeneralLegacyInbox', inboxFile, err);
           }
         }, { meshDir });
       }
     } finally {
       isPolling = false;
     }
-  }
-
-  const pollInterval = setInterval(() => {
-    if (closed || childClosed || isPolling) return;
-    isPolling = true;
-    const p = runPollCycle().finally(() => {
-      if (activePollPromise === p) {
-        activePollPromise = null;
-      }
-    });
-    activePollPromise = p;
-  }, pollIntervalMs);
-  if (typeof pollInterval.unref === 'function') {
-    pollInterval.unref();
   }
 
   const cleanup = () => {
@@ -384,13 +400,50 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     try { process.stdin.pause(); } catch {}
   };
 
+  const notifyErrorOnce = (err) => {
+    if (errorNotified) return;
+    errorNotified = true;
+    if (options && typeof options.onError === 'function') {
+      options.onError(err);
+    }
+  };
+
+  const handlePollError = (err) => {
+    childClosed = true;
+    cleanup();
+    try { child.kill('SIGTERM'); } catch {}
+    metrics.recordBackgroundError('session_bridge');
+    logStructuredError({
+      subsystem: 'session_bridge',
+      event: 'poll_fatal_error',
+      operation: 'runPollCycle',
+      err
+    });
+    console.error(`\n[Session Bridge] Polling error: ${err && err.message ? err.message : String(err)}`);
+    notifyErrorOnce(err);
+  };
+
+  const pollInterval = setInterval(() => {
+    if (closed || childClosed || isPolling) return;
+    isPolling = true;
+    const p = runPollCycle()
+      .catch(handlePollError)
+      .finally(() => {
+        if (activePollPromise === p) {
+          activePollPromise = null;
+        }
+      });
+    activePollPromise = p;
+  }, pollIntervalMs);
+  if (typeof pollInterval.unref === 'function') {
+    pollInterval.unref();
+  }
+
   child.on('error', (err) => {
     childClosed = true;
     cleanup();
     console.error(`\n[Session Bridge] Child process error: ${err.message}`);
-    if (options && typeof options.onError === 'function') {
-      options.onError(err);
-    }
+    notifyErrorOnce(err);
   });
 
   child.on('close', (code) => {
@@ -404,7 +457,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       }
     };
     if (activePollPromise) {
-      activePollPromise.finally(finishClose);
+      activePollPromise.then(finishClose, finishClose);
     } else {
       finishClose();
     }
@@ -432,7 +485,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
   };
 }
 
-module.exports = { startSessionBridge, sanitizeName };
+module.exports = { startSessionBridge, sanitizeName, trackProcessedId, matchesSessionScope };
 
 if (require.main === module) {
   const args = process.argv.slice(2);

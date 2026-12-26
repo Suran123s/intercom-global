@@ -35,6 +35,7 @@ const { getAuthHeaders } = require('../core/auth');
 const { assertSafeConfigFile } = require('../core/policy');
 const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
 const { getPort, getMeshDir } = require('../config');
+const { metrics, logStructuredError } = require('../core/metrics');
 
 const MCP_TOOLS = [
     {
@@ -358,6 +359,7 @@ function createMcpToolHandler(options = {}) {
   const { principal: boundPrincipal, error: principalError } = resolveBoundPrincipal(options);
 
   const deny = (tool, action, target, reason) => {
+    metrics.recordMcpToolCall(tool, 'denied');
     auditLogger(
       `[MCP AUDIT DENY] caller=${boundPrincipal || 'UNBOUND'} tool=${tool} action=${action} target=${target || 'none'} reason=${reason}`
     );
@@ -429,6 +431,7 @@ function createMcpToolHandler(options = {}) {
           });
           if (res.ok) {
             const data = await res.json();
+            metrics.recordMcpToolCall(name, 'success');
             if (name === "intercom_send") {
               return {
                 content: [{
@@ -448,10 +451,32 @@ function createMcpToolHandler(options = {}) {
               }]
             };
           }
-        } catch {}
+          metrics.recordMcpFallback(name, 'http_error');
+          metrics.recordBackgroundError('mcp_server');
+          logStructuredError({
+            subsystem: 'mcp_server',
+            event: 'mcp_daemon_fallback',
+            tool: name,
+            operation: 'daemon_fast_path',
+            statusCode: res.status,
+            message: `Daemon fast-path returned HTTP ${res.status}; falling back to safe-path disk`
+          });
+        } catch (err) {
+          const isTimeout = Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+          metrics.recordMcpFallback(name, isTimeout ? 'timeout' : 'network_error');
+          metrics.recordBackgroundError('mcp_server');
+          logStructuredError({
+            subsystem: 'mcp_server',
+            event: 'mcp_daemon_fallback',
+            tool: name,
+            operation: 'daemon_fast_path',
+            err
+          });
+        }
 
         // Safe-Path fallback
         const result = await writeMessage(recipient, envelope);
+        metrics.recordMcpToolCall(name, 'success');
         if (name === "intercom_send") {
           return {
             content: [{
@@ -530,12 +555,21 @@ function createMcpToolHandler(options = {}) {
                   }
                 } catch (err) {
                   if (err instanceof SecurityError) throw err;
+                  metrics.recordBackgroundError('mcp_server');
+                  logStructuredError({
+                    subsystem: 'mcp_server',
+                    event: 'mcp_legacy_ack_error',
+                    tool: name,
+                    operation: 'legacy_ack',
+                    err
+                  });
                 }
               }, { meshDir });
             }
           }
         }
 
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -560,6 +594,7 @@ function createMcpToolHandler(options = {}) {
         }
 
         const result = await interruptAgent(target, reason, { mode, sender: boundPrincipal });
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -571,6 +606,7 @@ function createMcpToolHandler(options = {}) {
       if (name === "get_agent_status") {
         const agent = args.agent;
         const card = await getAgentState(agent);
+        metrics.recordMcpToolCall(name, 'success');
         if (!card) {
           return {
             content: [{
@@ -595,6 +631,7 @@ function createMcpToolHandler(options = {}) {
         if (args.role) filtered = filtered.filter(a => a.role === args.role);
         if (args.ide) filtered = filtered.filter(a => a.ide === args.ide);
 
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -621,6 +658,7 @@ function createMcpToolHandler(options = {}) {
 
         const timeoutMs = (args.timeoutSeconds || 30) * 1000;
         const msgs = await waitForUnread(forAgent, timeoutMs);
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -641,6 +679,7 @@ function createMcpToolHandler(options = {}) {
         }
 
         const result = await interruptAgent(target, reason, { mode: 'mesh', sender: boundPrincipal });
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -670,6 +709,7 @@ function createMcpToolHandler(options = {}) {
             message: (raw.payload && raw.payload.message) || raw.message || ''
           };
         });
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -692,6 +732,7 @@ function createMcpToolHandler(options = {}) {
         }
 
         const count = await clearInbox(agent);
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -707,6 +748,7 @@ function createMcpToolHandler(options = {}) {
           ...active.map(a => a.name),
           ...mailboxes.map(m => m.name)
         ]));
+        metrics.recordMcpToolCall(name, 'success');
         return {
           content: [{
             type: "text",
@@ -715,11 +757,21 @@ function createMcpToolHandler(options = {}) {
         };
       }
 
+      metrics.recordMcpToolCall(name, 'unknown_tool');
       return {
         isError: true,
         content: [{ type: "text", text: `Unknown tool: ${name}` }]
       };
     } catch (err) {
+      metrics.recordMcpToolCall(name, 'error');
+      metrics.recordBackgroundError('mcp_server');
+      logStructuredError({
+        subsystem: 'mcp_server',
+        event: 'mcp_tool_error',
+        tool: name,
+        operation: 'call_tool',
+        err
+      });
       return {
         isError: true,
         content: [{ type: "text", text: `Error executing ${name}: ${err.message}` }]
