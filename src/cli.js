@@ -897,10 +897,30 @@ async function run(rawArgv = process.argv.slice(2)) {
             }
           }
 
-          const result = await julesDelegator.dispatchTask(taskSpec, {
-            dryRun: isDryRun,
-            autoPartition: flags['auto-partition'] || flags.autoPartition
-          });
+          let result;
+          try {
+            result = await julesDelegator.dispatchTask(taskSpec, {
+              dryRun: isDryRun,
+              autoPartition: Boolean(flags['auto-partition'] || flags.autoPartition)
+            });
+          } catch (err) {
+            if (err instanceof julesDelegator.PartialDispatchError || (err && err.name === 'PartialDispatchError')) {
+              console.error(`[JULES PARTIAL DISPATCH ERROR] ${err.message}`);
+              if (Array.isArray(err.sessions) && err.sessions.length > 0) {
+                console.error(`  Committed Sessions (${err.sessions.length}):`);
+                for (const s of err.sessions) {
+                  const filesStr = Array.isArray(s.files) ? s.files.join(', ') : '';
+                  console.error(`    - ${s.sessionId}${filesStr ? ` (${filesStr})` : ''}`);
+                }
+              }
+              if (Array.isArray(err.remainingFiles) && err.remainingFiles.length > 0) {
+                console.error(`  Remaining Files (${err.remainingFiles.length}): ${err.remainingFiles.join(', ')}`);
+              }
+              process.exitCode = 1;
+              return;
+            }
+            throw err;
+          }
 
           if (result.fallbackActivated) {
             console.log(`[JULES FALLBACK ACTIVATED] ${result.reason}`);
