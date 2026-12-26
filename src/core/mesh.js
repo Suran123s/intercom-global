@@ -1082,7 +1082,7 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
         }
         retryNtfsOperationSync(() => {
           try {
-            fs.unlinkSync(legacyFile);
+            safeUnlinkSync(legacyFile, { baseDir: meshDir });
           } catch (unlinkErr) {
             if (unlinkErr && unlinkErr.code === 'ENOENT') return;
             throw unlinkErr;
@@ -1091,6 +1091,7 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
         invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
+        console.error(`[intercom-mesh] legacy mailbox sync migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`);
       }
       return count;
     }, lockOpts);
@@ -1156,7 +1157,7 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
         }
         await retryNtfsOperation(async () => {
           try {
-            await fs.promises.unlink(legacyFile);
+            await safeUnlink(legacyFile, { baseDir: meshDir });
           } catch (unlinkErr) {
             if (unlinkErr && unlinkErr.code === 'ENOENT') return;
             throw unlinkErr;
@@ -1165,6 +1166,7 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
         invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
+        console.error(`[intercom-mesh] legacy mailbox async migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`);
       }
       return count;
     }, lockOpts);
@@ -4694,7 +4696,7 @@ async function listActiveMailboxes(options = {}) {
         dirEntries.push(entry);
       }
 
-      const BATCH_SIZE = 48;
+      const BATCH_SIZE = mode === 'full' ? 8 : 48;
       const LIST_ENVELOPE_CONCURRENCY = 16;
 
       for (let i = 0; i < dirEntries.length; i += BATCH_SIZE) {
