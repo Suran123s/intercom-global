@@ -337,6 +337,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     const finalPath = resolveSafePath(dir, fileName);
     try {
       await atomicWriteFile(finalPath, serialized, { baseDir });
+      agFileCache.delete(finalPath);
       agInboxDirCache.delete(dir);
       writtenPaths.push(finalPath);
     } catch (err) {
@@ -381,6 +382,31 @@ async function routeMessageToAntigravity(messageData, options = {}) {
 
 const TERMINAL_ENVELOPE_STATUSES = new Set(['COMPLETED', 'ACKNOWLEDGED']);
 
+function buildFileFingerprint(stat) {
+  if (!stat || typeof stat !== 'object') return null;
+  return {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    ino: stat.ino
+  };
+}
+
+function fingerprintsMatch(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.size === b.size &&
+    a.ino === b.ino
+  );
+}
+
+function invalidateCachedEnvelope(dir, filePath) {
+  if (filePath) agFileCache.delete(filePath);
+  if (dir) agInboxDirCache.delete(dir);
+}
+
 function isSuppressedAntigravityEnvelope(msg, now = Date.now()) {
   if (!isPlainObject(msg)) return true;
   if (msg.read === true) return true;
@@ -415,7 +441,10 @@ function readAntigravityInboxSync(options = {}) {
       try {
         dirStat = fs.lstatSync(dir);
       } catch (err) {
-        if (err && err.code === 'ENOENT') continue;
+        if (err && err.code === 'ENOENT') {
+          agInboxDirCache.delete(dir);
+          continue;
+        }
         throw err;
       }
       if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
@@ -423,37 +452,40 @@ function readAntigravityInboxSync(options = {}) {
         continue;
       }
 
-      const cached = agInboxDirCache.get(dir);
-      if (cached && cached.mtimeMs === dirStat.mtimeMs) {
-        for (const msg of cached.messages) {
-          const msgIdStr = String(msg.id);
-          if (tombstones.has(msgIdStr) || isSuppressedAntigravityEnvelope(msg, now)) {
-            seenIds.add(msgIdStr);
-            continue;
-          }
-          if (!seenIds.has(msgIdStr)) {
-            seenIds.add(msgIdStr);
-            messages.push(msg);
-          }
-        }
-        continue;
+      const dirFingerprint = buildFileFingerprint(dirStat);
+      const cachedDir = agInboxDirCache.get(dir);
+      let files;
+      if (cachedDir && fingerprintsMatch(cachedDir.fingerprint, dirFingerprint)) {
+        files = cachedDir.files;
+      } else {
+        files = retryNtfsOperationSync(() => fs.readdirSync(dir));
+        agInboxDirCache.set(dir, { fingerprint: dirFingerprint, files });
       }
 
-      const files = retryNtfsOperationSync(() => fs.readdirSync(dir));
-      const dirMessages = [];
       for (const file of files) {
         if (!file.endsWith('.json') || file.startsWith('.tmp_') || file.startsWith('.')) continue;
         const filePath = path.join(dir, file);
         try {
           assertNoSymlinkPathSync(filePath, baseDir);
-          const fileStat = fs.lstatSync(filePath);
+          let fileStat;
+          try {
+            fileStat = fs.lstatSync(filePath);
+          } catch (statErr) {
+            if (statErr && statErr.code === 'ENOENT') {
+              agFileCache.delete(filePath);
+              agInboxDirCache.delete(dir);
+              continue;
+            }
+            throw statErr;
+          }
           if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
             agFileCache.delete(filePath);
             continue;
           }
+          const fileFingerprint = buildFileFingerprint(fileStat);
           const cachedFile = agFileCache.get(filePath);
           let parsed;
-          if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+          if (cachedFile && fingerprintsMatch(cachedFile.fingerprint, fileFingerprint)) {
             parsed = cachedFile.message;
           } else {
             const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
@@ -463,10 +495,9 @@ function readAntigravityInboxSync(options = {}) {
               const oldest = agFileCache.keys().next().value;
               agFileCache.delete(oldest);
             }
-            agFileCache.set(filePath, { mtimeMs: fileStat.mtimeMs, message: parsed });
+            agFileCache.set(filePath, { fingerprint: fileFingerprint, message: parsed });
           }
           if (isPlainObject(parsed) && parsed.id) {
-            dirMessages.push(parsed);
             const msgIdStr = String(parsed.id);
             const fileMsgId = extractMessageIdFromFilename(file);
             if ((fileMsgId && tombstones.has(fileMsgId)) || tombstones.has(msgIdStr)) {
@@ -488,7 +519,6 @@ function readAntigravityInboxSync(options = {}) {
           agFileCache.delete(filePath);
         }
       }
-      agInboxDirCache.set(dir, { mtimeMs: dirStat.mtimeMs, messages: dirMessages });
     } catch {
       agInboxDirCache.delete(dir);
     }
@@ -506,6 +536,82 @@ function extractMessageIdFromFilename(filename) {
 }
 
 /**
+ * Pure reconciliation planner shared between syncDualMailboxes (async) and syncDualMailboxesSync (sync).
+ * Evaluates asymmetric and mirrored envelopes so both implementations never drift.
+ */
+function planDualMailboxReconciliation({
+  inGlobal,
+  inWorkspace,
+  globalReadOk,
+  globalContent,
+  globalParsed,
+  workspaceReadOk,
+  workspaceContent,
+  workspaceParsed,
+  tombstones,
+  now
+}) {
+  const globalPayloadId = (isPlainObject(globalParsed) && globalParsed.id !== undefined && globalParsed.id !== null)
+    ? String(globalParsed.id)
+    : null;
+  const workspacePayloadId = (isPlainObject(workspaceParsed) && workspaceParsed.id !== undefined && workspaceParsed.id !== null)
+    ? String(workspaceParsed.id)
+    : null;
+
+  if ((globalPayloadId && tombstones.has(globalPayloadId)) || (workspacePayloadId && tombstones.has(workspacePayloadId))) {
+    return {
+      unlinkGlobal: Boolean(inGlobal && globalReadOk),
+      unlinkWorkspace: Boolean(inWorkspace && workspaceReadOk),
+      reason: 'tombstoned'
+    };
+  }
+
+  // Case 1: Asymmetric global-only
+  if (inGlobal && !inWorkspace) {
+    if (!globalReadOk || !isPlainObject(globalParsed)) return { noop: true };
+    if (isSuppressedAntigravityEnvelope(globalParsed, now)) {
+      // Preserve global expired/read/terminal file (compactMailboxes handles global expired -> DLQ)
+      return { noop: true };
+    }
+    return { copyToWorkspace: globalContent };
+  }
+
+  // Case 2: Asymmetric workspace-only
+  if (!inGlobal && inWorkspace) {
+    if (!workspaceReadOk || !isPlainObject(workspaceParsed)) return { noop: true };
+    if (isEnvelopeExpired(workspaceParsed, now)) {
+      return { unlinkWorkspace: true, reason: 'expired' };
+    }
+    if (isSuppressedAntigravityEnvelope(workspaceParsed, now)) {
+      return { noop: true };
+    }
+    return { copyToGlobal: workspaceContent };
+  }
+
+  // Case 3: Mirrored in both global and workspace
+  if (inGlobal && inWorkspace) {
+    const globalExpired = globalReadOk && isPlainObject(globalParsed) && isEnvelopeExpired(globalParsed, now);
+    const workspaceExpired = workspaceReadOk && isPlainObject(workspaceParsed) && isEnvelopeExpired(workspaceParsed, now);
+    if (globalExpired || workspaceExpired) {
+      // Prune expired workspace mirror while preserving global copy for compactMailboxes DLQ archiving
+      return { unlinkWorkspace: Boolean(workspaceReadOk), reason: 'expired' };
+    }
+
+    const globalSuppressed = globalReadOk && isPlainObject(globalParsed) && isSuppressedAntigravityEnvelope(globalParsed, now);
+    const workspaceSuppressed = workspaceReadOk && isPlainObject(workspaceParsed) && isSuppressedAntigravityEnvelope(workspaceParsed, now);
+
+    if (globalSuppressed && !workspaceSuppressed && workspaceReadOk) {
+      return { copyToWorkspace: globalContent };
+    }
+    if (workspaceSuppressed && !globalSuppressed && globalReadOk) {
+      return { copyToGlobal: workspaceContent };
+    }
+  }
+
+  return { noop: true };
+}
+
+/**
  * Automatically synchronizes message envelopes between Antigravity's dual mailboxes
  * (global user inbox and local workspace inbox), ensuring bidirectional zero-loss parity
  * while honoring mesh acknowledgement tombstones so acknowledged messages are never resurrected.
@@ -516,6 +622,7 @@ function extractMessageIdFromFilename(filename) {
  *   copiedToWorkspace: number,
  *   copiedToGlobal: number,
  *   prunedTombstoned: number,
+ *   prunedExpired: number,
  *   files: string[]
  * }>}
  */
@@ -582,115 +689,111 @@ async function syncDualMailboxes(options = {}) {
 
     const gSet = new Set(globalFiles);
     const wSet = new Set(workspaceFiles);
+    const allFiles = new Set([...globalFiles, ...workspaceFiles]);
 
-    // 1. Prune tombstoned global files and copy non-tombstoned files missing from workspaceDir
-    for (const f of globalFiles) {
-      const src = path.join(globalDir, f);
+    const unlinkSafeAsync = async (dir, filePath, baseDir) => {
+      await assertNoSymlinkPath(filePath, baseDir);
+      let unlinked = false;
+      await retryNtfsOperation(async () => {
+        await assertNoSymlinkPath(filePath, baseDir);
+        if (fs.existsSync(filePath)) {
+          await fs.promises.unlink(filePath);
+          unlinked = true;
+        }
+      });
+      if (unlinked) invalidateCachedEnvelope(dir, filePath);
+      return unlinked;
+    };
+
+    const readEnvelopeAsync = async (filePath, baseDir) => {
+      try {
+        const content = await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir }));
+        const parsed = JSON.parse(content);
+        return { ok: true, content, parsed };
+      } catch {
+        return { ok: false, content: null, parsed: null };
+      }
+    };
+
+    for (const f of allFiles) {
+      const inGlobal = gSet.has(f);
+      const inWorkspace = wSet.has(f);
+      const globalPath = path.join(globalDir, f);
+      const workspacePath = path.join(workspaceDir, f);
       const fileMsgId = extractMessageIdFromFilename(f);
+
+      // Fast path: filename-level tombstone check
       if (fileMsgId && tombstones.has(fileMsgId)) {
-        try {
-          await assertNoSymlinkPath(src, globalBaseDir);
-          await retryNtfsOperation(async () => {
-            await assertNoSymlinkPath(src, globalBaseDir);
-            if (fs.existsSync(src)) {
-              await fs.promises.unlink(src);
+        if (inGlobal) {
+          try {
+            if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
+              report.prunedTombstoned++;
             }
-          });
-          report.prunedTombstoned++;
-        } catch {}
+          } catch {}
+        }
+        if (inWorkspace) {
+          try {
+            if (await unlinkSafeAsync(workspaceDir, workspacePath, workspaceBaseDir)) {
+              report.prunedTombstoned++;
+            }
+          } catch {}
+        }
         continue;
       }
-      if (!wSet.has(f)) {
-        const dst = path.join(workspaceDir, f);
+
+      const globalRead = inGlobal
+        ? await readEnvelopeAsync(globalPath, globalBaseDir)
+        : { ok: false, content: null, parsed: null };
+      const workspaceRead = inWorkspace
+        ? await readEnvelopeAsync(workspacePath, workspaceBaseDir)
+        : { ok: false, content: null, parsed: null };
+
+      const plan = planDualMailboxReconciliation({
+        inGlobal,
+        inWorkspace,
+        globalReadOk: globalRead.ok,
+        globalContent: globalRead.content,
+        globalParsed: globalRead.parsed,
+        workspaceReadOk: workspaceRead.ok,
+        workspaceContent: workspaceRead.content,
+        workspaceParsed: workspaceRead.parsed,
+        tombstones,
+        now
+      });
+
+      if (plan.noop) continue;
+
+      if (plan.unlinkGlobal) {
         try {
-          const content = await retryNtfsOperation(() => safeReadFile(src, 'utf8', { baseDir: globalBaseDir }));
-          let parsed = null;
-          try {
-            parsed = JSON.parse(content);
-          } catch {}
-          const payloadMsgId = (isPlainObject(parsed) && parsed.id !== undefined && parsed.id !== null)
-            ? String(parsed.id)
-            : null;
-          if (payloadMsgId && tombstones.has(payloadMsgId)) {
-            await retryNtfsOperation(async () => {
-              await assertNoSymlinkPath(src, globalBaseDir);
-              if (fs.existsSync(src)) {
-                await fs.promises.unlink(src);
-              }
-            });
-            report.prunedTombstoned++;
-            continue;
+          if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
+            if (plan.reason === 'tombstoned') report.prunedTombstoned++;
           }
-          if (isPlainObject(parsed) && isEnvelopeExpired(parsed, now)) {
-            continue;
+        } catch {}
+      }
+
+      if (plan.unlinkWorkspace) {
+        try {
+          if (await unlinkSafeAsync(workspaceDir, workspacePath, workspaceBaseDir)) {
+            if (plan.reason === 'tombstoned') report.prunedTombstoned++;
+            else if (plan.reason === 'expired') report.prunedExpired++;
           }
-          await atomicWriteFile(dst, content, { baseDir: workspaceBaseDir });
+        } catch {}
+      }
+
+      if (plan.copyToWorkspace !== undefined) {
+        try {
+          await atomicWriteFile(workspacePath, plan.copyToWorkspace, { baseDir: workspaceBaseDir });
+          invalidateCachedEnvelope(workspaceDir, workspacePath);
           report.copiedToWorkspace++;
           report.syncedCount++;
           report.files.push(f);
         } catch {}
       }
-    }
 
-    // 2. Clean tombstoned workspace files and copy non-tombstoned files missing from globalDir
-    for (const f of workspaceFiles) {
-      const src = path.join(workspaceDir, f);
-      const fileMsgId = extractMessageIdFromFilename(f);
-      if (fileMsgId && tombstones.has(fileMsgId)) {
+      if (plan.copyToGlobal !== undefined) {
         try {
-          await assertNoSymlinkPath(src, workspaceBaseDir);
-          await retryNtfsOperation(async () => {
-            await assertNoSymlinkPath(src, workspaceBaseDir);
-            if (fs.existsSync(src)) {
-              await fs.promises.unlink(src);
-            }
-          });
-          report.prunedTombstoned++;
-        } catch {}
-        continue;
-      }
-
-      if (!gSet.has(f)) {
-        const dst = path.join(globalDir, f);
-        try {
-          const content = await retryNtfsOperation(() => safeReadFile(src, 'utf8', { baseDir: workspaceBaseDir }));
-          let parsed;
-          try {
-            parsed = JSON.parse(content);
-          } catch {
-            continue;
-          }
-          if (!isPlainObject(parsed)) {
-            continue;
-          }
-
-          const payloadMsgId = (parsed.id !== undefined && parsed.id !== null)
-            ? String(parsed.id)
-            : null;
-
-          if (payloadMsgId && tombstones.has(payloadMsgId)) {
-            await retryNtfsOperation(async () => {
-              await assertNoSymlinkPath(src, workspaceBaseDir);
-              if (fs.existsSync(src)) {
-                await fs.promises.unlink(src);
-              }
-            });
-            report.prunedTombstoned++;
-            continue;
-          }
-
-          if (isEnvelopeExpired(parsed, now)) {
-            await retryNtfsOperation(async () => {
-              await assertNoSymlinkPath(src, workspaceBaseDir);
-              if (fs.existsSync(src)) {
-                await fs.promises.unlink(src);
-              }
-            });
-            report.prunedExpired++;
-            continue;
-          }
-
-          await atomicWriteFile(dst, content, { baseDir: globalBaseDir });
+          await atomicWriteFile(globalPath, plan.copyToGlobal, { baseDir: globalBaseDir });
+          invalidateCachedEnvelope(globalDir, globalPath);
           report.copiedToGlobal++;
           report.syncedCount++;
           report.files.push(f);
@@ -699,7 +802,8 @@ async function syncDualMailboxes(options = {}) {
     }
 
     if (report.syncedCount > 0 || report.prunedTombstoned > 0 || report.prunedExpired > 0) {
-      agInboxDirCache.clear();
+      agInboxDirCache.delete(globalDir);
+      agInboxDirCache.delete(workspaceDir);
     }
 
     return report;
@@ -766,113 +870,110 @@ function syncDualMailboxesSync(options = {}) {
 
     const gSet = new Set(globalFiles);
     const wSet = new Set(workspaceFiles);
+    const allFiles = new Set([...globalFiles, ...workspaceFiles]);
 
-    for (const f of globalFiles) {
-      const src = path.join(globalDir, f);
+    const unlinkSafeSync = (dir, filePath, baseDir) => {
+      assertNoSymlinkPathSync(filePath, baseDir);
+      let unlinked = false;
+      retryNtfsOperationSync(() => {
+        assertNoSymlinkPathSync(filePath, baseDir);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+          unlinked = true;
+        }
+      });
+      if (unlinked) invalidateCachedEnvelope(dir, filePath);
+      return unlinked;
+    };
+
+    const readEnvelopeSync = (filePath, baseDir) => {
+      try {
+        const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
+        const parsed = JSON.parse(content);
+        return { ok: true, content, parsed };
+      } catch {
+        return { ok: false, content: null, parsed: null };
+      }
+    };
+
+    for (const f of allFiles) {
+      const inGlobal = gSet.has(f);
+      const inWorkspace = wSet.has(f);
+      const globalPath = path.join(globalDir, f);
+      const workspacePath = path.join(workspaceDir, f);
       const fileMsgId = extractMessageIdFromFilename(f);
+
       if (fileMsgId && tombstones.has(fileMsgId)) {
-        try {
-          assertNoSymlinkPathSync(src, globalBaseDir);
-          retryNtfsOperationSync(() => {
-            assertNoSymlinkPathSync(src, globalBaseDir);
-            if (fs.existsSync(src)) {
-              fs.unlinkSync(src);
+        if (inGlobal) {
+          try {
+            if (unlinkSafeSync(globalDir, globalPath, globalBaseDir)) {
+              report.prunedTombstoned++;
             }
-          });
-          report.prunedTombstoned++;
-        } catch {}
+          } catch {}
+        }
+        if (inWorkspace) {
+          try {
+            if (unlinkSafeSync(workspaceDir, workspacePath, workspaceBaseDir)) {
+              report.prunedTombstoned++;
+            }
+          } catch {}
+        }
         continue;
       }
-      if (!wSet.has(f)) {
-        const dst = path.join(workspaceDir, f);
+
+      const globalRead = inGlobal
+        ? readEnvelopeSync(globalPath, globalBaseDir)
+        : { ok: false, content: null, parsed: null };
+      const workspaceRead = inWorkspace
+        ? readEnvelopeSync(workspacePath, workspaceBaseDir)
+        : { ok: false, content: null, parsed: null };
+
+      const plan = planDualMailboxReconciliation({
+        inGlobal,
+        inWorkspace,
+        globalReadOk: globalRead.ok,
+        globalContent: globalRead.content,
+        globalParsed: globalRead.parsed,
+        workspaceReadOk: workspaceRead.ok,
+        workspaceContent: workspaceRead.content,
+        workspaceParsed: workspaceRead.parsed,
+        tombstones,
+        now
+      });
+
+      if (plan.noop) continue;
+
+      if (plan.unlinkGlobal) {
         try {
-          const content = retryNtfsOperationSync(() => safeReadFileSync(src, 'utf8', { baseDir: globalBaseDir }));
-          let parsed = null;
-          try {
-            parsed = JSON.parse(content);
-          } catch {}
-          const payloadMsgId = (isPlainObject(parsed) && parsed.id !== undefined && parsed.id !== null)
-            ? String(parsed.id)
-            : null;
-          if (payloadMsgId && tombstones.has(payloadMsgId)) {
-            retryNtfsOperationSync(() => {
-              assertNoSymlinkPathSync(src, globalBaseDir);
-              if (fs.existsSync(src)) {
-                fs.unlinkSync(src);
-              }
-            });
-            report.prunedTombstoned++;
-            continue;
+          if (unlinkSafeSync(globalDir, globalPath, globalBaseDir)) {
+            if (plan.reason === 'tombstoned') report.prunedTombstoned++;
           }
-          if (isPlainObject(parsed) && isEnvelopeExpired(parsed, now)) {
-            continue;
+        } catch {}
+      }
+
+      if (plan.unlinkWorkspace) {
+        try {
+          if (unlinkSafeSync(workspaceDir, workspacePath, workspaceBaseDir)) {
+            if (plan.reason === 'tombstoned') report.prunedTombstoned++;
+            else if (plan.reason === 'expired') report.prunedExpired++;
           }
-          atomicWriteFileSync(dst, content, { baseDir: workspaceBaseDir });
+        } catch {}
+      }
+
+      if (plan.copyToWorkspace !== undefined) {
+        try {
+          atomicWriteFileSync(workspacePath, plan.copyToWorkspace, { baseDir: workspaceBaseDir });
+          invalidateCachedEnvelope(workspaceDir, workspacePath);
           report.copiedToWorkspace++;
           report.syncedCount++;
           report.files.push(f);
         } catch {}
       }
-    }
 
-    for (const f of workspaceFiles) {
-      const src = path.join(workspaceDir, f);
-      const fileMsgId = extractMessageIdFromFilename(f);
-      if (fileMsgId && tombstones.has(fileMsgId)) {
+      if (plan.copyToGlobal !== undefined) {
         try {
-          assertNoSymlinkPathSync(src, workspaceBaseDir);
-          retryNtfsOperationSync(() => {
-            assertNoSymlinkPathSync(src, workspaceBaseDir);
-            if (fs.existsSync(src)) {
-              fs.unlinkSync(src);
-            }
-          });
-          report.prunedTombstoned++;
-        } catch {}
-        continue;
-      }
-
-      if (!gSet.has(f)) {
-        const dst = path.join(globalDir, f);
-        try {
-          const content = retryNtfsOperationSync(() => safeReadFileSync(src, 'utf8', { baseDir: workspaceBaseDir }));
-          let parsed;
-          try {
-            parsed = JSON.parse(content);
-          } catch {
-            continue;
-          }
-          if (!isPlainObject(parsed)) {
-            continue;
-          }
-
-          const payloadMsgId = (parsed.id !== undefined && parsed.id !== null)
-            ? String(parsed.id)
-            : null;
-
-          if (payloadMsgId && tombstones.has(payloadMsgId)) {
-            retryNtfsOperationSync(() => {
-              assertNoSymlinkPathSync(src, workspaceBaseDir);
-              if (fs.existsSync(src)) {
-                fs.unlinkSync(src);
-              }
-            });
-            report.prunedTombstoned++;
-            continue;
-          }
-
-          if (isEnvelopeExpired(parsed, now)) {
-            retryNtfsOperationSync(() => {
-              assertNoSymlinkPathSync(src, workspaceBaseDir);
-              if (fs.existsSync(src)) {
-                fs.unlinkSync(src);
-              }
-            });
-            report.prunedExpired++;
-            continue;
-          }
-
-          atomicWriteFileSync(dst, content, { baseDir: globalBaseDir });
+          atomicWriteFileSync(globalPath, plan.copyToGlobal, { baseDir: globalBaseDir });
+          invalidateCachedEnvelope(globalDir, globalPath);
           report.copiedToGlobal++;
           report.syncedCount++;
           report.files.push(f);
@@ -881,7 +982,8 @@ function syncDualMailboxesSync(options = {}) {
     }
 
     if (report.syncedCount > 0 || report.prunedTombstoned > 0 || report.prunedExpired > 0) {
-      agInboxDirCache.clear();
+      agInboxDirCache.delete(globalDir);
+      agInboxDirCache.delete(workspaceDir);
     }
 
     return report;
