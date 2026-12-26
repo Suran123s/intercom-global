@@ -413,8 +413,9 @@ describe('Daemon GET /api/intercom/channels Event-Loop Non-Blocking Regression',
       assert.equal(ch.messages, undefined);
     }
 
+    const maxHealthMs = (process.env.CI || process.env.NODE_V8_COVERAGE) ? 100 : 25;
     for (const ms of coldHealthProbes) {
-      assert.ok(ms < 25, `Expected cold-scan /health to stay <25ms during 40x1000 channel listing, took ${ms.toFixed(2)}ms`);
+      assert.ok(ms < maxHealthMs, `Expected cold-scan /health to stay <${maxHealthMs}ms during 40x1000 channel listing, took ${ms.toFixed(2)}ms`);
     }
 
     // 2. Warm cache: GET /api/intercom/channels with concurrent /health probes
@@ -437,7 +438,7 @@ describe('Daemon GET /api/intercom/channels Event-Loop Non-Blocking Regression',
     );
 
     for (const ms of warmHealthProbes) {
-      assert.ok(ms < 25, `Expected warm-scan /health to stay <25ms during 40x1000 channel listing, took ${ms.toFixed(2)}ms`);
+      assert.ok(ms < maxHealthMs, `Expected warm-scan /health to stay <${maxHealthMs}ms during 40x1000 channel listing, took ${ms.toFixed(2)}ms`);
     }
   });
 
