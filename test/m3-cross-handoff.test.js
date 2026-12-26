@@ -150,6 +150,33 @@ describe('Milestone 3 Suite 4: Zero-Loss Atomic Cross-Agent Handoff (#66)', () =
     assert.equal(record.status, 'TIMED_OUT');
   });
 
+  // #66: Expired Handoff Rejection Guard
+  test('#66: Calling rejectHandoff after expiresAt transitions to TIMED_OUT, throws expiry error, and sends zero handoff_nack messages', async () => {
+    const sender = 'agent_exp_rej_s_' + crypto.randomUUID().slice(0, 6);
+    const recipient = 'agent_exp_rej_r_' + crypto.randomUUID().slice(0, 6);
+    const handoff = await coordinator.initiateHandoff({
+      sender,
+      recipient,
+      taskId: 'task_timeout_reject',
+      timeoutMs: 40
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    await assert.rejects(
+      async () => await coordinator.rejectHandoff(handoff.handoffId, recipient, 'too late'),
+      /expired/i
+    );
+
+    const record = coordinator.getHandoff(handoff.handoffId);
+    assert.equal(record.status, 'TIMED_OUT');
+    assert.equal(record.rejectedAt, undefined);
+
+    const senderInbox = await readInbox(sender, { limit: 10 });
+    const nacks = senderInbox.filter((m) => m.payload && m.payload.action === 'handoff_nack');
+    assert.equal(nacks.length, 0, 'Expired rejectHandoff must not deliver handoff_nack to sender');
+  });
+
   // #66: Unauthorized and Non-INITIATED Rejection Protection
   test('#66: Unauthorized agent cannot reject handoff and non-INITIATED handoff cannot be rejected', async () => {
     const sender = 'agent_auth_s';

@@ -12,6 +12,7 @@ const {
   assertNoSymlinkPath,
   assertNoSymlinkPathSync,
   safeMkdirSync,
+  safeReaddir,
   safeReadFile,
   safeUnlink,
   DIR_MODE,
@@ -226,12 +227,20 @@ async function getAgentState(agentName) {
  * @returns {Promise<object[]>}
  */
 async function listActiveAgents(options = {}) {
-  const regDir = path.join(getMeshDir(), 'registry');
-  if (!fs.existsSync(regDir)) return [];
+  const meshDir = getMeshDir();
+  const regDir = path.join(meshDir, 'registry');
 
   const staleThresholdMs = options.staleThresholdMs ?? 120000;
   const checkPid = options.checkPid !== false;
-  const files = (await fs.promises.readdir(regDir)).filter(
+  let dirEntries;
+  try {
+    dirEntries = await safeReaddir(regDir, { baseDir: meshDir });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return [];
+    throw err;
+  }
+  const files = dirEntries.filter(
     (f) => f.endsWith('.json') && !f.startsWith('.tmp') && f !== 'reuse-tracker.json'
   );
   const agents = [];
@@ -243,7 +252,7 @@ async function listActiveAgents(options = {}) {
       batch.map(async (f) => {
         const fullPath = path.join(regDir, f);
         try {
-          const content = await safeReadFile(fullPath, 'utf8');
+          const content = await safeReadFile(fullPath, 'utf8', { baseDir: meshDir });
           const card = JSON.parse(content);
           if (!card || card.status === 'OFFLINE') return null;
 
@@ -268,7 +277,8 @@ async function listActiveAgents(options = {}) {
             return { ...card, isStale: true, isAlive };
           }
           return null;
-        } catch {
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
           return null;
         }
       })

@@ -443,3 +443,74 @@ test('compactMailboxes acquires dlq_storage lock and protects active claimedUnti
     await releaseLock(dlqLockHandle);
   }
 });
+
+test('compactMailboxes prunes expired INITIATED handoffs past handoffTtlMs while preserving active and no-expiresAt handoffs', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-handoff-exp-compact-');
+  const handoffsDir = path.join(meshDir, 'handoffs');
+  fs.mkdirSync(handoffsDir, { recursive: true, mode: 0o700 });
+
+  const now = Date.now();
+  const ttlMs = 60_000;
+
+  // 1. Expired INITIATED handoff well past handoffTtlMs -> eligible for pruning
+  const expiredPastTtl = path.join(handoffsDir, 'hnd_exp_past_ttl.json');
+  fs.writeFileSync(expiredPastTtl, JSON.stringify({
+    handoffId: 'hnd_exp_past_ttl',
+    status: 'INITIATED',
+    createdAt: new Date(now - 300_000).toISOString(),
+    expiresAt: new Date(now - 120_000).toISOString()
+  }), 'utf8');
+
+  // 2. Expired INITIATED handoff within handoffTtlMs -> preserved
+  const expiredWithinTtl = path.join(handoffsDir, 'hnd_exp_within_ttl.json');
+  fs.writeFileSync(expiredWithinTtl, JSON.stringify({
+    handoffId: 'hnd_exp_within_ttl',
+    status: 'INITIATED',
+    createdAt: new Date(now - 30_000).toISOString(),
+    expiresAt: new Date(now - 10_000).toISOString()
+  }), 'utf8');
+
+  // 3. Unexpired INITIATED handoff (future expiresAt) -> preserved
+  const futureInitiated = path.join(handoffsDir, 'hnd_future.json');
+  fs.writeFileSync(futureInitiated, JSON.stringify({
+    handoffId: 'hnd_future',
+    status: 'INITIATED',
+    createdAt: new Date(now - 10_000).toISOString(),
+    expiresAt: new Date(now + 120_000).toISOString()
+  }), 'utf8');
+
+  // 4. Legacy INITIATED handoff without expiresAt -> preserved
+  const noExpiryInitiated = path.join(handoffsDir, 'hnd_no_expiry.json');
+  fs.writeFileSync(noExpiryInitiated, JSON.stringify({
+    handoffId: 'hnd_no_expiry',
+    status: 'INITIATED',
+    createdAt: '2020-01-01T00:00:00.000Z'
+  }), 'utf8');
+
+  const dryReport = await compactMailboxes({
+    dryRun: true,
+    meshDir,
+    handoffTtlMs: ttlMs,
+    compactChannels: false,
+    pruneArchive: false,
+    pruneDlq: false
+  });
+  assert.equal(dryReport.prunedHandoffs, 1);
+  assert.ok(dryReport.reclaimedBytes > 0);
+  assert.equal(fs.existsSync(expiredPastTtl), true, 'dryRun must not delete expired INITIATED handoff');
+
+  const liveReport = await compactMailboxes({
+    dryRun: false,
+    meshDir,
+    handoffTtlMs: ttlMs,
+    compactChannels: false,
+    pruneArchive: false,
+    pruneDlq: false
+  });
+  assert.equal(liveReport.prunedHandoffs, 1);
+  assert.equal(fs.existsSync(expiredPastTtl), false, 'Expired INITIATED handoff past handoffTtlMs must be deleted');
+  assert.equal(fs.existsSync(expiredWithinTtl), true, 'Recently expired INITIATED handoff within handoffTtlMs must be preserved');
+  assert.equal(fs.existsSync(futureInitiated), true, 'Unexpired INITIATED handoff must be preserved');
+  assert.equal(fs.existsSync(noExpiryInitiated), true, 'Legacy INITIATED handoff without expiresAt must be preserved');
+});
+
