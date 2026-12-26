@@ -2708,9 +2708,13 @@ function collectAntigravityEnvelopeIdsSync(dirPath, baseDir) {
           const idStr = String(parsed.id).trim();
           if (idStr) ids.add(idStr);
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
   return ids;
 }
 
@@ -2741,9 +2745,13 @@ async function collectAntigravityEnvelopeIds(dirPath, baseDir) {
           const idStr = String(parsed.id).trim();
           if (idStr) ids.add(idStr);
         }
-      } catch {}
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
   return ids;
 }
 
@@ -2779,21 +2787,28 @@ function clearMirroredAntigravityInboxSync(primaryInboxDir, options = {}) {
               const idStr = String(parsed.id).trim();
               if (idStr) clearedIds.add(idStr);
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         retryNtfsOperationSync(() => {
-          assertNoSymlinkPathSync(candidatePath, workspaceRoot);
-          if (fs.existsSync(candidatePath)) {
-            fs.unlinkSync(candidatePath);
+          try {
+            safeUnlinkSync(candidatePath, { baseDir: workspaceRoot });
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+            throw unlinkErr;
           }
         });
       } catch (err) {
-        if (!(err instanceof SecurityError) && (!err || err.code !== 'ENOENT')) {
+        if (err instanceof SecurityError) throw err;
+        if (!err || err.code !== 'ENOENT') {
           // Skip per-file mirror cleanup error without aborting clearInboxSync
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
   return clearedIds;
 }
 
@@ -2840,24 +2855,28 @@ async function clearMirroredAntigravityInbox(primaryInboxDir, options = {}) {
               const idStr = String(parsed.id).trim();
               if (idStr) clearedIds.add(idStr);
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         await retryNtfsOperation(async () => {
-          await assertNoSymlinkPath(candidatePath, workspaceRoot);
           try {
-            await fs.promises.unlink(candidatePath);
-          } catch (err) {
-            if (err && err.code === 'ENOENT') return;
-            throw err;
+            await safeUnlink(candidatePath, { baseDir: workspaceRoot });
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+            throw unlinkErr;
           }
         });
       } catch (err) {
-        if (!(err instanceof SecurityError) && (!err || err.code !== 'ENOENT')) {
+        if (err instanceof SecurityError) throw err;
+        if (!err || err.code !== 'ENOENT') {
           // Skip per-file mirror cleanup error without aborting clearInbox
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
   return clearedIds;
 }
 
@@ -4022,16 +4041,22 @@ function clearInboxSync(agentName, options = {}) {
                     const idStr = String(parsed.id).trim();
                     if (idStr && !preTombstoneIds.has(idStr)) extraClearedIds.add(idStr);
                   }
-                } catch {}
+                } catch (err) {
+                  if (err instanceof SecurityError) throw err;
+                }
               }
               try {
-                retryNtfsOperationSync(() => fs.unlinkSync(fullPath));
+                retryNtfsOperationSync(() => safeUnlinkSync(fullPath, { baseDir: meshDir }));
                 fileEnvelopeCache.delete(fullPath);
                 removedCount++;
-              } catch {}
+              } catch (err) {
+                if (err instanceof SecurityError) throw err;
+              }
             }
           }
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       }
 
       // Also clear legacy file if present under deterministic two-lock ordering (<cleanRecipient> -> legacy_inbox_<normalized>)
@@ -4051,7 +4076,9 @@ function clearInboxSync(agentName, options = {}) {
                   }
                 }
               }
-            } catch {}
+            } catch (err) {
+              if (err instanceof SecurityError) throw err;
+            }
           }
           try {
             retryNtfsOperationSync(() => {
@@ -4165,23 +4192,27 @@ async function clearInbox(agentName, options = {}) {
                   const idStr = String(parsed.id).trim();
                   if (idStr && !preTombstoneIds.has(idStr)) extraClearedIds.add(idStr);
                 }
-              } catch {}
+              } catch (err) {
+                if (err instanceof SecurityError) throw err;
+              }
             }
 
             try {
               let removed = false;
               await retryNtfsOperation(async () => {
                 try {
-                  await fs.promises.unlink(fullPath);
+                  await safeUnlink(fullPath, { baseDir: meshDir });
                   removed = true;
-                } catch (err) {
-                  if (err && err.code === 'ENOENT') return;
-                  throw err;
+                } catch (unlinkErr) {
+                  if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+                  throw unlinkErr;
                 }
               });
               fileEnvelopeCache.delete(fullPath);
               if (removed) removedCount++;
-            } catch {}
+            } catch (err) {
+              if (err instanceof SecurityError) throw err;
+            }
           })
         );
       }
@@ -4202,7 +4233,9 @@ async function clearInbox(agentName, options = {}) {
                 }
               }
             }
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
         try {
           let removedLegacy = false;
