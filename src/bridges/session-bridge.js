@@ -24,6 +24,7 @@ const {
   validateTrustedSender,
   sanitizeStdinPayload
 } = require('../core/policy');
+const { metrics, logStructuredError, createErrorLogThrottler } = require('../core/metrics');
 
 const MAX_PROCESSED_MESSAGE_IDS = 2000;
 const DOS_DEVICE_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$/i;
@@ -157,7 +158,18 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
   const processedMessageIds = new Set();
   const rejectedMessageIds = new Set();
+  const pollLogThrottler = createErrorLogThrottler();
   let isPolling = false;
+
+  const recordPollError = (event, operation, key, err) => {
+    metrics.recordBackgroundError('session_bridge');
+    pollLogThrottler.log(`${event}:${key}`, {
+      subsystem: 'session_bridge',
+      event,
+      operation,
+      err
+    });
+  };
 
   const logRejectedOnce = (msgId, reason) => {
     const key = msgId ? String(msgId) : reason;
@@ -187,6 +199,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
         }
       } catch (err) {
         if (err instanceof SecurityError) throw err;
+        recordPollError('legacy_mark_read_error', 'markLegacyIdsRead', filePath, err);
       }
     }, { meshDir });
   }
@@ -239,7 +252,10 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
               let acked = false;
               try {
                 acked = await ackMessage(target, String(msg.id), { unlink: false, meshDir });
-              } catch {}
+              } catch (err) {
+                if (err instanceof SecurityError) throw err;
+                recordPollError('discrete_ack_error', 'ackMessage', `${target}:${msg.id}`, err);
+              }
               if (!acked) {
                 legacyReadIds.add(String(msg.id));
               }
@@ -255,6 +271,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
           }
         } catch (err) {
           if (err instanceof SecurityError) throw err;
+          recordPollError('discrete_poll_error', 'pollDiscreteInbox', target, err);
         }
       }
 
@@ -302,6 +319,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
           } catch (err) {
             if (err instanceof SecurityError) throw err;
+            recordPollError('session_legacy_poll_error', 'pollSessionLegacyInbox', sessionInboxFile, err);
           }
         }, { meshDir });
       }
@@ -365,6 +383,7 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             }
           } catch (err) {
             if (err instanceof SecurityError) throw err;
+            recordPollError('general_legacy_poll_error', 'pollGeneralLegacyInbox', inboxFile, err);
           }
         }, { meshDir });
       }
@@ -393,6 +412,13 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
     childClosed = true;
     cleanup();
     try { child.kill('SIGTERM'); } catch {}
+    metrics.recordBackgroundError('session_bridge');
+    logStructuredError({
+      subsystem: 'session_bridge',
+      event: 'poll_fatal_error',
+      operation: 'runPollCycle',
+      err
+    });
     console.error(`\n[Session Bridge] Polling error: ${err && err.message ? err.message : String(err)}`);
     notifyErrorOnce(err);
   };

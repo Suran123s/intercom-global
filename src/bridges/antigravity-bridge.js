@@ -28,6 +28,24 @@ const {
   readAckTombstones,
   readAckTombstonesSync
 } = require('../core/mesh');
+const { metrics, logStructuredError, createErrorLogThrottler } = require('../core/metrics');
+
+const agErrorLogThrottler = createErrorLogThrottler();
+
+function recordAntigravityError(event, operation, key, err, { throttle = true } = {}) {
+  metrics.recordBackgroundError('antigravity_bridge');
+  const fields = {
+    subsystem: 'antigravity_bridge',
+    event,
+    operation,
+    err
+  };
+  if (throttle) {
+    agErrorLogThrottler.log(`${event}:${key}`, fields);
+  } else {
+    logStructuredError(fields);
+  }
+}
 
 const ANTIGRAVITY_DEFAULT_URL = process.env.ANTIGRAVITY_URL || 'https://127.0.0.1:58055/';
 
@@ -342,6 +360,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
       writtenPaths.push(finalPath);
     } catch (err) {
       if (err instanceof SecurityError) throw err;
+      recordAntigravityError('mailbox_write_error', 'routeMessageToAntigravity', finalPath, err, { throttle: false });
       // Continue to next mailbox
     }
   }
@@ -369,6 +388,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     }
   } catch (err) {
     if (err instanceof SecurityError) throw err;
+    recordAntigravityError('legacy_write_error', 'routeMessageToAntigravity', 'antigravity.json', err, { throttle: false });
   }
 
   return {
@@ -515,12 +535,14 @@ function readAntigravityInboxSync(options = {}) {
               messages.push(parsed);
             }
           }
-        } catch {
+        } catch (err) {
           agFileCache.delete(filePath);
+          recordAntigravityError('inbox_file_read_error', 'readAntigravityInboxSync', filePath, err);
         }
       }
-    } catch {
+    } catch (err) {
       agInboxDirCache.delete(dir);
+      recordAntigravityError('inbox_dir_read_error', 'readAntigravityInboxSync', dir, err);
     }
   }
 
@@ -655,7 +677,8 @@ async function syncDualMailboxes(options = {}) {
       if (!fs.existsSync(globalDir)) {
         await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalBaseDir });
       }
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxes', globalDir, err);
       return report;
     }
 
@@ -664,7 +687,8 @@ async function syncDualMailboxes(options = {}) {
       if (!fs.existsSync(workspaceDir)) {
         await safeMkdir(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceBaseDir });
       }
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxes', workspaceDir, err);
       return report;
     }
 
@@ -675,7 +699,8 @@ async function syncDualMailboxes(options = {}) {
       await assertNoSymlinkPath(globalDir, globalBaseDir);
       const gList = await fs.promises.readdir(globalDir);
       globalFiles = gList.filter(f => ENVELOPE_FILENAME_REGEX.test(f));
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_readdir_error', 'syncDualMailboxes', globalDir, err);
       return report;
     }
 
@@ -683,7 +708,8 @@ async function syncDualMailboxes(options = {}) {
       await assertNoSymlinkPath(workspaceDir, workspaceBaseDir);
       const wList = await fs.promises.readdir(workspaceDir);
       workspaceFiles = wList.filter(f => ENVELOPE_FILENAME_REGEX.test(f));
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_readdir_error', 'syncDualMailboxes', workspaceDir, err);
       return report;
     }
 
@@ -710,7 +736,8 @@ async function syncDualMailboxes(options = {}) {
         const content = await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir }));
         const parsed = JSON.parse(content);
         return { ok: true, content, parsed };
-      } catch {
+      } catch (err) {
+        recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxes', filePath, err);
         return { ok: false, content: null, parsed: null };
       }
     };
@@ -729,14 +756,18 @@ async function syncDualMailboxes(options = {}) {
             if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
               report.prunedTombstoned++;
             }
-          } catch {}
+          } catch (err) {
+            recordAntigravityError('sync_unlink_error', 'syncDualMailboxes', globalPath, err);
+          }
         }
         if (inWorkspace) {
           try {
             if (await unlinkSafeAsync(workspaceDir, workspacePath, workspaceBaseDir)) {
               report.prunedTombstoned++;
             }
-          } catch {}
+          } catch (err) {
+            recordAntigravityError('sync_unlink_error', 'syncDualMailboxes', workspacePath, err);
+          }
         }
         continue;
       }
@@ -768,7 +799,9 @@ async function syncDualMailboxes(options = {}) {
           if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
           }
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_unlink_error', 'syncDualMailboxes', globalPath, err);
+        }
       }
 
       if (plan.unlinkWorkspace) {
@@ -777,7 +810,9 @@ async function syncDualMailboxes(options = {}) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
             else if (plan.reason === 'expired') report.prunedExpired++;
           }
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_unlink_error', 'syncDualMailboxes', workspacePath, err);
+        }
       }
 
       if (plan.copyToWorkspace !== undefined) {
@@ -787,7 +822,9 @@ async function syncDualMailboxes(options = {}) {
           report.copiedToWorkspace++;
           report.syncedCount++;
           report.files.push(f);
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_write_error', 'syncDualMailboxes', workspacePath, err);
+        }
       }
 
       if (plan.copyToGlobal !== undefined) {
@@ -797,7 +834,9 @@ async function syncDualMailboxes(options = {}) {
           report.copiedToGlobal++;
           report.syncedCount++;
           report.files.push(f);
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_write_error', 'syncDualMailboxes', globalPath, err);
+        }
       }
     }
 
@@ -839,7 +878,8 @@ function syncDualMailboxesSync(options = {}) {
       if (!fs.existsSync(globalDir)) {
         safeMkdirSync(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalBaseDir });
       }
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxesSync', globalDir, err);
       return report;
     }
 
@@ -848,7 +888,8 @@ function syncDualMailboxesSync(options = {}) {
       if (!fs.existsSync(workspaceDir)) {
         safeMkdirSync(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceBaseDir });
       }
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxesSync', workspaceDir, err);
       return report;
     }
 
@@ -858,13 +899,15 @@ function syncDualMailboxesSync(options = {}) {
     try {
       assertNoSymlinkPathSync(globalDir, globalBaseDir);
       globalFiles = fs.readdirSync(globalDir).filter(f => ENVELOPE_FILENAME_REGEX.test(f));
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_readdir_error', 'syncDualMailboxesSync', globalDir, err);
       return report;
     }
     try {
       assertNoSymlinkPathSync(workspaceDir, workspaceBaseDir);
       workspaceFiles = fs.readdirSync(workspaceDir).filter(f => ENVELOPE_FILENAME_REGEX.test(f));
-    } catch {
+    } catch (err) {
+      recordAntigravityError('sync_readdir_error', 'syncDualMailboxesSync', workspaceDir, err);
       return report;
     }
 
@@ -891,7 +934,8 @@ function syncDualMailboxesSync(options = {}) {
         const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
         const parsed = JSON.parse(content);
         return { ok: true, content, parsed };
-      } catch {
+      } catch (err) {
+        recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxesSync', filePath, err);
         return { ok: false, content: null, parsed: null };
       }
     };
@@ -909,14 +953,18 @@ function syncDualMailboxesSync(options = {}) {
             if (unlinkSafeSync(globalDir, globalPath, globalBaseDir)) {
               report.prunedTombstoned++;
             }
-          } catch {}
+          } catch (err) {
+            recordAntigravityError('sync_unlink_error', 'syncDualMailboxesSync', globalPath, err);
+          }
         }
         if (inWorkspace) {
           try {
             if (unlinkSafeSync(workspaceDir, workspacePath, workspaceBaseDir)) {
               report.prunedTombstoned++;
             }
-          } catch {}
+          } catch (err) {
+            recordAntigravityError('sync_unlink_error', 'syncDualMailboxesSync', workspacePath, err);
+          }
         }
         continue;
       }
@@ -948,7 +996,9 @@ function syncDualMailboxesSync(options = {}) {
           if (unlinkSafeSync(globalDir, globalPath, globalBaseDir)) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
           }
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_unlink_error', 'syncDualMailboxesSync', globalPath, err);
+        }
       }
 
       if (plan.unlinkWorkspace) {
@@ -957,7 +1007,9 @@ function syncDualMailboxesSync(options = {}) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
             else if (plan.reason === 'expired') report.prunedExpired++;
           }
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_unlink_error', 'syncDualMailboxesSync', workspacePath, err);
+        }
       }
 
       if (plan.copyToWorkspace !== undefined) {
@@ -967,7 +1019,9 @@ function syncDualMailboxesSync(options = {}) {
           report.copiedToWorkspace++;
           report.syncedCount++;
           report.files.push(f);
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_write_error', 'syncDualMailboxesSync', workspacePath, err);
+        }
       }
 
       if (plan.copyToGlobal !== undefined) {
@@ -977,7 +1031,9 @@ function syncDualMailboxesSync(options = {}) {
           report.copiedToGlobal++;
           report.syncedCount++;
           report.files.push(f);
-        } catch {}
+        } catch (err) {
+          recordAntigravityError('sync_write_error', 'syncDualMailboxesSync', globalPath, err);
+        }
       }
     }
 
@@ -1002,7 +1058,8 @@ function startAutoSyncDaemon(intervalMs = 5000) {
     isSyncing = true;
     try {
       await syncDualMailboxes();
-    } catch {
+    } catch (err) {
+      recordAntigravityError('auto_sync_error', 'startAutoSyncDaemon', 'auto_sync', err);
     } finally {
       isSyncing = false;
     }

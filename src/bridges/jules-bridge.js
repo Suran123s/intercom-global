@@ -2,6 +2,17 @@
 const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { metrics, logStructuredError } = require('../core/metrics');
+
+function recordJulesCliError(operation, err) {
+  metrics.recordBackgroundError('jules_bridge');
+  logStructuredError({
+    subsystem: 'jules_bridge',
+    event: 'jules_cli_error',
+    operation,
+    err
+  });
+}
 
 const SESSION_ID_REGEX = /^s_[a-zA-Z0-9_-]+$/;
 const SAFE_REPO_REGEX = /^[a-zA-Z0-9_.\-/]+$/;
@@ -142,6 +153,7 @@ async function checkJulesEnvironment(options = {}) {
     result.installed = true;
     result.version = verOut.trim();
   } catch (err) {
+    recordJulesCliError('checkJulesEnvironment.version', err);
     result.details.installError = err.message;
     return result;
   }
@@ -151,6 +163,7 @@ async function checkJulesEnvironment(options = {}) {
     const { stdout: gitOut } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { timeout: 2000 });
     result.inGitRepo = gitOut.trim() === 'true';
   } catch (err) {
+    recordJulesCliError('checkJulesEnvironment.git', err);
     result.details.gitError = err.message;
   }
 
@@ -163,6 +176,7 @@ async function checkJulesEnvironment(options = {}) {
       result.details.authError = 'Not logged in to Google Jules';
     }
   } catch (err) {
+    recordJulesCliError('checkJulesEnvironment.auth', err);
     result.details.authError = err.message;
   }
 
@@ -232,8 +246,12 @@ async function newSession(prompt, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(val);
+      if (err) {
+        recordJulesCliError('newSession', err);
+        reject(err);
+      } else {
+        resolve(val);
+      }
     };
 
     const timer = setTimeout(() => {
@@ -326,8 +344,12 @@ async function listSessions(options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(val);
+      if (err) {
+        recordJulesCliError('listSessions', err);
+        reject(err);
+      } else {
+        resolve(val);
+      }
     };
 
     const timer = setTimeout(() => {
@@ -414,7 +436,8 @@ async function listRepos(options = {}) {
       .split('\n')
       .map(s => s.trim())
       .filter(s => s && !s.startsWith('---') && !s.startsWith('Connected'));
-  } catch {
+  } catch (err) {
+    recordJulesCliError('listRepos', err);
     return [];
   }
 }
@@ -442,15 +465,20 @@ async function pullSession(sessionId, options = {}) {
     args.push('--apply');
   }
 
-  const { stdout } = await execFileAsync('jules', args, {
-    timeout: options.timeoutMs ?? 10000
-  });
+  try {
+    const { stdout } = await execFileAsync('jules', args, {
+      timeout: options.timeoutMs ?? 10000
+    });
 
-  return {
-    sessionId: cleanId,
-    patch: stdout,
-    applied: options.apply === true
-  };
+    return {
+      sessionId: cleanId,
+      patch: stdout,
+      applied: options.apply === true
+    };
+  } catch (err) {
+    recordJulesCliError('pullSession', err);
+    throw err;
+  }
 }
 
 /**
@@ -467,11 +495,16 @@ async function teleportSession(sessionId, options = {}) {
     return { sessionId: cleanId, teleported: true };
   }
 
-  await execFileAsync('jules', ['teleport', cleanId], {
-    timeout: options.timeoutMs ?? 15000
-  });
+  try {
+    await execFileAsync('jules', ['teleport', cleanId], {
+      timeout: options.timeoutMs ?? 15000
+    });
 
-  return { sessionId: cleanId, teleported: true };
+    return { sessionId: cleanId, teleported: true };
+  } catch (err) {
+    recordJulesCliError('teleportSession', err);
+    throw err;
+  }
 }
 
 module.exports = {
