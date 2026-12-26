@@ -348,7 +348,36 @@ function collapseWhitespace(input) {
 
 const AD_CHROME_ATTR_RE = /(?:(?:class|id)\s*=\s*(?:["'][^"']*\b(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b[^"']*["']|(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b)|style\s*=\s*(?:["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?=\s*;|\s*$|\s*["'])|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*!important)?(?=\s*;|\s*$|\s*["']))[^"']*["']|(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=\s*;|\s*$)|font-size\s*:\s*0(?:px|em|rem|%)?(?=\s*;|\s*$)))|(?:^|\s)hidden(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=\s|$)|aria-hidden\s*=\s*(?:["']\s*true\s*["']|true\b))/i;
 
-const HTML_LIKE_RE = /<!doctype\b|<!--[\s\S]*?--!?>|<\/?(?:html|head|body|script|style|noscript|svg|template|iframe|object|embed|canvas|nav|footer|header|aside|form|div|section|article|main|span|p|a|h[1-6]|ul|ol|li|table|tr|td|th|img|video|audio|meta|link|base|br|hr|blockquote|pre|code)\b/i;
+const HTML_TAG_NAMES_PATTERN = [
+  'html', 'head', 'body', 'title', 'base', 'link', 'meta', 'style',
+  'script', 'noscript', 'template', 'slot', 'canvas', 'svg', 'math',
+  'iframe', 'object', 'embed', 'param', 'portal', 'applet', 'frameset', 'frame', 'noframes',
+  'nav', 'footer', 'header', 'aside', 'main', 'section', 'article', 'div', 'hgroup', 'search', 'address',
+  'h[1-6]', 'p', 'blockquote', 'pre', 'hr', 'br', 'wbr', 'figure', 'figcaption', 'center',
+  'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'menu',
+  'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'col', 'colgroup',
+  'a', 'span', 'strong', 'em', 'b', 'i', 'u', 's', 'small', 'mark', 'del', 'ins',
+  'sub', 'sup', 'code', 'kbd', 'samp', 'var', 'abbr', 'cite', 'dfn', 'q', 'time',
+  'data', 'ruby', 'rt', 'rp', 'bdi', 'bdo', 'font', 'marquee', 'blink',
+  'img', 'picture', 'source', 'video', 'audio', 'track', 'map', 'area', 'bgsound',
+  'form', 'input', 'button', 'select', 'option', 'optgroup', 'textarea', 'label',
+  'fieldset', 'legend', 'datalist', 'output', 'progress', 'meter', 'keygen',
+  'details', 'summary', 'dialog', 'menuitem'
+].join('|');
+
+const HTML_LIKE_RE = new RegExp(
+  `<!doctype\\b|<!--[\\s\\S]*?--!?>|<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/>]|$)|<[a-z][a-z0-9:-]*[\\s/][^>]*\\bon[a-z]+\\s*=`,
+  'i'
+);
+
+const DECODED_EXEC_OR_CHROME_RE = /<(?:script|style|noscript|svg|template|iframe|object|embed|canvas|nav|footer|header|aside|form|div|section|span|p|ul|li|article)\b/i;
+
+const DECODED_STANDARD_HTML_TAG_RE = new RegExp(
+  `<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/][^>]*)?>`,
+  'gi'
+);
+
+const DECODED_DANGEROUS_ATTR_TAG_RE = /<[a-z][a-z0-9:-]*[\s/][^>]*(?:\bon[a-z]+\s*=|\b(?:href|src|action|formaction|xlink:href|data|poster|background)\s*=\s*(?:["']\s*)?(?:javascript|vbscript|data)\s*:)[^>]*>/gi;
 
 function looksLikeHtml(str) {
   if (typeof str !== 'string' || !str) return false;
@@ -443,15 +472,20 @@ function purifyHtmlInternal(rawHtml) {
   // 6. Strip remaining HTML tags
   text = text.replace(/<[^>]+>/g, ' ');
 
-  // 7. Decode entities and re-scrub decoded invisibles, comments & hidden executable tags (second pass)
+  // 7. Decode entities and re-scrub decoded invisibles, comments & HTML tags (second pass)
   text = decodeHtmlEntities(text);
   text = stripControlAndInvisible(text);
   if (/<!--/.test(text)) {
     text = text.replace(/<!--[\s\S]*?--!?>/g, ' ');
   }
-  if (/<(?:script|style|noscript|svg|iframe|object|embed|template|img|video|audio|meta|link|base)\b/i.test(text)) {
-    text = stripExecutableAndChromeBlocks(text);
-    text = text.replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b[^>]*>/gi, ' ');
+  if (text.includes('<')) {
+    if (DECODED_EXEC_OR_CHROME_RE.test(text)) {
+      text = stripExecutableAndChromeBlocks(text);
+    }
+    text = text
+      .replace(/<!doctype\b[^>]*>/gi, ' ')
+      .replace(DECODED_STANDARD_HTML_TAG_RE, ' ')
+      .replace(DECODED_DANGEROUS_ATTR_TAG_RE, ' ');
     text = stripControlAndInvisible(text);
   }
   text = stripTrackingParamsFromText(text);
@@ -888,6 +922,7 @@ function isBlockedIpv4Octets(a, b, c) {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
@@ -965,6 +1000,22 @@ function isBlockedIpv6(ip) {
   // NAT64 well-known prefix (64:ff9b::/96)
   if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return isBlockedIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215 - non-globally reachable)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) {
+    return true;
+  }
+  // Discard-only prefix (100::/64, RFC 6666)
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) {
+    return true;
+  }
+  // Teredo (2001:0000::/32, RFC 4380)
+  if (g[0] === 0x2001 && g[1] === 0x0000) {
+    return true;
+  }
+  // ORCHID (2001:10::/28, RFC 4843) and ORCHIDv2 (2001:20::/28, RFC 7343)
+  if (g[0] === 0x2001 && ((g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020)) {
+    return true;
   }
   // 6to4 (2002::/16) with embedded IPv4
   if (g[0] === 0x2002) {

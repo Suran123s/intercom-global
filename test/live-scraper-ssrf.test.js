@@ -38,7 +38,20 @@ test('isBlockedIpAddress classifies loopback, private, link-local, metadata, ULA
     'fe80::1%eth0',
     'ff02::1',
     '2002:7f00:0001::1',
-    '64:ff9b::127.0.0.1'
+    '64:ff9b::127.0.0.1',
+    '64:ff9b:1::127.0.0.1',
+    '64:ff9b:1::169.254.169.254',
+    '64:ff9b:1::8.8.8.8',
+    '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+    '2001::1',
+    '100::1',
+    '2001:10::1',
+    '2001:1f::1',
+    '2001:20::1',
+    '2001:2f::1',
+    '192.88.99.1',
+    '::ffff:192.88.99.1',
+    '64:ff9b::192.88.99.1'
   ];
 
   for (const ip of blocked) {
@@ -51,7 +64,10 @@ test('isBlockedIpAddress classifies loopback, private, link-local, metadata, ULA
     '93.184.216.34',
     '172.15.255.255',
     '172.32.0.1',
+    '192.88.98.1',
+    '192.88.100.1',
     '192.169.0.1',
+    '2001:4860:4860::8888',
     '2606:2800:220:1:248:1893:25c8:1946',
     '::ffff:93.184.216.34'
   ];
@@ -59,6 +75,44 @@ test('isBlockedIpAddress classifies loopback, private, link-local, metadata, ULA
   for (const ip of allowed) {
     assert.equal(isBlockedIpAddress(ip), false, `Expected ${ip} to be allowed`);
   }
+});
+
+test('resolveSafePublicUrl and fetchWithTimeout reject RFC 8215 NAT64, Teredo, discard-only, ORCHID, and 6to4 relay anycast URLs', async () => {
+  const specialBlockedUrls = [
+    'http://[64:ff9b:1::127.0.0.1]/',
+    'http://[64:ff9b:1::169.254.169.254]/latest/meta-data/',
+    'http://[64:ff9b:1::8.8.8.8]/',
+    'http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/',
+    'http://[100::1]/',
+    'http://[2001:10::1]/',
+    'http://[2001:20::1]/',
+    'http://192.88.99.1/'
+  ];
+
+  let fetchCalls = 0;
+  const spyFetch = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/plain' },
+      text: async () => 'should-never-be-fetched'
+    };
+  };
+
+  for (const url of specialBlockedUrls) {
+    await assert.rejects(
+      () => resolveSafePublicUrl(url),
+      /SSRF blocked/i,
+      `Expected resolveSafePublicUrl to reject ${url}`
+    );
+    const res = await fetchWithTimeout(url, { fetchImpl: spyFetch });
+    assert.equal(res.ok, false, `Expected fetchWithTimeout to reject ${url}`);
+    assert.equal(res.status, 0);
+    assert.match(res.error, /SSRF blocked/i, `Unexpected error for ${url}: ${res.error}`);
+  }
+
+  assert.equal(fetchCalls, 0, 'fetchImpl must never be invoked for special-purpose blocked IP URLs');
 });
 
 test('fetchWithTimeout rejects loopback, cloud metadata, IPv4-mapped IPv6, RFC1918, ULA, link-local, and non-HTTP(S) URLs without calling fetch', async () => {
