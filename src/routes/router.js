@@ -585,9 +585,12 @@ async function handleSpawnAgent(req, res, ctx) {
 async function handleGetMetrics(req, res, ctx) {
   try {
     const { metrics } = require('../core/metrics');
-    const format = (ctx && ctx.parsedUrl && ctx.parsedUrl.searchParams.get('format') || '').toLowerCase();
+    const searchParams = ctx && ctx.parsedUrl ? ctx.parsedUrl.searchParams : null;
+    const format = (searchParams && searchParams.get('format') || '').toLowerCase();
     if (format === 'json') {
-      const snapshot = await metrics.getJsonSnapshotAsync({ forceRefresh: true });
+      const refreshParam = (searchParams && searchParams.get('refresh') || '').toLowerCase();
+      const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+      const snapshot = await metrics.getJsonSnapshotAsync(forceRefresh ? { forceRefresh: true } : {});
       return sendJson(res, 200, {
         daemonRunning: true,
         source: 'daemon',
