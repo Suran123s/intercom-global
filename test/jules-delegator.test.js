@@ -620,3 +620,281 @@ test('jules-delegator: pruneStaleSessions removes missing/unparseable startedAt 
     console.log = origLog;
   }
 });
+
+// --- Group 12: Multi-Chunk Auto-Partitioned Dispatch & Single-Chunk Shape Preservation ---
+test('jules-delegator: autoPartition dispatches one bounded session per chunk and preserves single-chunk return shape', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-partition-');
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+
+  const seenCalls = [];
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async (prompt, opts) => {
+    const idx = seenCalls.length + 1;
+    seenCalls.push({ prompt, opts });
+    return {
+      sessionId: `s_part_${idx}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'owner/repo'
+    };
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+  });
+
+  // 1. Multi-chunk dispatch (5 files -> 2 chunks of [3, 2])
+  const fiveFileSpec = {
+    targetFiles: ['src/f1.js', 'src/f2.js', 'src/f3.js', 'src/f4.js', 'src/f5.js'],
+    summary: 'Partitioned heavy refactor',
+    symptomContext: 'Multi-file refactor exceeding 3 files',
+    acceptanceCriteria: ['Each chunk stays within MAX_FILES'],
+    testCommand: 'npm test',
+    boundaries: ['Only edit files assigned to this chunk'],
+    locModifications: 180,
+    repo: 'owner/repo'
+  };
+
+  const res = await dispatchTask(fiveFileSpec, { forceJules: true, autoPartition: true });
+  assert.strictEqual(res.status, 'DISPATCHED');
+  assert.strictEqual(res.route, 'JULES');
+  assert.strictEqual(res.partitioned, true);
+  assert.strictEqual(res.sessionId, 's_part_1');
+  assert.strictEqual(res.sessions.length, 2);
+  assert.deepStrictEqual(res.sessions[0].files, ['src/f1.js', 'src/f2.js', 'src/f3.js']);
+  assert.deepStrictEqual(res.sessions[1].files, ['src/f4.js', 'src/f5.js']);
+  assert.strictEqual(res.sessions[0].sessionId, 's_part_1');
+  assert.strictEqual(res.sessions[1].sessionId, 's_part_2');
+  assert.deepStrictEqual(res.files, fiveFileSpec.targetFiles);
+  assert.strictEqual(res.ledger.activeSessions, 2);
+  assert.strictEqual(res.ledger.dailyCount, 2);
+
+  // Each chunk prompt must include only its own chunk files
+  assert.strictEqual(seenCalls.length, 2);
+  assert.ok(seenCalls[0].prompt.includes('src/f1.js'));
+  assert.ok(seenCalls[0].prompt.includes('src/f3.js'));
+  assert.ok(!seenCalls[0].prompt.includes('src/f4.js'));
+  assert.ok(seenCalls[1].prompt.includes('src/f4.js'));
+  assert.ok(seenCalls[1].prompt.includes('src/f5.js'));
+  assert.ok(!seenCalls[1].prompt.includes('src/f1.js'));
+
+  // Ledger must contain one bounded entry per chunk
+  const ledger = readLedger();
+  assert.strictEqual(ledger.activeSessions.length, 2);
+  assert.deepStrictEqual(ledger.activeSessions[0].files, ['src/f1.js', 'src/f2.js', 'src/f3.js']);
+  assert.deepStrictEqual(ledger.activeSessions[1].files, ['src/f4.js', 'src/f5.js']);
+
+  // 2. Single-chunk dispatch with autoPartition preserves original single-session shape
+  const singleRes = await dispatchTask({
+    ...fiveFileSpec,
+    targetFiles: ['src/single1.js', 'src/single2.js']
+  }, { autoPartition: true });
+  assert.strictEqual(singleRes.status, 'DISPATCHED');
+  assert.strictEqual(singleRes.sessionId, 's_part_3');
+  assert.strictEqual(singleRes.partitioned, undefined);
+  assert.strictEqual(singleRes.sessions, undefined);
+  assert.deepStrictEqual(singleRes.files, ['src/single1.js', 'src/single2.js']);
+});
+
+// --- Group 13: Mid-Batch Spawn Failure & Mid-Batch Quota Exhaustion ---
+test('jules-delegator: mid-batch spawn error rolls back only failing chunk while preserving earlier committed chunks', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-midbatch-err-');
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+
+  let callCount = 0;
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async (prompt, opts) => {
+    callCount += 1;
+    if (callCount === 2) {
+      throw new Error('jules new failed on chunk 2');
+    }
+    return {
+      sessionId: `s_ok_${callCount}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'owner/repo'
+    };
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+  });
+
+  const fiveFileSpec = {
+    targetFiles: ['f1.js', 'f2.js', 'f3.js', 'f4.js', 'f5.js'],
+    summary: 'Mid-batch spawn failure test',
+    symptomContext: 'Second chunk fails to spawn',
+    acceptanceCriteria: ['First chunk stays committed, second chunk rolled back'],
+    testCommand: 'npm test',
+    boundaries: ['No slot leaks'],
+    locModifications: 150
+  };
+
+  await assert.rejects(
+    () => dispatchTask(fiveFileSpec, { forceJules: true, autoPartition: true }),
+    /jules new failed on chunk 2/
+  );
+
+  const ledger = readLedger();
+  assert.strictEqual(ledger.activeSessions.length, 1);
+  assert.strictEqual(ledger.activeSessions[0].id, 's_ok_1');
+  assert.deepStrictEqual(ledger.activeSessions[0].files, ['f1.js', 'f2.js', 'f3.js']);
+  assert.strictEqual(ledger.dailyCount, 1);
+  assert.ok(!ledger.activeSessions.some((s) => s.pending === true));
+});
+
+test('jules-delegator: mid-batch concurrency quota exhaustion preserves earlier chunks and falls back for remaining files', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-midbatch-quota-');
+  const prevMaxConcurrent = process.env.JULES_MAX_CONCURRENT_SESSIONS;
+  process.env.JULES_MAX_CONCURRENT_SESSIONS = '1';
+
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+
+  let callCount = 0;
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async (prompt, opts) => {
+    callCount += 1;
+    return {
+      sessionId: `s_cap_${callCount}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'owner/repo'
+    };
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+    if (prevMaxConcurrent === undefined) delete process.env.JULES_MAX_CONCURRENT_SESSIONS;
+    else process.env.JULES_MAX_CONCURRENT_SESSIONS = prevMaxConcurrent;
+  });
+
+  const fiveFileSpec = {
+    targetFiles: ['f1.js', 'f2.js', 'f3.js', 'f4.js', 'f5.js'],
+    summary: 'Mid-batch quota exhaustion test',
+    symptomContext: 'Only 1 concurrent slot available',
+    acceptanceCriteria: ['Chunk 1 committed, chunk 2 falls back cleanly'],
+    testCommand: 'npm test',
+    boundaries: ['Do not lose committed chunk 1'],
+    locModifications: 150
+  };
+
+  const res = await dispatchTask(fiveFileSpec, { forceJules: true, autoPartition: true });
+  assert.strictEqual(callCount, 1);
+  assert.strictEqual(res.fallbackActivated, true);
+  assert.strictEqual(res.partialDispatch, true);
+  assert.strictEqual(res.partitioned, true);
+  assert.strictEqual(res.disallowJulesReDelegation, true);
+  assert.strictEqual(res.sessions.length, 1);
+  assert.strictEqual(res.sessions[0].sessionId, 's_cap_1');
+  assert.deepStrictEqual(res.remainingFiles, ['f4.js', 'f5.js']);
+  assert.deepStrictEqual(res.taskSpec.targetFiles, ['f4.js', 'f5.js']);
+  assert.ok(res.reason.includes('concurrency cap reached'));
+
+  const ledger = readLedger();
+  assert.strictEqual(ledger.activeSessions.length, 1);
+  assert.strictEqual(ledger.activeSessions[0].id, 's_cap_1');
+  assert.strictEqual(ledger.dailyCount, 1);
+});
+
+// --- Group 14: Retain UNKNOWN Remote Sessions Until Terminal or TTL-Pruned ---
+test('jules-delegator: syncRemote retains tracked UNKNOWN remote sessions until terminal or TTL-pruned', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-unknown-sync-');
+  const prevTtl = process.env.JULES_SESSION_TTL_MS;
+  process.env.JULES_SESSION_TTL_MS = '60000';
+  const origListSessions = julesBridge.listSessions;
+
+  t.after(() => {
+    julesBridge.listSessions = origListSessions;
+    if (prevTtl === undefined) delete process.env.JULES_SESSION_TTL_MS;
+    else process.env.JULES_SESSION_TTL_MS = prevTtl;
+  });
+
+  const freshIso = new Date(Date.now() - 5000).toISOString();
+  const staleIso = new Date(Date.now() - 120000).toISOString();
+
+  writeLedger({
+    dailyDate: new Date().toISOString().slice(0, 10),
+    dailyCount: 3,
+    activeSessions: [
+      { id: 's_unknown_fresh', startedAt: freshIso, status: 'QUEUED', files: ['src/a.js'] },
+      { id: 's_unknown_stale', startedAt: staleIso, status: 'QUEUED', files: ['src/b.js'] },
+      { id: 's_done_now', startedAt: freshIso, status: 'EXECUTING', files: ['src/c.js'] }
+    ]
+  });
+
+  julesBridge.listSessions = async () => [
+    { id: 's_unknown_fresh', status: 'UNKNOWN', repo: 'owner/repo' },
+    { id: 's_unknown_stale', status: 'UNKNOWN', repo: 'owner/repo' },
+    { id: 's_untracked_unknown', status: 'UNKNOWN', repo: 'owner/repo' },
+    { id: 's_done_now', status: 'COMPLETED', repo: 'owner/repo' }
+  ];
+
+  const quota = await checkQuota({ syncRemote: true });
+  const ledger = readLedger();
+  const ids = ledger.activeSessions.map((s) => s.id);
+
+  assert.deepStrictEqual(ids, ['s_unknown_fresh']);
+  assert.strictEqual(quota.activeSessions, 1);
+  assert.deepStrictEqual(ledger.activeSessions[0].files, ['src/a.js']);
+
+  // Once the previously UNKNOWN session reaches a terminal state, it is evicted
+  julesBridge.listSessions = async () => [
+    { id: 's_unknown_fresh', status: 'COMPLETED', repo: 'owner/repo' }
+  ];
+  const afterTerminal = await checkQuota({ syncRemote: true });
+  assert.strictEqual(afterTerminal.activeSessions, 0);
+});
+
+// --- Group 15: CLI Partitioned Dispatch Output ---
+test('jules-delegator: CLI jules dispatch displays all session IDs for partitioned dispatches', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-cli-part-');
+  const delegatorModule = require('../src/core/jules-delegator');
+  const origDispatchTask = delegatorModule.dispatchTask;
+
+  delegatorModule.dispatchTask = async () => ({
+    status: 'DISPATCHED',
+    sessionId: 's_cli_part_1',
+    route: 'JULES',
+    partitioned: true,
+    sessions: [
+      { sessionId: 's_cli_part_1', status: 'QUEUED', files: ['a.js', 'b.js', 'c.js'] },
+      { sessionId: 's_cli_part_2', status: 'QUEUED', files: ['d.js', 'e.js'] }
+    ],
+    files: ['a.js', 'b.js', 'c.js', 'd.js', 'e.js']
+  });
+
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+
+  t.after(() => {
+    delegatorModule.dispatchTask = origDispatchTask;
+    console.log = origLog;
+  });
+
+  await runCli(['jules', 'dispatch', JSON.stringify({ targetFiles: ['a.js', 'b.js', 'c.js', 'd.js', 'e.js'] }), '--auto-partition', '--dry-run']);
+  const output = logs.join('\n');
+  assert.ok(output.includes('s_cli_part_1'), `Expected s_cli_part_1 in CLI output: ${output}`);
+  assert.ok(output.includes('s_cli_part_2'), `Expected s_cli_part_2 in CLI output: ${output}`);
+});

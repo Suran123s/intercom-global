@@ -9,10 +9,14 @@ const {
   withLock,
   withLockSync,
   resolveSafePath,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
   safeReadFile,
   safeReadFileSync,
+  safeUnlink,
+  safeUnlinkSync,
   retryNtfsOperation,
   retryNtfsOperationSync,
   registerPostAckHook,
@@ -24,6 +28,7 @@ const { CONTROL_CHARS_REGEX, DOS_DEVICE_REGEX } = require('../core/safe-fs');
 const { getMessageStatus, getMessageStatusAsync } = require('../core/dlq');
 const { getPort, getMeshDir } = require('../config');
 const { resolveCanonicalBaseUrl } = require('../core/auth');
+const { metrics, logStructuredError } = require('../core/metrics');
 
 const DEFAULT_MAX_A2A_TASKS = 1000;
 const DEFAULT_A2A_TASK_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -81,12 +86,10 @@ function getA2ATasksDir() {
 
 function ensureA2ATasksDir() {
   const dir = getA2ATasksDir();
-  if (!fs.existsSync(dir)) {
-    try {
-      safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
-    } catch (err) {
-      if (err instanceof SecurityError) throw err;
-    }
+  try {
+    safeMkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
   }
   return dir;
 }
@@ -222,8 +225,13 @@ function removeMeshIndexEntrySync(tasksDir, meshId, expectedTaskId = null) {
     if (!expectedTaskId || meshIdToTaskId.get(cacheKey) === expectedTaskId) {
       meshIdToTaskId.delete(cacheKey);
     }
-    if (fs.existsSync(filePath)) {
-      retryNtfsOperationSync(() => fs.unlinkSync(filePath));
+    try {
+      retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+    } catch (unlinkErr) {
+      if (unlinkErr instanceof SecurityError) throw unlinkErr;
+      if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
+        // Ignore transient cleanup failure
+      }
     }
   } catch (err) {
     if (err instanceof SecurityError) throw err;
@@ -239,8 +247,9 @@ async function removeMeshIndexEntryAsync(tasksDir, meshId, expectedTaskId = null
       meshIdToTaskId.delete(cacheKey);
     }
     try {
-      await retryNtfsOperation(() => fs.promises.unlink(filePath));
+      await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
     } catch (unlinkErr) {
+      if (unlinkErr instanceof SecurityError) throw unlinkErr;
       if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
         // Ignore transient cleanup failure
       }
@@ -510,6 +519,7 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
   }
   lastDiskPruneAt = now;
 
+  assertNoSymlinkPathSync(tasksDir, tasksDir);
   if (!fs.existsSync(tasksDir)) return 0;
 
   let removed = 0;
@@ -525,7 +535,12 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
         const parsedTaskId = parsed && parsed.taskId ? String(parsed.taskId) : null;
         const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
         if (!isExcluded && isTaskExpired(parsed, now)) {
-          retryNtfsOperationSync(() => fs.unlinkSync(fullPath));
+          try {
+            retryNtfsOperationSync(() => safeUnlinkSync(fullPath, { baseDir: tasksDir }));
+          } catch (unlinkErr) {
+            if (unlinkErr instanceof SecurityError) throw unlinkErr;
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+          }
           if (parsedTaskId) {
             tasks.delete(getCacheKey(tasksDir, parsedTaskId));
           }
@@ -553,7 +568,12 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
       for (let i = 0; i < activeEntries.length && excess > 0; i++) {
         if (activeEntries[i].protected) continue;
         try {
-          retryNtfsOperationSync(() => fs.unlinkSync(activeEntries[i].fullPath));
+          try {
+            retryNtfsOperationSync(() => safeUnlinkSync(activeEntries[i].fullPath, { baseDir: tasksDir }));
+          } catch (unlinkErr) {
+            if (unlinkErr instanceof SecurityError) throw unlinkErr;
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+          }
           if (activeEntries[i].taskId) {
             tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
           }
@@ -562,7 +582,9 @@ function pruneExpiredTaskFiles(tasksDir, force = false, options = {}) {
           }
           removed++;
           excess--;
-        } catch {}
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
       }
     }
   } catch (err) {
@@ -587,6 +609,7 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
 
   const runPrune = async () => {
     lastDiskPruneAt = Date.now();
+    await assertNoSymlinkPath(tasksDir, tasksDir);
     try {
       await fs.promises.lstat(tasksDir);
     } catch {
@@ -608,8 +631,9 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
           const isExcluded = excludeTaskId !== null && (parsedTaskId === excludeTaskId || f === `${excludeTaskId}.json`);
           if (!isExcluded && isTaskExpired(parsed, now)) {
             try {
-              await retryNtfsOperation(() => fs.promises.unlink(fullPath));
+              await retryNtfsOperation(() => safeUnlink(fullPath, { baseDir: tasksDir }));
             } catch (unlinkErr) {
+              if (unlinkErr instanceof SecurityError) throw unlinkErr;
               if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
             }
             if (parsedTaskId) {
@@ -639,7 +663,12 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
         for (let i = 0; i < activeEntries.length && excess > 0; i++) {
           if (activeEntries[i].protected) continue;
           try {
-            await retryNtfsOperation(() => fs.promises.unlink(activeEntries[i].fullPath));
+            try {
+              await retryNtfsOperation(() => safeUnlink(activeEntries[i].fullPath, { baseDir: tasksDir }));
+            } catch (unlinkErr) {
+              if (unlinkErr instanceof SecurityError) throw unlinkErr;
+              if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+            }
             if (activeEntries[i].taskId) {
               tasks.delete(getCacheKey(tasksDir, activeEntries[i].taskId));
             }
@@ -648,7 +677,9 @@ async function pruneExpiredTaskFilesAsync(tasksDir, force = false, options = {})
             }
             removed++;
             excess--;
-          } catch {}
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
+          }
         }
       }
     } catch (err) {
@@ -746,6 +777,7 @@ async function persistTaskRecordAsync(taskRecord, options = {}) {
 
 function loadTaskWithStatSync(tasksDir, safeTaskId) {
   const filePath = resolveSafePath(tasksDir, `${safeTaskId}.json`);
+  assertNoSymlinkPathSync(filePath, tasksDir);
   let stat = null;
   try {
     stat = statTaskFileSync(filePath);
@@ -763,8 +795,10 @@ function loadTaskWithStatSync(tasksDir, safeTaskId) {
     }
     if (isTaskExpired(parsed)) {
       try {
-        retryNtfsOperationSync(() => fs.unlinkSync(filePath));
-      } catch {}
+        retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       tasks.delete(getCacheKey(tasksDir, safeTaskId));
       if (parsed.metadata && parsed.metadata.meshId) {
         removeMeshIndexEntrySync(tasksDir, parsed.metadata.meshId, safeTaskId);
@@ -813,8 +847,10 @@ async function loadTaskWithStatAsync(tasksDir, safeTaskId) {
     }
     if (isTaskExpired(parsed)) {
       try {
-        await retryNtfsOperation(() => fs.promises.unlink(filePath));
-      } catch {}
+        await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+      }
       tasks.delete(getCacheKey(tasksDir, safeTaskId));
       if (parsed.metadata && parsed.metadata.meshId) {
         await removeMeshIndexEntryAsync(tasksDir, parsed.metadata.meshId, safeTaskId);
@@ -973,7 +1009,11 @@ function reconcileTaskWithMesh(taskRecord, _options = {}) {
     );
 
     if (changed) {
-      return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, updatedTask);
+      const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, updatedTask);
+      if (TERMINAL_A2A_STATUSES.has(updatedTask.status)) {
+        try { metrics.recordA2ATask(updatedTask.status); } catch {}
+      }
+      return persisted;
     }
     if (latestTask) {
       cacheTask(tasksDir, safeTaskId, latestTask, latestFingerprint);
@@ -1074,7 +1114,11 @@ async function reconcileTaskWithMeshAsync(taskRecord, _options = {}) {
     );
 
     if (changed) {
-      return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, updatedTask);
+      const persisted = await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, updatedTask);
+      if (TERMINAL_A2A_STATUSES.has(updatedTask.status)) {
+        try { metrics.recordA2ATask(updatedTask.status); } catch {}
+      }
+      return persisted;
     }
     if (latestTask) {
       cacheTask(tasksDir, safeTaskId, latestTask, latestFingerprint);
@@ -1145,7 +1189,11 @@ function syncA2ATaskFromMeshAck(recipient, meshId, status, result = null, status
       );
       if (changed) {
         ensureA2ATasksDir();
-        return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, nextTask);
+        const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, nextTask);
+        if (TERMINAL_A2A_STATUSES.has(nextTask.status)) {
+          try { metrics.recordA2ATask(nextTask.status); } catch {}
+        }
+        return persisted;
       }
       cacheTask(tasksDir, safeTaskId, currentTask, loaded.fingerprint);
       return null;
@@ -1218,6 +1266,9 @@ async function syncA2ATaskFromMeshAckAsync(recipient, meshId, status, result = n
     if (changed) {
       await ensureA2ATasksDirAsync();
       await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, nextTask);
+      if (TERMINAL_A2A_STATUSES.has(nextTask.status)) {
+        try { metrics.recordA2ATask(nextTask.status); } catch {}
+      }
       return [nextTask];
     }
     cacheTask(tasksDir, safeTaskId, taskRecord, loaded.fingerprint);
@@ -1257,6 +1308,7 @@ function createJsonRpcResult(id, result) {
 }
 
 function createJsonRpcError(id, code, message, data) {
+  try { metrics.recordA2ARpcError(code); } catch {}
   const errorObj = { code, message };
   if (data !== undefined) {
     errorObj.data = data;
@@ -1278,7 +1330,7 @@ function isJsonRpcRequest(payload) {
 
 async function generateAgentCard(host = `http://localhost:${getPort()}`) {
   const canonicalHost = resolveCanonicalBaseUrl(host, getPort());
-  const mailboxes = await listActiveMailboxes({ excludeEphemeral: true });
+  const mailboxes = await listActiveMailboxes({ excludeEphemeral: true, mode: 'totals' });
   const skills = [
     {
       id: "universal-mesh-relay",
@@ -1455,7 +1507,9 @@ function processA2AMessage(payload, dispatchFn) {
 
   const finalizeTask = (resolvedDispatch) => {
     const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
-    return persistTaskRecord(taskRecord, { prune: true });
+    const persisted = persistTaskRecord(taskRecord, { prune: true });
+    try { metrics.recordA2ATask('SUBMITTED'); } catch {}
+    return persisted;
   };
 
   if (dispatched && typeof dispatched.then === 'function') {
@@ -1469,7 +1523,9 @@ async function processA2AMessageAsync(payload, dispatchFn) {
   const taskId = `task-${crypto.randomUUID()}`;
   const resolvedDispatch = await dispatchFn(from, to, text);
   const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
-  return persistTaskRecordAsync(taskRecord, { prune: true });
+  const persisted = await persistTaskRecordAsync(taskRecord, { prune: true });
+  try { metrics.recordA2ATask('SUBMITTED'); } catch {}
+  return persisted;
 }
 
 function getA2ATask(taskId) {
@@ -1495,8 +1551,10 @@ function getA2ATask(taskId) {
       if (entry.expiresAt <= Date.now() || isTaskExpired(entry.task)) {
         tasks.delete(key);
         try {
-          retryNtfsOperationSync(() => fs.unlinkSync(filePath));
-        } catch {}
+          retryNtfsOperationSync(() => safeUnlinkSync(filePath, { baseDir: tasksDir }));
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
         if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
           removeMeshIndexEntrySync(tasksDir, entry.task.metadata.meshId, safeTaskId);
         }
@@ -1551,8 +1609,10 @@ async function getA2ATaskAsync(taskId) {
       if (entry.expiresAt <= Date.now() || isTaskExpired(entry.task)) {
         tasks.delete(key);
         try {
-          await retryNtfsOperation(() => fs.promises.unlink(filePath));
-        } catch {}
+          await retryNtfsOperation(() => safeUnlink(filePath, { baseDir: tasksDir }));
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
         if (entry.task && entry.task.metadata && entry.task.metadata.meshId) {
           await removeMeshIndexEntryAsync(tasksDir, entry.task.metadata.meshId, safeTaskId);
         }
@@ -1628,7 +1688,9 @@ function cancelA2ATask(taskId) {
       updatedTime: new Date().toISOString()
     };
 
-    return persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, canceledTask);
+    const persisted = persistTaskRecordUnlockedSync(tasksDir, safeTaskId, filePath, canceledTask);
+    try { metrics.recordA2ATask('CANCELED'); } catch {}
+    return persisted;
   });
 }
 
@@ -1676,7 +1738,9 @@ async function cancelA2ATaskAsync(taskId) {
       updatedTime: new Date().toISOString()
     };
 
-    return persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, canceledTask);
+    const persisted = await persistTaskRecordUnlockedAsync(tasksDir, safeTaskId, filePath, canceledTask);
+    try { metrics.recordA2ATask('CANCELED'); } catch {}
+    return persisted;
   });
 }
 
@@ -1752,8 +1816,24 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
       return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, err.message);
     }
     if (err && Number.isInteger(err.rpcCode)) {
+      if (err.rpcCode === JSON_RPC_ERRORS.INTERNAL_ERROR) {
+        logStructuredError({
+          event: 'a2a_internal_error',
+          subsystem: 'a2a',
+          route: '/a2a/sendMessage',
+          rpcCode: JSON_RPC_ERRORS.INTERNAL_ERROR,
+          err
+        });
+      }
       return createJsonRpcError(id, err.rpcCode, err.message);
     }
+    logStructuredError({
+      event: 'a2a_internal_error',
+      subsystem: 'a2a',
+      route: '/a2a/sendMessage',
+      rpcCode: JSON_RPC_ERRORS.INTERNAL_ERROR,
+      err
+    });
     return createJsonRpcError(id, JSON_RPC_ERRORS.INTERNAL_ERROR, 'Internal error');
   }
 }

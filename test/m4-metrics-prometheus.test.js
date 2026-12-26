@@ -78,6 +78,20 @@ describe('Milestone 4 — #94: Prometheus Metrics Exporter Suite', () => {
     assert.ok(output.includes('intercom_delivery_latency_ms_sum{transport="atomic_discrete"} 20.00'));
   });
 
+  test('Delivery Transport Labels: recordMessageDelivered defaults to atomic_discrete and supports explicit transports', () => {
+    registry.recordMessageDelivered('task_dispatch', 'agent-a', 'delivered', 4.5);
+    registry.recordMessageDelivered('task_dispatch', 'agent-a', 'delivered_fast_path', 1.25, 'fast_path_sse');
+    registry.recordMessageDelivered('task_dispatch', 'agent-b', 'delivered_safe_path', 12.0, 'safe_path_disk');
+    registry.recordMessageDelivered('task_dispatch', 'agent-c', 'dlq_retried', 22.5, 'dlq_retry');
+
+    const output = registry.render();
+
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="atomic_discrete"} 1'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="fast_path_sse"} 1'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="safe_path_disk"} 1'));
+    assert.ok(output.includes('intercom_delivery_latency_ms_count{transport="dlq_retry"} 1'));
+  });
+
   test('Gauge Tracking: setGauge updates live gauges for active mailboxes and DLQ size', () => {
     // Populate mock disk items to verify live gauge calculation
     for (let i = 0; i < 8; i++) {

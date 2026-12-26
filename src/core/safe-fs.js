@@ -106,50 +106,65 @@ function isPathInsideOrEqual(targetPath, baseDir) {
   return normTarget === normBaseExact || normTarget.startsWith(normBase);
 }
 
+function isSamePath(pathA, pathB) {
+  return IS_WIN ? pathA.toLowerCase() === pathB.toLowerCase() : pathA === pathB;
+}
+
 function resolveJailBase(targetPath, explicitBaseDir) {
-  if (explicitBaseDir) {
-    return path.resolve(explicitBaseDir);
-  }
   const meshDir = path.resolve(getMeshDir());
+  if (explicitBaseDir) {
+    const confinementBase = path.resolve(explicitBaseDir);
+    const walkRoot = isPathInsideOrEqual(confinementBase, meshDir)
+      ? meshDir
+      : confinementBase;
+    return { walkRoot, confinementBase };
+  }
   if (isPathInsideOrEqual(targetPath, meshDir)) {
-    return meshDir;
+    return { walkRoot: meshDir, confinementBase: meshDir };
   }
   return null;
 }
 
 /**
- * Verifies synchronously that neither targetPath nor any component within baseDir is a symlink,
- * and that the canonical realpath of the deepest existing path stays within canonical baseDir.
+ * Verifies synchronously that neither targetPath nor any component within baseDir
+ * (walking from meshDir when baseDir is nested inside meshDir) is a symlink,
+ * and that the canonical realpath of the deepest existing path stays within
+ * both canonical walkRoot and canonical confinementBase.
  * @param {string} targetPath
  * @param {string|null} [baseDir]
  */
 function assertNoSymlinkPathSync(targetPath, baseDir = null) {
   const resolvedTarget = path.resolve(targetPath);
-  const jailBase = resolveJailBase(resolvedTarget, baseDir);
+  const jail = resolveJailBase(resolvedTarget, baseDir);
 
-  if (jailBase) {
-    if (!isPathInsideOrEqual(resolvedTarget, jailBase)) {
-      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${jailBase}"`);
+  if (jail) {
+    const { walkRoot, confinementBase } = jail;
+    if (!isPathInsideOrEqual(resolvedTarget, confinementBase)) {
+      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${confinementBase}"`);
     }
 
-    // Check jailBase itself if it exists
-    let canonicalBase = null;
+    // Check walkRoot itself if it exists
+    let canonicalWalkRoot = null;
+    let canonicalConfinementBase = null;
     try {
-      const baseStat = fs.lstatSync(jailBase);
+      const baseStat = fs.lstatSync(walkRoot);
       if (baseStat.isSymbolicLink()) {
-        throw new SecurityError(`Symlink rejected at base directory: "${jailBase}"`);
+        throw new SecurityError(`Symlink rejected at base directory: "${walkRoot}"`);
       }
-      canonicalBase = fs.realpathSync(jailBase);
+      canonicalWalkRoot = fs.realpathSync(walkRoot);
+      if (isSamePath(walkRoot, confinementBase)) {
+        canonicalConfinementBase = canonicalWalkRoot;
+      }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       if (err && err.code !== 'ENOENT') throw err;
     }
 
-    // Walk every relative segment from jailBase down to resolvedTarget
-    const rel = path.relative(jailBase, resolvedTarget);
+    // Walk every relative segment from walkRoot through confinementBase down to resolvedTarget
+    const rel = path.relative(walkRoot, resolvedTarget);
     const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
-    let current = jailBase;
-    let deepestExisting = canonicalBase ? jailBase : null;
+    let current = walkRoot;
+    let deepestExisting = canonicalWalkRoot ? walkRoot : null;
 
     for (const seg of segments) {
       current = path.join(current, seg);
@@ -159,6 +174,9 @@ function assertNoSymlinkPathSync(targetPath, baseDir = null) {
           throw new SecurityError(`Symlink rejected in mesh path: "${current}"`);
         }
         deepestExisting = current;
+        if (isSamePath(current, confinementBase)) {
+          canonicalConfinementBase = fs.realpathSync(current);
+        }
       } catch (err) {
         if (err instanceof SecurityError) throw err;
         if (err && err.code === 'ENOENT') {
@@ -168,12 +186,17 @@ function assertNoSymlinkPathSync(targetPath, baseDir = null) {
       }
     }
 
-    if (canonicalBase && deepestExisting) {
+    if (canonicalWalkRoot && deepestExisting) {
       try {
         const canonicalExisting = fs.realpathSync(deepestExisting);
-        if (!isPathInsideOrEqual(canonicalExisting, canonicalBase)) {
+        if (!isPathInsideOrEqual(canonicalExisting, canonicalWalkRoot)) {
           throw new SecurityError(
-            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalBase}"`
+            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalWalkRoot}"`
+          );
+        }
+        if (canonicalConfinementBase && !isPathInsideOrEqual(canonicalExisting, canonicalConfinementBase)) {
+          throw new SecurityError(
+            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalConfinementBase}"`
           );
         }
       } catch (err) {
@@ -206,29 +229,34 @@ function assertNoSymlinkPathSync(targetPath, baseDir = null) {
  */
 async function assertNoSymlinkPath(targetPath, baseDir = null) {
   const resolvedTarget = path.resolve(targetPath);
-  const jailBase = resolveJailBase(resolvedTarget, baseDir);
+  const jail = resolveJailBase(resolvedTarget, baseDir);
 
-  if (jailBase) {
-    if (!isPathInsideOrEqual(resolvedTarget, jailBase)) {
-      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${jailBase}"`);
+  if (jail) {
+    const { walkRoot, confinementBase } = jail;
+    if (!isPathInsideOrEqual(resolvedTarget, confinementBase)) {
+      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${confinementBase}"`);
     }
 
-    let canonicalBase = null;
+    let canonicalWalkRoot = null;
+    let canonicalConfinementBase = null;
     try {
-      const baseStat = await fs.promises.lstat(jailBase);
+      const baseStat = await fs.promises.lstat(walkRoot);
       if (baseStat.isSymbolicLink()) {
-        throw new SecurityError(`Symlink rejected at base directory: "${jailBase}"`);
+        throw new SecurityError(`Symlink rejected at base directory: "${walkRoot}"`);
       }
-      canonicalBase = await fs.promises.realpath(jailBase);
+      canonicalWalkRoot = await fs.promises.realpath(walkRoot);
+      if (isSamePath(walkRoot, confinementBase)) {
+        canonicalConfinementBase = canonicalWalkRoot;
+      }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       if (err && err.code !== 'ENOENT') throw err;
     }
 
-    const rel = path.relative(jailBase, resolvedTarget);
+    const rel = path.relative(walkRoot, resolvedTarget);
     const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
-    let current = jailBase;
-    let deepestExisting = canonicalBase ? jailBase : null;
+    let current = walkRoot;
+    let deepestExisting = canonicalWalkRoot ? walkRoot : null;
 
     for (const seg of segments) {
       current = path.join(current, seg);
@@ -238,6 +266,9 @@ async function assertNoSymlinkPath(targetPath, baseDir = null) {
           throw new SecurityError(`Symlink rejected in mesh path: "${current}"`);
         }
         deepestExisting = current;
+        if (isSamePath(current, confinementBase)) {
+          canonicalConfinementBase = await fs.promises.realpath(current);
+        }
       } catch (err) {
         if (err instanceof SecurityError) throw err;
         if (err && err.code === 'ENOENT') {
@@ -247,12 +278,17 @@ async function assertNoSymlinkPath(targetPath, baseDir = null) {
       }
     }
 
-    if (canonicalBase && deepestExisting) {
+    if (canonicalWalkRoot && deepestExisting) {
       try {
         const canonicalExisting = await fs.promises.realpath(deepestExisting);
-        if (!isPathInsideOrEqual(canonicalExisting, canonicalBase)) {
+        if (!isPathInsideOrEqual(canonicalExisting, canonicalWalkRoot)) {
           throw new SecurityError(
-            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalBase}"`
+            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalWalkRoot}"`
+          );
+        }
+        if (canonicalConfinementBase && !isPathInsideOrEqual(canonicalExisting, canonicalConfinementBase)) {
+          throw new SecurityError(
+            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalConfinementBase}"`
           );
         }
       } catch (err) {
@@ -602,6 +638,28 @@ function safeRenameSync(srcPath, destPath, options = {}) {
 }
 
 /**
+ * Safely unlinks a file after symlink verification on the path and its ancestors.
+ * @param {string} filePath
+ * @param {object} [options]
+ */
+async function safeUnlink(filePath, options = {}) {
+  const baseDir = (options && options.baseDir) || null;
+  await assertNoSymlinkPath(filePath, baseDir);
+  await fs.promises.unlink(filePath);
+}
+
+/**
+ * Synchronous variant of safeUnlink.
+ * @param {string} filePath
+ * @param {object} [options]
+ */
+function safeUnlinkSync(filePath, options = {}) {
+  const baseDir = (options && options.baseDir) || null;
+  assertNoSymlinkPathSync(filePath, baseDir);
+  fs.unlinkSync(filePath);
+}
+
+/**
  * Internal single-pass async containment check and parent directory preparation for safeAtomicWriteFile.
  * Verifies jail containment and absence of symlinks across all components of targetPath (including its parent dir)
  * in a single pass, then creates or tightens dir only when needed.
@@ -613,19 +671,20 @@ function safeRenameSync(srcPath, destPath, options = {}) {
 async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode) {
   const resolvedTarget = path.resolve(targetPath);
   const resolvedDir = path.resolve(dir);
-  const jailBase = resolveJailBase(resolvedTarget, baseDir);
+  const jail = resolveJailBase(resolvedTarget, baseDir);
 
   let dirStat = null;
 
-  if (jailBase) {
-    if (!isPathInsideOrEqual(resolvedTarget, jailBase)) {
-      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${jailBase}"`);
+  if (jail) {
+    const { walkRoot, confinementBase } = jail;
+    if (!isPathInsideOrEqual(resolvedTarget, confinementBase)) {
+      throw new SecurityError(`Canonical path escape rejected: "${targetPath}" is outside "${confinementBase}"`);
     }
 
-    const rel = path.relative(jailBase, resolvedTarget);
+    const rel = path.relative(walkRoot, resolvedTarget);
     const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
-    const pathsToCheck = [jailBase];
-    let current = jailBase;
+    const pathsToCheck = [walkRoot];
+    let current = walkRoot;
     for (const seg of segments) {
       current = path.join(current, seg);
       pathsToCheck.push(current);
@@ -641,15 +700,19 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
     );
 
     const baseRes = statResults[0];
-    let baseExists = false;
+    let deepestExisting = null;
+    let confinementBaseExists = false;
     if (baseRes.err) {
       if (baseRes.err.code !== 'ENOENT') throw baseRes.err;
     } else {
       if (baseRes.stat.isSymbolicLink()) {
-        throw new SecurityError(`Symlink rejected at base directory: "${jailBase}"`);
+        throw new SecurityError(`Symlink rejected at base directory: "${walkRoot}"`);
       }
-      baseExists = true;
-      if (jailBase === resolvedDir) {
+      deepestExisting = walkRoot;
+      if (isSamePath(walkRoot, confinementBase)) {
+        confinementBaseExists = true;
+      }
+      if (isSamePath(walkRoot, resolvedDir)) {
         dirStat = baseRes.stat;
       }
     }
@@ -666,8 +729,35 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
       if (res.stat.isSymbolicLink()) {
         throw new SecurityError(`Symlink rejected in mesh path: "${p}"`);
       }
-      if (p === resolvedDir) {
+      deepestExisting = p;
+      if (isSamePath(p, confinementBase)) {
+        confinementBaseExists = true;
+      }
+      if (isSamePath(p, resolvedDir)) {
         dirStat = res.stat;
+      }
+    }
+
+    if (deepestExisting) {
+      try {
+        const canonicalWalkRoot = await fs.promises.realpath(walkRoot);
+        const canonicalExisting = await fs.promises.realpath(deepestExisting);
+        if (!isPathInsideOrEqual(canonicalExisting, canonicalWalkRoot)) {
+          throw new SecurityError(
+            `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalWalkRoot}"`
+          );
+        }
+        if (confinementBaseExists && !isSamePath(confinementBase, walkRoot)) {
+          const canonicalConfinementBase = await fs.promises.realpath(confinementBase);
+          if (!isPathInsideOrEqual(canonicalExisting, canonicalConfinementBase)) {
+            throw new SecurityError(
+              `Canonical symlink escape rejected: "${targetPath}" resolves to "${canonicalExisting}" outside "${canonicalConfinementBase}"`
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        if (err && err.code !== 'ENOENT') throw err;
       }
     }
   } else {
@@ -867,6 +957,8 @@ module.exports = {
   safeAppendFileSync,
   safeRename,
   safeRenameSync,
+  safeUnlink,
+  safeUnlinkSync,
   safeAtomicWriteFile,
   safeAtomicWriteFileSync,
   activeTempFiles,

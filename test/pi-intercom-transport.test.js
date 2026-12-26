@@ -450,9 +450,13 @@ test('PiIntercomClient.syncOnce performs legacy inbox fallback acking under file
     { label: 'legacy message forwarded over socket' }
   );
 
-  const updated = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
-  const leg1 = updated.find((item) => item.id === 'leg-1');
-  const leg2 = updated.find((item) => item.id === 'leg-2');
-  assert.strictEqual(leg1.read, true, 'Legacy unread message should be marked read after forwarding');
-  assert.strictEqual(leg2.read, false, 'pi: sender message should remain untouched');
+  const { readInboxAsync } = require('../src/core/mesh');
+  assert.strictEqual(fs.existsSync(legacyFile), false, 'Legacy mailbox should be migrated to discrete envelopes on access');
+  const remaining = await readInboxAsync('legacy-peer', { meshDir });
+  const leg1 = remaining.find((item) => item.id === 'leg-1');
+  const leg2 = remaining.find((item) => item.id === 'leg-2');
+  const leg3 = remaining.find((item) => item.id === 'leg-3');
+  assert.strictEqual(leg1, undefined, 'Migrated unread message leg-1 should be acknowledged/archived after forwarding');
+  assert.ok(leg2 && leg2.read === false, 'pi: sender message should remain untouched and unread');
+  assert.ok(leg3 && leg3.read === true, 'Already read message should preserve read=true');
 });

@@ -25,26 +25,51 @@ const {
   resolveSafePath,
   sanitizeWindowsPath,
   HandoffCoordinator,
+  HeartbeatRegistry,
   SecurityError,
   safeReadFile,
+  safeReadFileSync,
   safeWriteFile,
   safeAppendFile,
   safeAppendFileSync,
   safeRename,
-  safeMkdir
+  safeRenameSync,
+  safeUnlink,
+  safeUnlinkSync,
+  safeMkdir,
+  safeMkdirSync,
+  atomicWriteFile,
+  atomicWriteFileSync,
+  clearChannel
 } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
-const { registerAgent } = require('../src/core/registry');
+const { registerAgent, unregisterAgent, getAgentState } = require('../src/core/registry');
 const {
   enqueueDlq,
+  getDlq,
   getDlqAsync,
+  clearDlq,
   clearDlqAsync,
   getDlqMessage,
   deleteDlqMessage,
+  getMessageStatus,
+  getMessageStatusAsync,
+  getPoisonedDlqMessage,
+  getPoisonedDlqMessageAsync,
   updateMessageStatus,
   updateMessageStatusAsync,
   VALID_MESSAGE_STATUSES
 } = require('../src/core/dlq');
+const {
+  getA2ATask,
+  getA2ATaskAsync,
+  loadTaskFromDisk,
+  loadTaskFromDiskAsync,
+  pruneExpiredTaskFiles,
+  pruneExpiredTaskFilesAsync,
+  persistTaskRecord,
+  clearA2ATaskCache
+} = require('../src/bridges/a2a');
 const { PiIntercomClient, loadOrCreateBrokerSecret } = require('../src/bridges/pi-intercom');
 const { saveCacheAtomic } = require('../src/live-scraper');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
@@ -944,8 +969,11 @@ test('Safe FS: getDlqAsync, clearDlqAsync, saveCacheAtomic, and loadOrCreateBrok
   }
   const dlqSymlink = path.join(dlqDir, 'linked.json');
   fs.symlinkSync(outsideFile, dlqSymlink, 'file');
-  const dlqAfterLink = await getDlqAsync();
-  assert.strictEqual(dlqAfterLink.find(i => i.id === 'stolen'), undefined, 'getDlqAsync must not read symlinked DLQ files');
+  await assert.rejects(
+    () => getDlqAsync(),
+    (err) => err instanceof SecurityError,
+    'getDlqAsync must reject symlinked DLQ files with SecurityError'
+  );
   fs.unlinkSync(dlqSymlink);
   await clearDlqAsync();
 
@@ -983,4 +1011,284 @@ test('Safe FS: getDlqAsync, clearDlqAsync, saveCacheAtomic, and loadOrCreateBrok
   const fallbackSecret = loadOrCreateBrokerSecret({ secretFile: symlinkSecret });
   assert.match(fallbackSecret, /^[0-9a-f]{64}$/);
   assert.strictEqual(JSON.parse(fs.readFileSync(outsideFile, 'utf8')).secret, 'keep-safe');
+});
+
+test('Safe FS: nested baseDir inside meshDir enforces mesh-root ancestor symlink checks while preserving sibling confinement and external baseDir', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-ancestor-');
+
+  // External target directory containing a real subdirectory "poison" and secret file
+  const outsideDir = path.join(root, 'outside-dlq');
+  const outsidePoison = path.join(outsideDir, 'poison');
+  fs.mkdirSync(outsidePoison, { recursive: true, mode: 0o700 });
+  const outsideSecret = path.join(outsidePoison, 'secret.json');
+  fs.writeFileSync(outsideSecret, JSON.stringify({ id: 'secret', secret: 'top-secret' }), 'utf8');
+
+  // Plant symlink at <meshDir>/dlq -> outsideDir so nested baseDir <meshDir>/dlq/poison is a real dir behind a symlinked ancestor
+  const dlqLink = path.join(meshDir, 'dlq');
+  fs.symlinkSync(outsideDir, dlqLink, 'dir');
+
+  const nestedBase = path.join(meshDir, 'dlq', 'poison');
+  const targetFile = path.join(nestedBase, 'secret.json');
+  const writeTarget = path.join(nestedBase, 'new-file.json');
+  const renameDest = path.join(nestedBase, 'renamed.json');
+  const nestedSubdir = path.join(nestedBase, 'sub');
+
+  // All safe-fs helpers with nested baseDir must reject the symlinked ancestor <meshDir>/dlq
+  assert.throws(() => safeReadFileSync(targetFile, 'utf8', { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeReadFile(targetFile, 'utf8', { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  assert.throws(() => safeMkdirSync(nestedSubdir, { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeMkdir(nestedSubdir, { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  assert.throws(() => safeRenameSync(targetFile, renameDest, { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeRename(targetFile, renameDest, { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  assert.throws(() => atomicWriteFileSync(writeTarget, '{"x":1}', { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => atomicWriteFile(writeTarget, '{"x":1}', { baseDir: nestedBase }), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(path.join(outsidePoison, 'new-file.json')), false);
+  assert.strictEqual(fs.existsSync(path.join(outsidePoison, 'sub')), false);
+
+  // Sibling escape from a legitimate nested baseDir inside meshDir must still be rejected
+  const legitBase = path.join(meshDir, 'legit', 'sub');
+  const siblingDir = path.join(meshDir, 'legit', 'other');
+  fs.mkdirSync(legitBase, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(siblingDir, { recursive: true, mode: 0o700 });
+  const siblingFile = path.join(siblingDir, 'escape.json');
+  fs.writeFileSync(siblingFile, '{"escape":true}', 'utf8');
+  assert.throws(() => safeReadFileSync(siblingFile, 'utf8', { baseDir: legitBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeReadFile(siblingFile, 'utf8', { baseDir: legitBase }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => atomicWriteFile(siblingFile, '{"pwn":1}', { baseDir: legitBase }), (err) => err instanceof SecurityError);
+
+  // Valid external baseDir outside meshDir must continue working normally
+  const externalBase = path.join(root, 'valid-external');
+  fs.mkdirSync(externalBase, { recursive: true, mode: 0o700 });
+  const externalFile = path.join(externalBase, 'ok.json');
+  await atomicWriteFile(externalFile, '{"ok":true}', { baseDir: externalBase });
+  assert.strictEqual(await safeReadFile(externalFile, 'utf8', { baseDir: externalBase }), '{"ok":true}');
+  assert.strictEqual(safeReadFileSync(externalFile, 'utf8', { baseDir: externalBase }), '{"ok":true}');
+});
+
+test('DLQ Status & HTTP Status API reject symlinked dlq and dlq/poison ancestors with SecurityError / HTTP 400', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-status-');
+
+  const outsideDir = path.join(root, 'outside-status-dlq');
+  const outsidePoison = path.join(outsideDir, 'poison');
+  fs.mkdirSync(outsidePoison, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(outsidePoison, 'msg_secret.json'),
+    JSON.stringify({ id: 'msg_secret', payload: { secret: 'do-not-disclose' } }),
+    'utf8'
+  );
+
+  const daemon = new IntercomDaemon({ port: 0, compactIntervalMs: 0 });
+  t.after(async () => { await daemon.stop(); });
+  await daemon.start();
+  const headers = { Authorization: `Bearer ${daemon.authToken}` };
+
+  // Case 1: <meshDir>/dlq is a symlink to outsideDir
+  const dlqPath = path.join(meshDir, 'dlq');
+  fs.symlinkSync(outsideDir, dlqPath, 'dir');
+
+  assert.throws(() => getMessageStatus('alice', 'msg_secret'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getMessageStatusAsync('alice', 'msg_secret'), (err) => err instanceof SecurityError);
+  assert.throws(() => getPoisonedDlqMessage('msg_secret'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getPoisonedDlqMessageAsync('msg_secret'), (err) => err instanceof SecurityError);
+  assert.throws(() => getDlq(), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getDlqAsync(), (err) => err instanceof SecurityError);
+
+  const res1 = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/status/alice/msg_secret`, { headers });
+  assert.strictEqual(res1.status, 400, 'HTTP status API must return 400 when <meshDir>/dlq is a symlink');
+  const body1 = await res1.text();
+  assert.ok(!body1.includes('do-not-disclose'), 'HTTP status API must never leak external JSON');
+
+  // Case 2: <meshDir>/dlq is real, but <meshDir>/dlq/poison is a symlink to outsidePoison
+  fs.unlinkSync(dlqPath);
+  fs.mkdirSync(dlqPath, { recursive: true, mode: 0o700 });
+  fs.symlinkSync(outsidePoison, path.join(dlqPath, 'poison'), 'dir');
+
+  assert.throws(() => getMessageStatus('alice', 'msg_secret'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getMessageStatusAsync('alice', 'msg_secret'), (err) => err instanceof SecurityError);
+  assert.throws(() => getPoisonedDlqMessage('msg_secret'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getPoisonedDlqMessageAsync('msg_secret'), (err) => err instanceof SecurityError);
+
+  const res2 = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/status/alice/msg_secret`, { headers });
+  assert.strictEqual(res2.status, 400, 'HTTP status API must return 400 when <meshDir>/dlq/poison is a symlink');
+  const body2 = await res2.text();
+  assert.ok(!body2.includes('do-not-disclose'), 'HTTP status API must never leak external poison JSON');
+});
+
+test('DLQ clearDlq, clearDlqAsync, and deleteDlqMessage reject symlinked dlq dir and symlinked files without touching external files', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-dlq-del-');
+
+  const outsideDir = path.join(root, 'outside-dlq-victim');
+  fs.mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+  const victimJson = path.join(outsideDir, 'victim1.json');
+  const victimTmp = path.join(outsideDir, '.tmp_victim');
+  fs.writeFileSync(victimJson, JSON.stringify({ id: 'victim1', important: true }), 'utf8');
+  fs.writeFileSync(victimTmp, 'keep-tmp', 'utf8');
+
+  // 1. Symlinked <meshDir>/dlq directory
+  const dlqPath = path.join(meshDir, 'dlq');
+  fs.symlinkSync(outsideDir, dlqPath, 'dir');
+
+  assert.throws(() => clearDlq(), (err) => err instanceof SecurityError);
+  await assert.rejects(() => clearDlqAsync(), (err) => err instanceof SecurityError);
+  assert.throws(() => deleteDlqMessage('victim1'), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(victimJson), true, 'External JSON must not be deleted through symlinked dlq dir');
+  assert.strictEqual(fs.existsSync(victimTmp), true, 'External .tmp must not be deleted through symlinked dlq dir');
+
+  // 2. Real <meshDir>/dlq with symlinked .json and .tmp files inside
+  fs.unlinkSync(dlqPath);
+  fs.mkdirSync(dlqPath, { recursive: true, mode: 0o700 });
+  const linkedJson = path.join(dlqPath, 'victim1.json');
+  const linkedTmp = path.join(dlqPath, '.tmp_linked');
+  fs.symlinkSync(victimJson, linkedJson, 'file');
+  fs.symlinkSync(victimTmp, linkedTmp, 'file');
+
+  assert.throws(() => deleteDlqMessage('victim1'), (err) => err instanceof SecurityError);
+  assert.throws(() => clearDlq(), (err) => err instanceof SecurityError);
+  await assert.rejects(() => clearDlqAsync(), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(victimJson), true, 'External JSON target must stay intact');
+  assert.strictEqual(fs.existsSync(victimTmp), true, 'External .tmp target must stay intact');
+  assert.strictEqual(fs.lstatSync(linkedJson).isSymbolicLink(), true, 'Symlinked .json must not be unlinked');
+  assert.strictEqual(fs.lstatSync(linkedTmp).isSymbolicLink(), true, 'Symlinked .tmp must not be unlinked');
+
+  // 3. Clean up symlinks and verify missing ID returns false cleanly
+  fs.unlinkSync(linkedJson);
+  fs.unlinkSync(linkedTmp);
+  assert.strictEqual(deleteDlqMessage('nonexistent_id'), false);
+});
+
+test('Safe FS: safeUnlink and safeUnlinkSync delete regular files and reject symlinks and symlinked ancestors', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-unlink-');
+
+  const outsideFile = path.join(root, 'outside-keep.txt');
+  fs.writeFileSync(outsideFile, 'do-not-delete', 'utf8');
+
+  const subDir = path.join(meshDir, 'sub');
+  fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+  const regular1 = path.join(subDir, 'reg1.txt');
+  const regular2 = path.join(subDir, 'reg2.txt');
+  fs.writeFileSync(regular1, 'bye1', 'utf8');
+  fs.writeFileSync(regular2, 'bye2', 'utf8');
+
+  safeUnlinkSync(regular1, { baseDir: meshDir });
+  assert.strictEqual(fs.existsSync(regular1), false);
+  await safeUnlink(regular2, { baseDir: meshDir });
+  assert.strictEqual(fs.existsSync(regular2), false);
+
+  // ENOENT propagates cleanly
+  assert.throws(() => safeUnlinkSync(regular1, { baseDir: meshDir }), (err) => err && err.code === 'ENOENT');
+  await assert.rejects(() => safeUnlink(regular2, { baseDir: meshDir }), (err) => err && err.code === 'ENOENT');
+
+  // Symlinked file rejected
+  const fileLink = path.join(subDir, 'link.txt');
+  fs.symlinkSync(outsideFile, fileLink, 'file');
+  assert.throws(() => safeUnlinkSync(fileLink, { baseDir: meshDir }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeUnlink(fileLink, { baseDir: meshDir }), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideFile), true);
+
+  // Symlinked ancestor rejected even with nested baseDir
+  const outsideDir = path.join(root, 'outside-dir');
+  fs.mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+  const outsideChild = path.join(outsideDir, 'child.txt');
+  fs.writeFileSync(outsideChild, 'keep-child', 'utf8');
+  const dirLink = path.join(meshDir, 'linked-dir');
+  fs.symlinkSync(outsideDir, dirLink, 'dir');
+
+  assert.throws(() => safeUnlinkSync(path.join(dirLink, 'child.txt'), { baseDir: dirLink }), (err) => err instanceof SecurityError);
+  await assert.rejects(() => safeUnlink(path.join(dirLink, 'child.txt'), { baseDir: dirLink }), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideChild), true);
+});
+
+test('Cleanup paths: symlinked a2a-tasks, a2a-tasks/by-mesh, registry, channels, and heartbeats reject with SecurityError and keep external files intact', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-cleanup-');
+  const prevTtl = process.env.INTERCOM_A2A_TASK_TTL_MS;
+  process.env.INTERCOM_A2A_TASK_TTL_MS = '1';
+  t.after(() => {
+    clearA2ATaskCache();
+    if (prevTtl === undefined) delete process.env.INTERCOM_A2A_TASK_TTL_MS;
+    else process.env.INTERCOM_A2A_TASK_TTL_MS = prevTtl;
+  });
+
+  // 1. Symlinked a2a-tasks directory
+  const outsideA2a = path.join(root, 'outside-a2a');
+  fs.mkdirSync(outsideA2a, { recursive: true, mode: 0o700 });
+  const outsideTask = path.join(outsideA2a, 'task_old.json');
+  fs.writeFileSync(outsideTask, JSON.stringify({
+    taskId: 'task_old',
+    status: 'SUBMITTED',
+    createdTime: '2020-01-01T00:00:00.000Z',
+    updatedTime: '2020-01-01T00:00:00.000Z',
+    metadata: { meshId: 'mesh_old' }
+  }), 'utf8');
+  const a2aDir = path.join(meshDir, 'a2a-tasks');
+  fs.symlinkSync(outsideA2a, a2aDir, 'dir');
+
+  assert.throws(() => pruneExpiredTaskFiles(a2aDir, true), (err) => err instanceof SecurityError);
+  await assert.rejects(() => pruneExpiredTaskFilesAsync(a2aDir, true), (err) => err instanceof SecurityError);
+  assert.throws(() => loadTaskFromDisk(a2aDir, 'task_old'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => loadTaskFromDiskAsync(a2aDir, 'task_old'), (err) => err instanceof SecurityError);
+  assert.throws(() => getA2ATask('task_old'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => getA2ATaskAsync('task_old'), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideTask), true, 'External task file must remain untouched');
+
+  // 2. Real a2a-tasks with symlinked by-mesh subdirectory
+  fs.unlinkSync(a2aDir);
+  fs.mkdirSync(a2aDir, { recursive: true, mode: 0o700 });
+  const outsideByMesh = path.join(root, 'outside-by-mesh');
+  fs.mkdirSync(outsideByMesh, { recursive: true, mode: 0o700 });
+  const outsideIndex = path.join(outsideByMesh, 'mesh_old.json');
+  fs.writeFileSync(outsideIndex, JSON.stringify({ taskId: 'task_old', meshId: 'mesh_old' }), 'utf8');
+  fs.symlinkSync(outsideByMesh, path.join(a2aDir, 'by-mesh'), 'dir');
+  fs.writeFileSync(path.join(a2aDir, 'task_old.json'), JSON.stringify({
+    taskId: 'task_old',
+    status: 'SUBMITTED',
+    createdTime: '2020-01-01T00:00:00.000Z',
+    updatedTime: '2020-01-01T00:00:00.000Z',
+    metadata: { meshId: 'mesh_old' }
+  }), 'utf8');
+
+  assert.throws(() => loadTaskFromDisk(a2aDir, 'task_old'), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideIndex), true, 'External by-mesh index file must remain untouched');
+
+  // 3. Symlinked registry directory
+  const outsideRegistry = path.join(root, 'outside-registry');
+  fs.mkdirSync(outsideRegistry, { recursive: true, mode: 0o700 });
+  const outsideAgentCard = path.join(outsideRegistry, 'victim_agent.json');
+  fs.writeFileSync(outsideAgentCard, JSON.stringify({ name: 'victim_agent', status: 'IDLE' }), 'utf8');
+  fs.symlinkSync(outsideRegistry, path.join(meshDir, 'registry'), 'dir');
+
+  await assert.rejects(() => getAgentState('victim_agent'), (err) => err instanceof SecurityError);
+  await assert.rejects(() => unregisterAgent('victim_agent', true), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideAgentCard), true, 'External registry file must remain untouched');
+
+  // 4. Symlinked channels directory
+  const outsideChannels = path.join(root, 'outside-channels');
+  fs.mkdirSync(outsideChannels, { recursive: true, mode: 0o700 });
+  const outsideChannelFile = path.join(outsideChannels, 'general.jsonl');
+  fs.writeFileSync(outsideChannelFile, '{"text":"keep"}\n', 'utf8');
+  fs.symlinkSync(outsideChannels, path.join(meshDir, 'channels'), 'dir');
+
+  assert.throws(() => getChannelFile('general', meshDir), (err) => err instanceof SecurityError);
+  assert.throws(() => clearChannel('general', { meshDir }), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideChannelFile), true, 'External channel file must remain untouched');
+
+  // 5. Symlinked heartbeats directory (both at construction and post-construction)
+  const outsideHeartbeats = path.join(root, 'outside-heartbeats');
+  fs.mkdirSync(outsideHeartbeats, { recursive: true, mode: 0o700 });
+  const outsideHbFile = path.join(outsideHeartbeats, 'stale_peer.json');
+  fs.writeFileSync(outsideHbFile, JSON.stringify({ agent: 'stale_peer', epochMs: 1 }), 'utf8');
+  const hbPath = path.join(meshDir, 'heartbeats');
+  fs.symlinkSync(outsideHeartbeats, hbPath, 'dir');
+
+  assert.throws(() => new HeartbeatRegistry(meshDir), (err) => err instanceof SecurityError);
+
+  // Swap to symlink after valid construction
+  fs.unlinkSync(hbPath);
+  const hbReg = new HeartbeatRegistry(meshDir);
+  fs.rmSync(hbPath, { recursive: true, force: true });
+  fs.symlinkSync(outsideHeartbeats, hbPath, 'dir');
+
+  assert.throws(() => hbReg.getPeerStatus('stale_peer'), (err) => err instanceof SecurityError);
+  assert.throws(() => hbReg.listLivePeers(), (err) => err instanceof SecurityError);
+  assert.throws(() => hbReg.evictStalePeers(1), (err) => err instanceof SecurityError);
+  assert.strictEqual(fs.existsSync(outsideHbFile), true, 'External heartbeat file must remain untouched');
 });

@@ -17,7 +17,7 @@ const {
   FILE_MODE,
   SecurityError
 } = require('./mesh');
-const { metrics } = require('./metrics');
+const { metrics, logStructuredError } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
 const {
@@ -345,11 +345,6 @@ class IntercomDaemon {
   broadcastEvent(type, payload) {
     const data = JSON.stringify({ type, timestamp: new Date().toISOString(), payload });
     const packet = `event: ${type}\ndata: ${data}\n\n`;
-    for (const [agent, clientSet] of Array.from(this.sseClients.entries())) {
-      for (const clientRes of Array.from(clientSet)) {
-        this._writeSsePacket(agent, clientRes, packet);
-      }
-    }
     this._notifyObservers(packet);
   }
 
@@ -412,7 +407,8 @@ class IntercomDaemon {
           envelope.type,
           envelope.recipient,
           deliveredCount > 0 ? 'delivered_fast_path' : 'delivered_safe_path',
-          Math.max(0.01, performance.now() - startMs)
+          Math.max(0.01, performance.now() - startMs),
+          deliveredCount > 0 ? 'fast_path_sse' : 'safe_path_disk'
         );
         this._notifyObservers(packet);
         return {
@@ -433,19 +429,82 @@ class IntercomDaemon {
    */
   async handleSend(body = {}) {
     const startMs = performance.now();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      const err = new Error('Request body must be a JSON object');
+      err.statusCode = 400;
+      throw err;
+    }
+
     let envelope;
     if (body.id && body.timestamp && body.sender && body.recipient) {
-      envelope = MessageEnvelope.fromJSON(body);
+      try {
+        envelope = MessageEnvelope.fromJSON(body);
+      } catch (err) {
+        if (err && !Number.isInteger(err.statusCode)) err.statusCode = 400;
+        throw err;
+      }
     } else {
-      envelope = MessageEnvelope.create({
-        sender: body.sender || body.from || 'anonymous',
-        recipient: body.recipient || body.to,
+      const sender = body.sender || body.from;
+      const recipient = body.recipient || body.to;
+      const hasPayload = body.payload !== undefined && body.payload !== null && (
+        typeof body.payload === 'object' ||
+        (typeof body.payload === 'string' && body.payload.length > 0)
+      );
+      const hasMessage = typeof body.message === 'string'
+        ? body.message.length > 0
+        : (body.message !== undefined && body.message !== null && body.message !== '');
+      const hasBody = typeof body.body === 'string'
+        ? body.body.length > 0
+        : (body.body !== undefined && body.body !== null && body.body !== '');
+
+      if (!sender || !recipient || !(hasPayload || hasMessage || hasBody)) {
+        const err = new Error('Missing required fields: sender (or from), recipient (or to), and message content (payload, message, or body)');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      if (body.ttl !== undefined && (!Number.isInteger(body.ttl) || body.ttl <= 0)) {
+        const err = new Error('Field "ttl" must be a positive integer representing milliseconds');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (body.ttlMs !== undefined && (!Number.isInteger(body.ttlMs) || body.ttlMs <= 0)) {
+        const err = new Error('Field "ttlMs" must be a positive integer representing milliseconds');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (body.metadata !== undefined && (typeof body.metadata !== 'object' || body.metadata === null || Array.isArray(body.metadata))) {
+        const err = new Error('Field "metadata" must be an object if provided');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const createOptions = {
+        sender,
+        recipient,
         type: body.type || 'task_dispatch',
         priority: body.priority || 'NORMAL',
-        payload: typeof body.payload === 'object' ? body.payload : { message: body.message || '' },
         correlationId: body.correlationId || body.correlation_id,
         parentId: body.parentId || body.parent_id
-      });
+      };
+      if (body.payload !== undefined && body.payload !== null) {
+        createOptions.payload = body.payload;
+      }
+      if (!Array.isArray(body.payload)) {
+        if (body.message !== undefined) createOptions.message = body.message;
+        if (body.body !== undefined) createOptions.body = body.body;
+      }
+      if (body.ttl !== undefined) createOptions.ttl = body.ttl;
+      if (body.ttlMs !== undefined) createOptions.ttlMs = body.ttlMs;
+      if (body.expiresAt !== undefined) createOptions.expiresAt = body.expiresAt;
+      if (body.metadata !== undefined) createOptions.metadata = body.metadata;
+
+      try {
+        envelope = MessageEnvelope.create(createOptions);
+      } catch (err) {
+        if (err && !Number.isInteger(err.statusCode)) err.statusCode = 400;
+        throw err;
+      }
     }
 
     const recipient = envelope.recipient;
@@ -479,7 +538,7 @@ class IntercomDaemon {
 
     if (deliveredCount > 0) {
       metrics.recordFastQueueDelivery('fast-path-sse');
-      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs);
+      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs, 'fast_path_sse');
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
@@ -489,7 +548,7 @@ class IntercomDaemon {
       };
     }
 
-    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs);
+    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs, 'safe_path_disk');
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
@@ -643,7 +702,15 @@ class IntercomDaemon {
           break;
         }
       }
-    } catch {}
+    } catch (err) {
+      try { metrics.recordBackgroundError('sse_backlog'); } catch {}
+      logStructuredError({
+        event: 'background_error',
+        subsystem: 'sse_backlog',
+        route: '/api/intercom/events',
+        err
+      });
+    }
   }
 
   /**
@@ -721,7 +788,13 @@ class IntercomDaemon {
     this._compactionRunning = true;
     try {
       return await this._compactFn({ ...this.compactOptions });
-    } catch {
+    } catch (err) {
+      try { metrics.recordBackgroundError('compaction'); } catch {}
+      logStructuredError({
+        event: 'background_error',
+        subsystem: 'compaction',
+        err
+      });
       return null;
     } finally {
       this._compactionRunning = false;

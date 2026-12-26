@@ -530,8 +530,11 @@ test('receive_messages with ack=true rewrites legacy inbox file to mark messages
   assert.strictEqual(parsed.count, 1);
   assert.strictEqual(parsed.messages[0].id, 'legacy-msg-1');
 
-  const updatedList = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
-  assert.strictEqual(updatedList[0].read, true);
+  // Legacy mailbox is migrated on access and acknowledged/archived via discrete ackMessage
+  assert.strictEqual(fs.existsSync(legacyFile), false);
+  const { readInboxAsync } = require('../src/core/mesh');
+  const remaining = await readInboxAsync(agent, { meshDir });
+  assert.strictEqual(remaining.length, 0);
 });
 
 test('get_agent_status, list_agents filters, unknown tool, and top-level error boundary', async (t) => {

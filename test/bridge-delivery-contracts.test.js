@@ -266,13 +266,14 @@ test('SessionBridge delivers session-scoped discrete messages without SecurityEr
   });
   t.after(() => bridge.stop());
 
-  // Poll 1: stdin NOT writable -> nothing written, nothing acked, legacy remains unread
+  // Poll 1: stdin NOT writable -> nothing written, nothing acked; legacy-task migrated on access and remains unread
   await bridge.pollOnce();
   assert.strictEqual(writtenLines.length, 0);
   assert.strictEqual((await readInbox(sessionTarget, { meshDir })).length, 1);
-  assert.strictEqual((await readInbox(agent, { meshDir })).filter(m => !m.read).length, 2);
-  const legacyBefore = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-  assert.strictEqual(legacyBefore[0].read, false);
+  const unreadBefore = (await readInbox(agent, { meshDir })).filter(m => !m.read);
+  assert.strictEqual(unreadBefore.length, 3);
+  assert.ok(unreadBefore.some(m => m.id === 'leg-1' && m.read === false));
+  assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}.json`)), false);
 
   // Poll 2: stdin writable -> session-box-task, meta-match-task, and legacy-task delivered & acked/read; other-session-task untouched
   allowWrite = true;
@@ -288,9 +289,6 @@ test('SessionBridge delivers session-scoped discrete messages without SecurityEr
   const remainingAgentDiscrete = (await readInbox(agent, { meshDir })).filter(m => !m.read);
   assert.strictEqual(remainingAgentDiscrete.length, 1);
   assert.strictEqual(remainingAgentDiscrete[0].id, msgOtherSession.id);
-
-  const legacyAfter = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-  assert.strictEqual(legacyAfter[0].read, true);
 });
 
 test('SessionBridge general legacy fallback enforces matchesSessionScope across metadata, #session tags, and unscoped messages', async (t) => {
@@ -368,18 +366,19 @@ test('SessionBridge general legacy fallback enforces matchesSessionScope across 
     'whitespace-meta-legacy\n'
   ]);
 
-  const legacyAfterS1 = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-  const readByIdS1 = Object.fromEntries(legacyAfterS1.map(m => [m.id, m.read]));
-  assert.strictEqual(readByIdS1['leg-s2-sid'], false, 's2 metadata.sessionId must stay unread');
-  assert.strictEqual(readByIdS1['leg-s2-target'], false, 's2 metadata.targetSession must stay unread');
-  assert.strictEqual(readByIdS1['leg-s2-to-tag'], false, 's2 #session to tag must stay unread');
-  assert.strictEqual(readByIdS1['leg-s2-recipient-tag'], false, 's2 #session recipient tag must stay unread');
-  assert.strictEqual(readByIdS1['leg-invalid-sid'], false, 'invalid session metadata must fail closed and stay unread');
-  assert.strictEqual(readByIdS1['leg-s1-sid'], true);
-  assert.strictEqual(readByIdS1['leg-s1-target'], true);
-  assert.strictEqual(readByIdS1['leg-s1-tag'], true);
-  assert.strictEqual(readByIdS1['leg-unscoped'], true);
-  assert.strictEqual(readByIdS1['leg-ws-sid'], true);
+  assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}.json`)), false);
+  const remainingAfterS1 = await readInbox(agent, { meshDir });
+  const remainingIdsS1 = new Set(remainingAfterS1.filter(m => !m.read).map(m => m.id));
+  assert.strictEqual(remainingIdsS1.has('leg-s2-sid'), true, 's2 metadata.sessionId must stay unread');
+  assert.strictEqual(remainingIdsS1.has('leg-s2-target'), true, 's2 metadata.targetSession must stay unread');
+  assert.strictEqual(remainingIdsS1.has('leg-s2-to-tag'), true, 's2 #session to tag must stay unread');
+  assert.strictEqual(remainingIdsS1.has('leg-s2-recipient-tag'), true, 's2 #session recipient tag must stay unread');
+  assert.strictEqual(remainingIdsS1.has('leg-invalid-sid'), true, 'invalid session metadata must fail closed and stay unread');
+  assert.strictEqual(remainingIdsS1.has('leg-s1-sid'), false);
+  assert.strictEqual(remainingIdsS1.has('leg-s1-target'), false);
+  assert.strictEqual(remainingIdsS1.has('leg-s1-tag'), false);
+  assert.strictEqual(remainingIdsS1.has('leg-unscoped'), false);
+  assert.strictEqual(remainingIdsS1.has('leg-ws-sid'), false);
 
   bridgeS1.stop();
 
@@ -400,13 +399,13 @@ test('SessionBridge general legacy fallback enforces matchesSessionScope across 
     'secret-for-s2-recipient-tag\n'
   ]);
 
-  const legacyAfterS2 = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-  const readByIdS2 = Object.fromEntries(legacyAfterS2.map(m => [m.id, m.read]));
-  assert.strictEqual(readByIdS2['leg-s2-sid'], true);
-  assert.strictEqual(readByIdS2['leg-s2-target'], true);
-  assert.strictEqual(readByIdS2['leg-s2-to-tag'], true);
-  assert.strictEqual(readByIdS2['leg-s2-recipient-tag'], true);
-  assert.strictEqual(readByIdS2['leg-invalid-sid'], false, 'invalid session metadata must remain unread for s2 too');
+  const remainingAfterS2 = await readInbox(agent, { meshDir });
+  const remainingIdsS2 = new Set(remainingAfterS2.filter(m => !m.read).map(m => m.id));
+  assert.strictEqual(remainingIdsS2.has('leg-s2-sid'), false);
+  assert.strictEqual(remainingIdsS2.has('leg-s2-target'), false);
+  assert.strictEqual(remainingIdsS2.has('leg-s2-to-tag'), false);
+  assert.strictEqual(remainingIdsS2.has('leg-s2-recipient-tag'), false);
+  assert.strictEqual(remainingIdsS2.has('leg-invalid-sid'), true, 'invalid session metadata must remain unread for s2 too');
 });
 
 test('SessionBridge isolates cross-session legacy inbox entries when no discrete inbox exists (Repro 5)', async (t) => {
@@ -454,9 +453,10 @@ test('SessionBridge isolates cross-session legacy inbox entries when no discrete
   await bridgeS1.pollOnce();
 
   assert.deepStrictEqual(writtenLines, ['general-for-any\n']);
-  const legacyAfter = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-  const readById = Object.fromEntries(legacyAfter.map(m => [m.id, m.read]));
-  assert.strictEqual(readById['repro5-s2'], false);
-  assert.strictEqual(readById['repro5-unscoped'], true);
+  assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}.json`)), false);
+  const remaining = await readInbox(agent, { meshDir });
+  assert.strictEqual(remaining.length, 1);
+  assert.strictEqual(remaining[0].id, 'repro5-s2');
+  assert.strictEqual(remaining[0].read, false);
 });
 
