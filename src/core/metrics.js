@@ -19,6 +19,7 @@ const { getMeshDir } = require('../config');
 const MAX_RECIPIENT_CARDINALITY = 200;
 const MAX_CHANNEL_CARDINALITY = 200;
 const MAX_DLQ_REASON_CARDINALITY = 50;
+const MAX_SPAWN_PROFILE_CARDINALITY = 50;
 const DEFAULT_LATENCY_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
 const DEFAULT_GAUGE_CACHE_TTL_MS = 1500;
 
@@ -35,13 +36,53 @@ const VALID_FAST_QUEUE_FALLBACK_REASONS = new Set(['worker_error', 'unregistered
 const VALID_FAST_QUEUE_ERROR_SOURCES = new Set(['worker_handler', 'subscriber_handler', 'unregister_flush']);
 const VALID_DLQ_IO_OPERATIONS = new Set(['move_to_poison', 'claim_write', 'unlink', 'reschedule_write', 'poll_tick']);
 const VALID_BACKGROUND_SUBSYSTEMS = new Set(['compaction', 'sse_backlog', 'a2a_ack_sync']);
+const VALID_WAKE_CHANNELS = new Set([
+  'pi-intercom-ipc',
+  'durable-mailbox',
+  'opencode-rest',
+  'hermes-gateway',
+  'devin-cloud'
+]);
+const VALID_WAKE_STATUSES = new Set([
+  'delivered',
+  'failed',
+  'blocked',
+  'rate_limited',
+  'offline',
+  'http_error',
+  'timeout',
+  'skipped'
+]);
+const VALID_SPAWN_STATUSES = new Set([
+  'started',
+  'ready',
+  'already_running',
+  'failed',
+  'timeout',
+  'exited_early',
+  'blocked',
+  'not_found'
+]);
+const VALID_INTERRUPT_TIERS = new Set([
+  'pty_stdin_preemption',
+  'jsonrpc_in_band_cancellation',
+  'out_of_band_http_daemon',
+  'mesh',
+  'flag_consume'
+]);
+const VALID_INTERRUPT_STATUSES = new Set(['attempted', 'succeeded', 'failed', 'timeout']);
+const VALID_CONTROLLER_CONFIG_SOURCES = new Set(['agents_config']);
+const VALID_CONTROLLER_CONFIG_REASONS = new Set(['parse_error', 'unsafe_file', 'invalid_schema', 'read_error']);
 
 function sanitizeErrorMessage(rawMessage) {
-  const str = String(rawMessage || 'Unknown error');
-  return str
+  let str = String(rawMessage || 'Unknown error')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]')
-    .slice(0, 500);
+    .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]');
+  const devinKey = process.env.DEVIN_API_KEY;
+  if (devinKey && devinKey.length >= 6 && str.includes(devinKey)) {
+    str = str.split(devinKey).join('[REDACTED]');
+  }
+  return str.slice(0, 500);
 }
 
 /**
@@ -120,6 +161,7 @@ class MetricsRegistry {
     this._knownRecipients = new Set();
     this._knownChannels = new Set();
     this._knownDlqReasons = new Set();
+    this._knownSpawnProfiles = new Set();
 
     // Default compaction metrics counters
     this.compactionRuns = 0;
@@ -262,6 +304,16 @@ class MetricsRegistry {
     return 'OTHER';
   }
 
+  _boundSpawnProfileLabel(profile = 'unknown') {
+    const clean = String(profile || 'unknown').trim().toLowerCase().slice(0, 48) || 'unknown';
+    if (this._knownSpawnProfiles.has(clean)) return clean;
+    if (this._knownSpawnProfiles.size < MAX_SPAWN_PROFILE_CARDINALITY) {
+      this._knownSpawnProfiles.add(clean);
+      return clean;
+    }
+    return '_other';
+  }
+
   /**
    * Records a sent message event.
    */
@@ -354,6 +406,62 @@ class MetricsRegistry {
   recordBackgroundError(subsystem = 'other') {
     const clean = VALID_BACKGROUND_SUBSYSTEMS.has(String(subsystem)) ? String(subsystem) : 'other';
     this.increment('intercom_background_errors_total', { subsystem: clean });
+  }
+
+  /**
+   * Records an auto-wake outcome by fixed channel and status allowlists.
+   * @param {string} [channel='other']
+   * @param {string} [status='failed']
+   */
+  recordWakeOutcome(channel = 'other', status = 'failed') {
+    const cleanChannel = VALID_WAKE_CHANNELS.has(String(channel)) ? String(channel) : 'other';
+    const cleanStatus = VALID_WAKE_STATUSES.has(String(status)) ? String(status) : 'other';
+    this.increment('intercom_controller_wake_total', {
+      channel: cleanChannel,
+      status: cleanStatus
+    });
+  }
+
+  /**
+   * Records a spawner outcome by bounded profile label and fixed status allowlist.
+   * @param {string} [profile='unknown']
+   * @param {string} [status='failed']
+   */
+  recordSpawnOutcome(profile = 'unknown', status = 'failed') {
+    const boundedProfile = this._boundSpawnProfileLabel(profile);
+    const cleanStatus = VALID_SPAWN_STATUSES.has(String(status)) ? String(status) : 'other';
+    this.increment('intercom_controller_spawn_total', {
+      profile: boundedProfile,
+      status: cleanStatus
+    });
+  }
+
+  /**
+   * Records an interrupt tier outcome by fixed tier and status allowlists.
+   * @param {string} [tier='other']
+   * @param {string} [status='attempted']
+   */
+  recordInterruptOutcome(tier = 'other', status = 'attempted') {
+    const cleanTier = VALID_INTERRUPT_TIERS.has(String(tier)) ? String(tier) : 'other';
+    const cleanStatus = VALID_INTERRUPT_STATUSES.has(String(status)) ? String(status) : 'other';
+    this.increment('intercom_controller_interrupt_total', {
+      tier: cleanTier,
+      status: cleanStatus
+    });
+  }
+
+  /**
+   * Records a controller config load or parse error by fixed source and reason allowlists.
+   * @param {string} [source='agents_config']
+   * @param {string} [reason='parse_error']
+   */
+  recordControllerConfigError(source = 'agents_config', reason = 'parse_error') {
+    const cleanSource = VALID_CONTROLLER_CONFIG_SOURCES.has(String(source)) ? String(source) : 'other';
+    const cleanReason = VALID_CONTROLLER_CONFIG_REASONS.has(String(reason)) ? String(reason) : 'other';
+    this.increment('intercom_controller_config_errors_total', {
+      source: cleanSource,
+      reason: cleanReason
+    });
   }
 
   /**
@@ -889,6 +997,12 @@ class MetricsRegistry {
     this._appendCounterBlock(lines, 'intercom_a2a_tasks_total', 'Total A2A tasks created and transitioned to terminal states');
     this._appendCounterBlock(lines, 'intercom_a2a_rpc_errors_total', 'Total A2A JSON-RPC 2.0 error responses by error code');
     this._appendCounterBlock(lines, 'intercom_background_errors_total', 'Total caught background daemon and async sync errors by subsystem');
+
+    // 6b4. Orchestration controller telemetry (when recorded)
+    this._appendCounterBlock(lines, 'intercom_controller_wake_total', 'Total agent auto-wake outcomes by channel and status');
+    this._appendCounterBlock(lines, 'intercom_controller_spawn_total', 'Total agent spawn outcomes by profile and status');
+    this._appendCounterBlock(lines, 'intercom_controller_interrupt_total', 'Total agent interrupt outcomes by tier and status');
+    this._appendCounterBlock(lines, 'intercom_controller_config_errors_total', 'Total controller configuration load or parse errors');
 
     // 6c. SSE stream gauges and counters
     lines.push('# HELP intercom_sse_clients_active Current number of active SSE client connections');

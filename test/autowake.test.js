@@ -296,7 +296,8 @@ test('wakeOpenCodeAgent handles non-2xx responses and offline server cleanly', a
   });
   assert.strictEqual(non2xx.delivered, false);
   assert.strictEqual(non2xx.method, 'opencode-rest');
-  assert.match(non2xx.reason, /offline/i);
+  assert.strictEqual(non2xx.statusCode, 500);
+  assert.match(non2xx.reason, /HTTP 500/i);
 
   process.env.OPENCODE_URL = `http://127.0.0.1:${offlinePort}`;
   const offline = await new Promise((resolve) => {
@@ -331,7 +332,8 @@ test('wakeHermesAgent handles non-2xx responses and offline server cleanly', asy
   });
   assert.strictEqual(non2xx.delivered, false);
   assert.strictEqual(non2xx.method, 'hermes-gateway');
-  assert.match(non2xx.reason, /offline/i);
+  assert.strictEqual(non2xx.statusCode, 503);
+  assert.match(non2xx.reason, /HTTP 503/i);
 
   process.env.HERMES_URL = `http://127.0.0.1:${offlinePort}`;
   const offline = await new Promise((resolve) => {

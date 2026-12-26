@@ -16,6 +16,7 @@ const {
   DIR_MODE
 } = require('./mesh');
 const { getAuthHeaders } = require('./auth');
+const { metrics, logStructuredError } = require('./metrics');
 
 /**
  * Strips ANSI escape sequences and ASCII control characters from PTY steering text.
@@ -67,6 +68,7 @@ class Interrupter {
     // --- Tier 1: PTY / Terminal Mode (Stdin Preemption) ---
     if (mode === 'pty' || (mode === 'auto' && options.childProcess && options.childProcess.stdin && !options.isJsonRpc)) {
       details.tiersAttempted.push('pty_stdin_preemption');
+      metrics.recordInterruptOutcome('pty_stdin_preemption', 'attempted');
       try {
         const child = options.childProcess;
         if (child && child.stdin && !child.stdin.destroyed) {
@@ -76,9 +78,19 @@ class Interrupter {
           const safeReason = sanitizePtyText(reason);
           child.stdin.write(`\n[INTERRUPT]: User commanded pivot: ${safeReason}\n`);
           details.tiersExecuted.push('pty_stdin_preemption');
+          metrics.recordInterruptOutcome('pty_stdin_preemption', 'succeeded');
+        } else {
+          metrics.recordInterruptOutcome('pty_stdin_preemption', 'failed');
         }
       } catch (e) {
         details.ptyError = e.message;
+        metrics.recordInterruptOutcome('pty_stdin_preemption', 'failed');
+        logStructuredError({
+          event: 'interrupt_pty_failed',
+          subsystem: 'interrupter',
+          err: e,
+          message: `PTY stdin preemption failed for ${cleanTarget}: ${e.message}`
+        });
       }
     }
 
@@ -87,6 +99,7 @@ class Interrupter {
     const hasLiveStream = Boolean(options.stream && !options.stream.destroyed);
     if (mode === 'jsonrpc' || (mode === 'auto' && (options.isJsonRpc || options.stream))) {
       details.tiersAttempted.push('jsonrpc_in_band_cancellation');
+      metrics.recordInterruptOutcome('jsonrpc_in_band_cancellation', 'attempted');
       try {
         if (hasLiveStream) {
           const cancelEnvelope = {
@@ -96,9 +109,19 @@ class Interrupter {
           };
           options.stream.write(JSON.stringify(cancelEnvelope) + '\n');
           details.tiersExecuted.push('jsonrpc_in_band_cancellation');
+          metrics.recordInterruptOutcome('jsonrpc_in_band_cancellation', 'succeeded');
+        } else {
+          metrics.recordInterruptOutcome('jsonrpc_in_band_cancellation', 'failed');
         }
       } catch (e) {
         details.jsonRpcError = e.message;
+        metrics.recordInterruptOutcome('jsonrpc_in_band_cancellation', 'failed');
+        logStructuredError({
+          event: 'interrupt_jsonrpc_failed',
+          subsystem: 'interrupter',
+          err: e,
+          message: `JSON-RPC cancellation failed for ${cleanTarget}: ${e.message}`
+        });
       }
     }
 
@@ -106,6 +129,7 @@ class Interrupter {
     let httpSuccess = false;
     if (!options.skipHttp && (mode === 'auto' || mode === 'jsonrpc')) {
       details.tiersAttempted.push('out_of_band_http_daemon');
+      metrics.recordInterruptOutcome('out_of_band_http_daemon', 'attempted');
       httpSuccess = await this.sendHttpInterrupt(cleanTarget, reason, { ...options, sender: cleanSender });
       if (httpSuccess) {
         details.tiersExecuted.push('out_of_band_http_daemon');
@@ -123,6 +147,7 @@ class Interrupter {
     const jsonRpcFallbackNeeded = mode === 'jsonrpc' && !hasLiveStream;
     if (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh) {
       details.tiersAttempted.push('mesh');
+      metrics.recordInterruptOutcome('mesh', 'attempted');
       try {
         if (!httpSuccess) {
           const meshDir = this._explicitMeshDir || getMeshDir();
@@ -165,8 +190,16 @@ class Interrupter {
             details.tiersExecuted.push('safe_path_flag_file');
           }
         }
+        metrics.recordInterruptOutcome('mesh', 'succeeded');
       } catch (e) {
         details.meshError = e.message;
+        metrics.recordInterruptOutcome('mesh', 'failed');
+        logStructuredError({
+          event: 'interrupt_mesh_failed',
+          subsystem: 'interrupter',
+          err: e,
+          message: `Safe-Path file-mesh interrupt failed for ${cleanTarget}: ${e.message}`
+        });
       }
     }
 
@@ -183,6 +216,13 @@ class Interrupter {
    */
   async sendHttpInterrupt(target, reason, options = {}) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
       const payload = JSON.stringify({
         agent: target,
         reason,
@@ -199,21 +239,49 @@ class Interrupter {
           'Content-Length': Buffer.byteLength(payload),
           ...getAuthHeaders(this.port, this._explicitMeshDir)
         },
-        timeout: 1500
+        timeout: Number.isFinite(options.httpTimeoutMs) && options.httpTimeoutMs > 0 ? options.httpTimeoutMs : 1500
       }, (res) => {
         res.resume();
         res.on('end', () => {
-          resolve(res.statusCode >= 200 && res.statusCode < 300);
+          const ok = res.statusCode >= 200 && res.statusCode < 300;
+          if (ok) {
+            metrics.recordInterruptOutcome('out_of_band_http_daemon', 'succeeded');
+          } else {
+            metrics.recordInterruptOutcome('out_of_band_http_daemon', 'failed');
+            logStructuredError({
+              event: 'interrupt_http_failed',
+              subsystem: 'interrupter',
+              statusCode: res.statusCode,
+              message: `HTTP daemon interrupt returned HTTP ${res.statusCode} for ${target}`
+            });
+          }
+          finish(ok);
         });
       });
 
-      req.on('error', () => {
-        resolve(false);
+      req.on('error', (err) => {
+        if (settled) return;
+        metrics.recordInterruptOutcome('out_of_band_http_daemon', 'failed');
+        logStructuredError({
+          event: 'interrupt_http_failed',
+          subsystem: 'interrupter',
+          err,
+          message: `HTTP daemon interrupt failed for ${target}: ${err && err.message ? err.message : 'request error'}`
+        });
+        finish(false);
       });
 
       req.on('timeout', () => {
+        if (settled) return;
+        metrics.recordInterruptOutcome('out_of_band_http_daemon', 'timeout');
+        logStructuredError({
+          event: 'interrupt_http_timeout',
+          subsystem: 'interrupter',
+          errorCode: 'ETIMEDOUT',
+          message: `HTTP daemon interrupt timed out for ${target}`
+        });
+        finish(false);
         req.destroy();
-        resolve(false);
       });
 
       req.write(payload);
@@ -245,14 +313,32 @@ class Interrupter {
     const meshDir = this._explicitMeshDir || getMeshDir();
     try {
       await retryNtfsOperation(() => safeRename(flagFile, claimingFile, { baseDir: meshDir }));
-    } catch {
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        metrics.recordInterruptOutcome('flag_consume', 'failed');
+        logStructuredError({
+          event: 'interrupt_flag_claim_failed',
+          subsystem: 'interrupter',
+          err,
+          message: `Failed to claim interrupt flag for ${cleanTarget}: ${err && err.message ? err.message : 'rename error'}`
+        });
+      }
       return null;
     }
 
     try {
       const content = await retryNtfsOperation(() => safeReadFile(claimingFile, 'utf8', { baseDir: meshDir }));
-      return JSON.parse(content);
-    } catch {
+      const parsed = JSON.parse(content);
+      metrics.recordInterruptOutcome('flag_consume', 'succeeded');
+      return parsed;
+    } catch (err) {
+      metrics.recordInterruptOutcome('flag_consume', 'failed');
+      logStructuredError({
+        event: 'interrupt_flag_parse_failed',
+        subsystem: 'interrupter',
+        err,
+        message: `Failed to read or parse interrupt flag for ${cleanTarget}: ${err && err.message ? err.message : 'parse error'}`
+      });
       return null;
     } finally {
       try {
