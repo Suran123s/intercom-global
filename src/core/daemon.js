@@ -37,6 +37,25 @@ const DEFAULT_MAX_SSE_BACKLOG = 100;
 const DEFAULT_SSE_RETRY_AFTER_SECONDS = 5;
 const DEFAULT_COMPACT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
+const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024; // 64 KB cap for health probes
+
+/**
+ * Validates that a parsed /api/intercom/health payload belongs to an Intercom daemon.
+ * Requires status === 'ONLINE' and a valid positive integer pid.
+ * @param {any} payload
+ * @returns {boolean}
+ */
+function isValidIntercomHealthPayload(payload) {
+  return Boolean(
+    payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    payload.status === 'ONLINE' &&
+    Number.isInteger(payload.pid) &&
+    payload.pid > 0
+  );
+}
+
 function parsePositiveIntOption(optionValue, envName, fallback) {
   const raw = optionValue !== undefined && optionValue !== null
     ? optionValue
@@ -714,14 +733,26 @@ class IntercomDaemon {
   }
 
   /**
-   * Handles incoming interruption request
+   * Handles incoming interruption request.
+   * Persists Safe-Path artifacts (envelope + flag file) BEFORE Fast-Path SSE fanout
+   * and fails closed (HTTP 400 for SecurityError, HTTP 500 otherwise) on persistence errors.
    */
   async handleInterrupt(body = {}) {
-    const agent = body.agent || body.target;
-    const reason = body.reason || 'User requested immediate interruption';
+    const reqBody = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
+    const agent = reqBody.agent || reqBody.target;
+    const reason = reqBody.reason || 'User requested immediate interruption';
     const cleanAgent = validateAgentName(agent);
 
-    // If connected via SSE, push real-time interrupt event immediately
+    // Persist durably via Safe-Path file-mesh BEFORE Fast-Path SSE fanout (prevent recursive HTTP loop)
+    const interrupter = require('./interrupter');
+    const safeOptions = sanitizeInterruptOptions(reqBody.options);
+    const interruptResult = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
+
+    if (!interrupter.isSafePathInterruptPersisted(interruptResult)) {
+      throw interrupter.createSafePathInterruptError(interruptResult);
+    }
+
+    // Fast-Path: Only push real-time SSE interrupt event after durable persistence succeeds
     const clientSet = this.sseClients.get(cleanAgent);
     let sseNotified = false;
     if (clientSet && clientSet.size > 0) {
@@ -739,11 +770,6 @@ class IntercomDaemon {
         }
       }
     }
-
-    // Delegate to interrupter module for full 3-tier execution (prevent recursive HTTP loop)
-    const interrupter = require('./interrupter');
-    const safeOptions = sanitizeInterruptOptions(body.options);
-    const interruptResult = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
 
     return {
       status: 'INTERRUPTED',
@@ -840,20 +866,8 @@ class IntercomDaemon {
   }
 
   async checkExistingDaemon() {
-    return new Promise((resolve) => {
-      const req = http.request({
-        hostname: this.host,
-        port: this.port,
-        path: '/api/intercom/health',
-        method: 'GET',
-        timeout: 1000
-      }, (res) => {
-        resolve(res.statusCode === 200);
-      });
-      req.on('error', () => resolve(false));
-      req.on('timeout', () => { req.destroy(); resolve(false); });
-      req.end();
-    });
+    const status = await getDaemonStatus(this.port, { host: this.host });
+    return status.running === true;
   }
 
   readJsonBody(req) {
@@ -961,30 +975,157 @@ async function stopDaemon(port = getPort()) {
 }
 
 /**
- * Queries running daemon status
+ * Queries running daemon status with strict Intercom health payload validation.
+ * Distinguishes running, offline, and port_conflict states.
+ * @param {number} port
+ * @param {{ host?: string, timeoutMs?: number }} [options]
+ * @returns {Promise<{ running: boolean, conflict: boolean, state: 'running'|'offline'|'port_conflict', reason: string|null, statusCode: number|null, details: object|null }>}
  */
-async function getDaemonStatus(port = getPort()) {
+async function getDaemonStatus(port = getPort(), options = {}) {
+  const hostname = (options && options.host) || '127.0.0.1';
+  const timeout = Number.isFinite(options && options.timeoutMs)
+    ? Math.min(1000, Math.max(50, options.timeoutMs))
+    : 1000;
+
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
     const req = http.request({
-      hostname: '127.0.0.1',
+      hostname,
       port,
       path: '/api/intercom/health',
       method: 'GET',
-      timeout: 1000
+      timeout
     }, (res) => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; });
+      const statusCode = res.statusCode || 0;
+      const chunks = [];
+      let totalBytes = 0;
+
+      res.on('data', (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_HEALTH_RESPONSE_BYTES) {
+          res.destroy();
+          req.destroy();
+          finish({
+            running: false,
+            conflict: true,
+            state: 'port_conflict',
+            reason: 'oversized non-Intercom HTTP response',
+            statusCode,
+            details: null
+          });
+          return;
+        }
+        chunks.push(buf);
+      });
+
       res.on('end', () => {
+        if (settled) return;
+        if (statusCode !== 200) {
+          finish({
+            running: false,
+            conflict: true,
+            state: 'port_conflict',
+            reason: `HTTP ${statusCode} from non-Intercom server`,
+            statusCode,
+            details: null
+          });
+          return;
+        }
+
+        const body = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
         try {
-          const parsed = JSON.parse(body);
-          resolve({ running: true, details: parsed });
+          parsed = JSON.parse(body);
         } catch {
-          resolve({ running: true, details: null });
+          finish({
+            running: false,
+            conflict: true,
+            state: 'port_conflict',
+            reason: 'non-JSON response from non-Intercom server',
+            statusCode,
+            details: null
+          });
+          return;
+        }
+
+        if (!isValidIntercomHealthPayload(parsed)) {
+          finish({
+            running: false,
+            conflict: true,
+            state: 'port_conflict',
+            reason: 'unexpected JSON payload on /api/intercom/health',
+            statusCode,
+            details: null
+          });
+          return;
+        }
+
+        finish({
+          running: true,
+          conflict: false,
+          state: 'running',
+          reason: null,
+          statusCode: 200,
+          details: parsed
+        });
+      });
+
+      res.on('error', (err) => {
+        finish({
+          running: false,
+          conflict: false,
+          state: 'offline',
+          reason: (err && (err.code || err.message)) || 'response stream error',
+          statusCode: null,
+          details: null
+        });
+      });
+
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          finish({
+            running: false,
+            conflict: false,
+            state: 'offline',
+            reason: 'connection closed before health response completed',
+            statusCode: null,
+            details: null
+          });
         }
       });
     });
-    req.on('error', () => resolve({ running: false }));
-    req.on('timeout', () => { req.destroy(); resolve({ running: false }); });
+
+    req.on('error', (err) => {
+      finish({
+        running: false,
+        conflict: false,
+        state: 'offline',
+        reason: (err && (err.code || err.message)) || 'connection failed',
+        statusCode: null,
+        details: null
+      });
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      finish({
+        running: false,
+        conflict: false,
+        state: 'offline',
+        reason: 'request timed out',
+        statusCode: null,
+        details: null
+      });
+    });
+
     req.end();
   });
 }
@@ -993,5 +1134,6 @@ module.exports = {
   IntercomDaemon,
   startDaemon,
   stopDaemon,
-  getDaemonStatus
+  getDaemonStatus,
+  isValidIntercomHealthPayload
 };

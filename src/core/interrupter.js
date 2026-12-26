@@ -17,6 +17,40 @@ const {
 } = require('./mesh');
 const { getAuthHeaders } = require('./auth');
 
+const MAX_HTTP_RESPONSE_BYTES = 64 * 1024; // 64 KB bounded daemon response cap
+
+/**
+ * Verifies that an interruptAgent result durably persisted both Safe-Path artifacts
+ * (inbox envelope and .flag file) with no mesh error.
+ * @param {object} interruptResult
+ * @returns {boolean}
+ */
+function isSafePathInterruptPersisted(interruptResult) {
+  if (!interruptResult || interruptResult.interrupted !== true) return false;
+  const d = interruptResult.details;
+  if (!d || typeof d !== 'object') return false;
+  if (d.meshError) return false;
+  const tiers = Array.isArray(d.tiersExecuted) ? d.tiersExecuted : [];
+  return tiers.includes('safe_path_envelope') && tiers.includes('safe_path_flag_file');
+}
+
+/**
+ * Builds a structured HTTP error for failed Safe-Path interrupt persistence.
+ * SecurityError maps to HTTP 400; other filesystem errors map to HTTP 500.
+ * @param {object} interruptResult
+ * @returns {Error}
+ */
+function createSafePathInterruptError(interruptResult) {
+  const d = interruptResult && interruptResult.details ? interruptResult.details : {};
+  const isSecurity = d.meshErrorName === 'SecurityError';
+  const message = d.meshError || 'Safe-Path interrupt persistence failed (envelope or flag file missing)';
+  const err = new Error(message);
+  err.name = isSecurity ? 'SecurityError' : 'Error';
+  err.statusCode = isSecurity ? 400 : 500;
+  err.details = interruptResult;
+  return err;
+}
+
 /**
  * Strips ANSI escape sequences and ASCII control characters from PTY steering text.
  * @param {string} text
@@ -106,16 +140,26 @@ class Interrupter {
     let httpSuccess = false;
     if (!options.skipHttp && (mode === 'auto' || mode === 'jsonrpc')) {
       details.tiersAttempted.push('out_of_band_http_daemon');
-      httpSuccess = await this.sendHttpInterrupt(cleanTarget, reason, { ...options, sender: cleanSender });
-      if (httpSuccess) {
+      const httpResult = await this.sendHttpInterrupt(cleanTarget, reason, { ...options, sender: cleanSender });
+      if (httpResult && httpResult.ok) {
+        httpSuccess = true;
         details.tiersExecuted.push('out_of_band_http_daemon');
-        // The daemon delegates to interrupter with { mode: 'mesh', skipHttp: true },
-        // which has already written the Safe-Path envelope and flag file to the mesh.
-        details.tiersExecuted.push('mesh');
-        details.tiersExecuted.push('safe_path_envelope');
-        details.tiersExecuted.push('safe_path_flag_file');
-      } else {
+        // Record only tiers confirmed in the verified HTTP 200 daemon response
+        for (const tier of httpResult.tiersExecuted) {
+          if (!details.tiersExecuted.includes(tier)) {
+            details.tiersExecuted.push(tier);
+          }
+        }
+      } else if (httpResult && httpResult.unreachable) {
         details.httpDaemonNotice = 'Daemon offline or unreachable; Safe-Path file-mesh will deliver interrupt';
+      } else {
+        const errMsg = (httpResult && httpResult.error) ||
+          (httpResult && httpResult.statusCode ? `HTTP ${httpResult.statusCode}` : 'Daemon HTTP interrupt failed');
+        details.httpError = errMsg;
+        if (httpResult && Number.isInteger(httpResult.statusCode)) {
+          details.httpStatusCode = httpResult.statusCode;
+        }
+        details.httpDaemonNotice = `Daemon HTTP interrupt failed (${errMsg}); Safe-Path file-mesh will attempt fallback`;
       }
     }
 
@@ -166,7 +210,13 @@ class Interrupter {
           }
         }
       } catch (e) {
-        details.meshError = e.message;
+        details.meshError = e && e.message ? e.message : String(e);
+        if (e && e.name) {
+          details.meshErrorName = e.name;
+        }
+        if (e && e.code) {
+          details.meshErrorCode = e.code;
+        }
       }
     }
 
@@ -179,10 +229,19 @@ class Interrupter {
   }
 
   /**
-   * Sends an out-of-band interrupt via local loopback HTTP daemon
+   * Sends an out-of-band interrupt via local loopback HTTP daemon and verifies
+   * the bounded JSON response body confirms Safe-Path persistence.
+   * @returns {Promise<{ ok: boolean, statusCode: number|null, body: object|null, tiersExecuted: string[], error: string|null, unreachable: boolean }>}
    */
   async sendHttpInterrupt(target, reason, options = {}) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
       const payload = JSON.stringify({
         agent: target,
         reason,
@@ -201,19 +260,145 @@ class Interrupter {
         },
         timeout: 1500
       }, (res) => {
-        res.resume();
+        const statusCode = res.statusCode || 0;
+        const chunks = [];
+        let totalBytes = 0;
+
+        res.on('data', (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+            res.destroy();
+            req.destroy();
+            finish({
+              ok: false,
+              statusCode,
+              body: null,
+              tiersExecuted: [],
+              error: 'Daemon interrupt response exceeded maximum size',
+              unreachable: false
+            });
+            return;
+          }
+          chunks.push(buf);
+        });
+
         res.on('end', () => {
-          resolve(res.statusCode >= 200 && res.statusCode < 300);
+          if (settled) return;
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          if (rawBody.length > 0) {
+            try {
+              parsed = JSON.parse(rawBody);
+            } catch {
+              finish({
+                ok: false,
+                statusCode,
+                body: null,
+                tiersExecuted: [],
+                error: statusCode >= 200 && statusCode < 300
+                  ? 'Invalid JSON response from daemon interrupt endpoint'
+                  : `HTTP ${statusCode}`,
+                unreachable: false
+              });
+              return;
+            }
+          }
+
+          if (statusCode !== 200) {
+            const errMsg = (parsed && typeof parsed === 'object' && (
+              (typeof parsed.error === 'string' && parsed.error) ||
+              (parsed.details && parsed.details.details && parsed.details.details.meshError)
+            )) || `HTTP ${statusCode}`;
+            finish({
+              ok: false,
+              statusCode,
+              body: parsed,
+              tiersExecuted: [],
+              error: errMsg,
+              unreachable: false
+            });
+            return;
+          }
+
+          if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            parsed.status !== 'INTERRUPTED' ||
+            !isSafePathInterruptPersisted(parsed.details)
+          ) {
+            const errMsg = (parsed && parsed.details && parsed.details.details && parsed.details.details.meshError) ||
+              (parsed && typeof parsed.error === 'string' && parsed.error) ||
+              'Daemon interrupt response did not confirm Safe-Path persistence';
+            finish({
+              ok: false,
+              statusCode,
+              body: parsed,
+              tiersExecuted: [],
+              error: errMsg,
+              unreachable: false
+            });
+            return;
+          }
+
+          const confirmedTiers = parsed.details.details.tiersExecuted.filter((t) => typeof t === 'string');
+          finish({
+            ok: true,
+            statusCode: 200,
+            body: parsed,
+            tiersExecuted: confirmedTiers,
+            error: null,
+            unreachable: false
+          });
+        });
+
+        res.on('error', (err) => {
+          finish({
+            ok: false,
+            statusCode: null,
+            body: null,
+            tiersExecuted: [],
+            error: (err && err.message) || 'HTTP interrupt response error',
+            unreachable: true
+          });
+        });
+
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finish({
+              ok: false,
+              statusCode: null,
+              body: null,
+              tiersExecuted: [],
+              error: 'Daemon closed connection before interrupt response completed',
+              unreachable: true
+            });
+          }
         });
       });
 
-      req.on('error', () => {
-        resolve(false);
+      req.on('error', (err) => {
+        finish({
+          ok: false,
+          statusCode: null,
+          body: null,
+          tiersExecuted: [],
+          error: (err && err.message) || 'Daemon unreachable',
+          unreachable: true
+        });
       });
 
       req.on('timeout', () => {
         req.destroy();
-        resolve(false);
+        finish({
+          ok: false,
+          statusCode: null,
+          body: null,
+          tiersExecuted: [],
+          error: 'HTTP interrupt request timed out',
+          unreachable: true
+        });
       });
 
       req.write(payload);
@@ -268,5 +453,7 @@ module.exports = {
   Interrupter,
   interruptAgent: (target, reason, options) => defaultInterrupter.interruptAgent(target, reason, options),
   hasInterruptFlag: (target) => defaultInterrupter.hasInterruptFlag(target),
-  consumeInterruptFlag: (target) => defaultInterrupter.consumeInterruptFlag(target)
+  consumeInterruptFlag: (target) => defaultInterrupter.consumeInterruptFlag(target),
+  isSafePathInterruptPersisted,
+  createSafePathInterruptError
 };

@@ -616,9 +616,35 @@ async function handleInterrupt(req, res, ctx) {
     const interrupter = require('../core/interrupter');
     const safeOptions = sanitizeInterruptOptions(body.options);
     const details = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
+    if (!interrupter.isSafePathInterruptPersisted(details)) {
+      throw interrupter.createSafePathInterruptError(details);
+    }
     return sendJson(res, 200, { status: 'INTERRUPTED', fastPathSseNotified: false, details });
   } catch (err) {
-    sendError(res, err, err.statusCode || (err.name === 'SecurityError' ? 400 : 500));
+    const code = (err && Number.isInteger(err.statusCode))
+      ? err.statusCode
+      : (err && err.name === 'SecurityError' ? 400 : 500);
+    if (err && err.details && typeof err.details === 'object') {
+      if (code >= 500) {
+        logStructuredError({
+          event: 'http_error',
+          method: res._intercomMethod,
+          route: res._intercomHttpTelemetry && res._intercomHttpTelemetry.route,
+          statusCode: code,
+          err
+        });
+      }
+      const message = (err.message && typeof err.message === 'string')
+        ? err.message
+        : 'Safe-Path interrupt persistence failed';
+      return sendJson(res, code, {
+        error: message,
+        status: 'FAILED',
+        fastPathSseNotified: false,
+        details: err.details
+      });
+    }
+    sendError(res, err, code);
   }
 }
 
