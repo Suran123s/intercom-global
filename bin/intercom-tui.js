@@ -1324,6 +1324,7 @@ function getFilteredSlashCommands(buf = composerBuffer) {
 }
 
 function isSlashMenuVisible() {
+  if (targetDropdownOpen) return false;
   if (slashMenuDismissed) return false;
   const buf = String(composerBuffer || "");
   if (!buf.startsWith("/")) return false;
@@ -1883,8 +1884,8 @@ function renderComposerPanel(mainWidth, availableHeight, screenStartRow, options
   }
 
   // Check active dropdowns with available height above/below composer
-  const showSlash = isSlashMenuVisible();
-  const showTargetDrop = !showSlash && targetDropdownOpen;
+  const showTargetDrop = targetDropdownOpen;
+  const showSlash = !showTargetDrop && isSlashMenuVisible();
   const dropW = Math.min(boxW, Math.max(4, Math.min(38, mainWidth - 2)));
   const maxAbove = Math.max(6, composerStartRow + (showHeading ? 2 : 0) - minOverlayRow);
   const maxBelow = Math.max(6, availableHeight - (composerStartRow + baseBlockRows - (showHeading ? 1 : 0)));
@@ -3775,7 +3776,12 @@ async function executeHitAction(hit) {
     case "toggle_target_dropdown":
       targetDropdownOpen = !targetDropdownOpen;
       if (targetDropdownOpen) {
+        composerFocused = false;
+        composerFocusZone = "target";
         slashMenuDismissed = true;
+      } else {
+        composerFocused = activeNav <= 2;
+        composerFocusZone = composerFocused ? "input" : "none";
       }
       await refresh();
       break;
@@ -3963,6 +3969,8 @@ async function handleKey(str, key = {}) {
     const items = getTargetDropdownItems();
     if (key.name === "escape") {
       targetDropdownOpen = false;
+      composerFocused = activeNav <= 2;
+      composerFocusZone = composerFocused ? "input" : "none";
       await refresh();
       return { handled: true, action: "close_target_dropdown" };
     }
@@ -3987,6 +3995,7 @@ async function handleKey(str, key = {}) {
       }
       return { handled: true, action: "target_dropdown_select" };
     }
+    return { handled: true, action: "target_dropdown_noop" };
   }
 
   // Slash-Command Dropdown active navigation
@@ -4308,8 +4317,8 @@ async function handleKey(str, key = {}) {
     }
   }
 
-  // Readline composer editing (ONLY when on composer views and composer is focused)
-  if (!composerFocused || activeNav > 2) {
+  // Readline composer editing (ONLY when on composer views, composer is focused, and target dropdown is closed)
+  if (!composerFocused || activeNav > 2 || targetDropdownOpen) {
     return { handled: false };
   }
 

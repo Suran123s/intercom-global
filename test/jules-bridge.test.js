@@ -410,6 +410,16 @@ test('listSessions and parseSessionListOutput cover all statuses, dry-run, unpar
     s_other_8: 'UNKNOWN'
   });
 
+  const parsedInProgress = parseSessionListOutput([
+    's_inprog_1       IN_PROGRESS    Working on patch',
+    's_future_2       FUTURE_STATE   Unrecognized label'
+  ].join('\n'));
+  assert.strictEqual(parsedInProgress.length, 2);
+  assert.strictEqual(parsedInProgress[0].id, 's_inprog_1');
+  assert.strictEqual(parsedInProgress[0].status, 'EXECUTING');
+  assert.strictEqual(parsedInProgress[1].id, 's_future_2');
+  assert.strictEqual(parsedInProgress[1].status, 'UNKNOWN');
+
   process.env.FAKE_JULES_MODE = 'list-unparseable';
   const emptyList = await listSessions();
   assert.deepStrictEqual(emptyList, []);

@@ -47,6 +47,7 @@
   let healthController = null;
   let channelsController = null;
   let dlqController = null;
+  let hasLoadedPeers = false;
   let hasLoadedMessages = false;
   let hasLoadedHealth = false;
 
@@ -516,7 +517,7 @@
       if (err && err.name === 'AbortError') return;
       lastRenderSnapshots.agents = null;
       const el = document.getElementById('agent-list');
-      if (el && el.children.length === 0) {
+      if (el && (!hasLoadedPeers || el.children.length === 0)) {
         el.replaceChildren(createErrorState('Unable to load agents', 'intercom daemon start'));
       }
     }
@@ -538,6 +539,7 @@
 
     if (list.length === 0) {
       el.replaceChildren(createEmptyState('📭', ['No agent mailboxes found.', 'Send a message to create one.']));
+      hasLoadedPeers = true;
       return;
     }
 
@@ -573,6 +575,7 @@
     });
 
     el.replaceChildren(frag);
+    hasLoadedPeers = true;
   }
 
   function selectAgent(name) {

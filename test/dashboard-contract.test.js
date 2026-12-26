@@ -740,3 +740,96 @@ test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildre
   assert.equal(msgEl._replaceChildrenCount, msgWritesAfterRead + 3, 'Healthy poll after error must replace error banner');
 });
 
+test('Dashboard Agents panel shows role="alert" on initial network/401 error with pre-populated placeholder, recovers on healthy poll, and preserves rows on transient error', async () => {
+  function seedAgentPlaceholder(harness) {
+    const agentList = harness.elements.get('agent-list');
+    const placeholder = createMockElement('div');
+    placeholder.className = 'empty-state';
+    placeholder.textContent = 'No agents yet';
+    agentList.appendChild(placeholder);
+    assert.equal(agentList.children.length, 1);
+    return agentList;
+  }
+
+  // 1. Initial network error replaces pre-populated .empty-state with role="alert" error banner
+  let nextFetch = async () => {
+    throw new TypeError('fetch failed');
+  };
+  const netHarness = createDashboardHarness({
+    fetchImpl: (...args) => nextFetch(...args)
+  });
+  const netAgentList = seedAgentPlaceholder(netHarness);
+
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList.children.length, 1);
+  assert.equal(netAgentList.children[0].classList.contains('error-state'), true);
+  assert.equal(netAgentList.children[0].getAttribute('role'), 'alert');
+
+  // Overlapping AbortError does not overwrite or mark peers loaded
+  nextFetch = async () => {
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  };
+  const replaceCountBeforeAbort = netAgentList._replaceChildrenCount;
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList._replaceChildrenCount, replaceCountBeforeAbort, 'AbortError must return early without mutating #agent-list');
+
+  // 2. Subsequent healthy poll replaces error banner with rendered agent buttons
+  nextFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      connectedPeers: ['hermes'],
+      registeredAgents: [],
+      mailboxes: [{ name: 'hermes', total: 2, unread: 1 }]
+    })
+  });
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList.children.length, 1);
+  assert.equal(netAgentList.children[0].classList.contains('agent-item'), true);
+  assert.equal(netAgentList.children[0].dataset.agent, 'hermes');
+  assert.equal(netAgentList.children[0].getAttribute('role'), null);
+
+  // 3. Subsequent transient poll error preserves already-rendered agent rows
+  const replaceCountAfterLoad = netAgentList._replaceChildrenCount;
+  nextFetch = async () => ({ ok: false, status: 503 });
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList._replaceChildrenCount, replaceCountAfterLoad, 'Transient error after peers loaded must not replace rendered agent rows');
+  assert.equal(netAgentList.children.length, 1);
+  assert.equal(netAgentList.children[0].classList.contains('agent-item'), true);
+  assert.equal(netAgentList.children[0].dataset.agent, 'hermes');
+
+  // 4. Initial HTTP 401 error also replaces pre-populated .empty-state with role="alert" error banner
+  let authFetch = async () => ({ ok: false, status: 401 });
+  const authHarness = createDashboardHarness({
+    fetchImpl: (...args) => authFetch(...args)
+  });
+  const authAgentList = seedAgentPlaceholder(authHarness);
+
+  await authHarness.api.loadPeersDirect();
+  assert.equal(authAgentList.children.length, 1);
+  assert.equal(authAgentList.children[0].classList.contains('error-state'), true);
+  assert.equal(authAgentList.children[0].getAttribute('role'), 'alert');
+
+  // Recovery into empty mailbox state marks peers as loaded and preserves empty state on later transient failure
+  authFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ connectedPeers: [], registeredAgents: [], mailboxes: [] })
+  });
+  await authHarness.api.loadPeersDirect();
+  assert.equal(authAgentList.children.length, 1);
+  assert.equal(authAgentList.children[0].classList.contains('empty-state'), true);
+  assert.equal(authAgentList.children[0].getAttribute('role'), null);
+
+  const emptyStateReplaceCount = authAgentList._replaceChildrenCount;
+  authFetch = async () => {
+    throw new TypeError('temporary disconnect');
+  };
+  await authHarness.api.loadPeersDirect();
+  assert.equal(authAgentList._replaceChildrenCount, emptyStateReplaceCount, 'Transient error after initial empty-state load must preserve rendered state');
+  assert.equal(authAgentList.children[0].classList.contains('empty-state'), true);
+});
+
+

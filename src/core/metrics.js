@@ -958,6 +958,57 @@ class MetricsRegistry {
   }
 
   /**
+   * Asynchronously collects a JSON snapshot combining filesystem gauges with live
+   * counters, histograms, gauges, compaction stats, and process memory/uptime stats.
+   * @param {object} [options={}]
+   * @returns {Promise<object>}
+   */
+  async getJsonSnapshotAsync(options = {}) {
+    const fsGauges = await this.syncLiveGaugesAsync(this.baseMeshDir, {
+      includeMailboxCounts: true,
+      ...options
+    });
+    const mem = process.memoryUsage();
+    return {
+      activeMailboxes: fsGauges.activeMailboxes,
+      mailboxCounts: Object.fromEntries(fsGauges.mailboxCounts || []),
+      dlqCount: fsGauges.dlqCount,
+      dlqPoisonCount: fsGauges.dlqPoisonCount,
+      activeLocks: fsGauges.activeLocks,
+      counters: Array.from(this.counters.values()).map((c) => ({
+        name: c.name,
+        labels: { ...c.labels },
+        value: c.value
+      })),
+      histograms: Array.from(this.histograms.values()).map((h) => ({
+        name: h.name,
+        labels: { ...h.labels },
+        count: h.count,
+        sum: Number(h.sum.toFixed(2)),
+        buckets: Array.isArray(h.buckets)
+          ? h.buckets.map((b) => ({ le: b.le, count: b.count }))
+          : DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }))
+      })),
+      gauges: Array.from(this.gauges.values()).map((g) => ({
+        name: g.name,
+        labels: { ...g.labels },
+        value: g.value
+      })),
+      compaction: {
+        runs: this.compactionRuns,
+        prunedDirs: this.compactionPrunedDirs,
+        reclaimedBytes: this.compactionReclaimedBytes
+      },
+      process: {
+        pid: process.pid,
+        uptimeSeconds: Math.floor(process.uptime()),
+        residentMemoryBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed
+      }
+    };
+  }
+
+  /**
    * Asynchronously renders the complete Prometheus exposition output without blocking the event loop.
    * @param {object} [options={}]
    * @returns {Promise<string>}

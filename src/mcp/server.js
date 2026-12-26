@@ -702,7 +702,7 @@ function createMcpToolHandler(options = {}) {
 
       if (name === "intercom_list_peers") {
         const active = await listActiveAgents();
-        const mailboxes = await listActiveMailboxes({ excludeEphemeral: args.include_ephemeral !== true });
+        const mailboxes = await listActiveMailboxes({ excludeEphemeral: args.include_ephemeral !== true, mode: 'names' });
         const allPeers = Array.from(new Set([
           ...active.map(a => a.name),
           ...mailboxes.map(m => m.name)
