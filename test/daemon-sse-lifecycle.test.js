@@ -19,7 +19,13 @@ const {
   stopDaemon,
   getDaemonStatus
 } = require('../src/core/daemon');
-const { writeMessage } = require('../src/core/mesh');
+const {
+  writeMessage,
+  readInboxAsync,
+  checkAndMarkReadAsync,
+  clearMeshCache,
+  getMeshCacheStats
+} = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const {
   withIsolatedMeshEnv,
@@ -835,5 +841,200 @@ describe('IntercomDaemon — lifecycle, port collision, shutdown frames, and mod
     }, { label: 'daemon stopped via stopDaemon' });
 
     assert.equal(fs.existsSync(portPidFile), false, 'Port PID file must be removed after stopDaemon');
+  });
+
+  test('handleSend sanitizes pre-built envelopes, rejects forged lifecycle state/past expiresAt, and blocks duplicate ID overwrites with HTTP 409', async (t) => {
+    const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-sanitize-');
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const postSend = async (payload) => {
+      const res = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.authToken}`
+        },
+        body: JSON.stringify(payload)
+      });
+      return { status: res.status, data: await res.json() };
+    };
+
+    // 1. Valid pre-built envelope.toJSON() preserves caller messageId, ignores read:false / metadata.read:false,
+    //    and assigns server-side timestamp/epochMs even if client passed stale ones.
+    const validPrebuilt = MessageEnvelope.create({
+      sender: 'lead',
+      recipient: 'alice',
+      type: 'task_dispatch',
+      priority: 'HIGH',
+      payload: { message: 'original-secret-task' },
+      metadata: { traceId: 'tr-1', read: false },
+      expiresAt: Date.now() + 60000
+    });
+    const stalePayload = {
+      ...validPrebuilt.toJSON(),
+      timestamp: '2000-01-01T00:00:00.000Z',
+      epochMs: 946684800000
+    };
+
+    const beforeSendMs = Date.now() - 1000;
+    const firstRes = await postSend(stalePayload);
+    assert.equal(firstRes.status, 200);
+    assert.equal(firstRes.data.messageId, validPrebuilt.id);
+    assert.ok(firstRes.data.envelope.epochMs >= beforeSendMs, 'Server must assign fresh epochMs');
+    assert.notEqual(firstRes.data.envelope.timestamp, '2000-01-01T00:00:00.000Z');
+    assert.equal(firstRes.data.envelope.read, false);
+    assert.equal(firstRes.data.envelope.metadata.traceId, 'tr-1');
+    assert.notEqual(firstRes.data.envelope.metadata.read, true);
+
+    const originalFilePath = firstRes.data.path;
+    const originalDiskContent = fs.readFileSync(originalFilePath, 'utf8');
+
+    // Connect an SSE listener for alice to verify duplicate 409 skips SSE fanout
+    const stream = await openSseStream({
+      port: daemon.port,
+      path: '/api/intercom/events?agent=alice',
+      token: daemon.authToken
+    });
+    t.after(() => stream.close());
+
+    await waitForCondition(
+      () => stream.events.some((e) => e.event === 'message' && e.data?.id === validPrebuilt.id),
+      { label: 'initial unread message delivered via SSE backlog' }
+    );
+    const eventsBeforeDup = stream.events.length;
+
+    // 2. Re-sending the same id returns HTTP 409 Conflict without overwriting disk or emitting SSE
+    const dupRes = await postSend({
+      id: validPrebuilt.id,
+      sender: 'lead',
+      recipient: 'alice',
+      type: 'task_dispatch',
+      payload: { message: 'tampered-overwrite' }
+    });
+    assert.equal(dupRes.status, 409);
+    assert.equal(fs.readFileSync(originalFilePath, 'utf8'), originalDiskContent, 'Queued file on disk must not be modified');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(stream.events.length, eventsBeforeDup, 'Duplicate 409 must skip SSE fanout');
+
+    // 3. Forged lifecycle fields and invalid/past expiresAt return HTTP 400
+    const forgedCases = [
+      { label: 'read: true', extra: { read: true } },
+      { label: 'metadata.read: true', extra: { metadata: { read: true } } },
+      { label: 'readAt', extra: { readAt: new Date().toISOString() } },
+      { label: 'status: acked', extra: { status: 'acked' } },
+      { label: 'statusUpdatedAt', extra: { statusUpdatedAt: new Date().toISOString() } },
+      { label: 'result', extra: { result: { ok: true } } },
+      { label: 'deadLetterReason', extra: { deadLetterReason: 'EXPIRED_TTL' } },
+      { label: 'past numeric expiresAt', extra: { expiresAt: 915148800000 } },
+      { label: 'past ISO expiresAt', extra: { expiresAt: '2020-01-01T00:00:00.000Z' } },
+      { label: 'non-finite expiresAt string', extra: { expiresAt: 'not-a-date' } },
+      { label: 'invalid id format', extra: { id: 'not-a-uuid' } }
+    ];
+
+    for (const tc of forgedCases) {
+      const res = await postSend({
+        sender: 'lead',
+        recipient: 'bob',
+        payload: { message: `forged-${tc.label}` },
+        ...tc.extra
+      });
+      assert.equal(res.status, 400, `Expected HTTP 400 for forged case: ${tc.label}`);
+    }
+
+    // Verify bob's inbox remained untouched
+    const bobInboxDir = path.join(meshDir, 'inbox', 'bob');
+    assert.equal(fs.existsSync(bobInboxDir), false, 'Rejected forged requests must not create inbox files');
+  });
+
+  test('handleSseConnect drains only unread backlog messages without starvation and readInboxAsync unreadOnly scopes cache accurately', async (t) => {
+    const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-sse-unread-');
+    const daemon = new IntercomDaemon({ port: 0, maxSseBacklog: 3 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const agent = 'worker_unread_backlog';
+    const baseEpoch = Date.now() - 10000;
+
+    // Seed 3 read messages followed by 2 unread messages (reproduces maxSseBacklog=3 starvation bug)
+    const readIds = [];
+    for (let i = 0; i < 3; i++) {
+      const env = MessageEnvelope.create({
+        sender: 'lead',
+        recipient: agent,
+        epochMs: baseEpoch + i * 100,
+        timestamp: new Date(baseEpoch + i * 100).toISOString(),
+        payload: { message: `read-msg-${i}` }
+      });
+      await writeMessage(agent, env, { meshDir });
+      readIds.push(env.id);
+    }
+    await checkAndMarkReadAsync(agent, { meshDir });
+
+    const unreadIds = [];
+    for (let i = 0; i < 2; i++) {
+      const env = MessageEnvelope.create({
+        sender: 'lead',
+        recipient: agent,
+        epochMs: baseEpoch + (3 + i) * 100,
+        timestamp: new Date(baseEpoch + (3 + i) * 100).toISOString(),
+        payload: { message: `unread-msg-${i}` }
+      });
+      await writeMessage(agent, env, { meshDir });
+      unreadIds.push(env.id);
+    }
+
+    // 1. SSE connect must deliver 0 read messages and both unread messages in chronological order
+    const stream = await openSseStream({
+      port: daemon.port,
+      path: `/api/intercom/events?agent=${agent}`,
+      token: daemon.authToken
+    });
+    t.after(() => stream.close());
+
+    await waitForCondition(
+      () => stream.events.filter((e) => e.event === 'message').length >= 2,
+      { label: 'both unread messages delivered on SSE connect' }
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const deliveredIds = stream.events
+      .filter((e) => e.event === 'message')
+      .map((e) => e.data?.id);
+    assert.deepEqual(deliveredIds, unreadIds, 'SSE backlog must deliver only unread messages in chronological order');
+    for (const rid of readIds) {
+      assert.equal(deliveredIds.includes(rid), false, `Read message ${rid} must not be replayed`);
+    }
+
+    // 2. Verify readInboxAsync unreadOnly with asc/desc ordering and warm inboxDirCache / fileEnvelopeCache isolation
+    clearMeshCache();
+
+    // First call: unreadOnly: true with limit 1 (partial unread cache)
+    const firstUnreadAsc = await readInboxAsync(agent, { meshDir, limit: 1, unreadOnly: true, order: 'asc' });
+    assert.deepEqual(firstUnreadAsc.map((m) => m.id), [unreadIds[0]]);
+
+    // Full read on same mailbox MUST NOT be served from the unread cache
+    const fullLimited = await readInboxAsync(agent, { meshDir, limit: 3, unreadOnly: false, order: 'asc' });
+    assert.deepEqual(fullLimited.map((m) => m.id), readIds);
+
+    // Unread desc read returns newest unread first
+    const unreadDesc = await readInboxAsync(agent, { meshDir, limit: 2, unreadOnly: true, order: 'desc' });
+    assert.deepEqual(unreadDesc.map((m) => m.id), [unreadIds[1], unreadIds[0]]);
+
+    // Warm full inbox load (allLoaded: true), then verify unreadOnly: true hits cache accurately
+    const allMessages = await readInboxAsync(agent, { meshDir });
+    assert.equal(allMessages.length, 5);
+
+    const statsBefore = getMeshCacheStats();
+    const warmUnreadAsc = await readInboxAsync(agent, { meshDir, limit: 3, unreadOnly: true, order: 'asc' });
+    assert.deepEqual(warmUnreadAsc.map((m) => m.id), unreadIds);
+    const warmUnreadDesc = await readInboxAsync(agent, { meshDir, limit: 1, unreadOnly: true, order: 'desc' });
+    assert.deepEqual(warmUnreadDesc.map((m) => m.id), [unreadIds[1]]);
+    const statsAfter = getMeshCacheStats();
+    assert.ok(
+      statsAfter.inboxDirCache.hits >= statsBefore.inboxDirCache.hits + 2,
+      'Warm inboxDirCache must serve subsequent unreadOnly reads'
+    );
   });
 });
