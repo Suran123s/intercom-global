@@ -296,6 +296,13 @@ describe('IntercomDaemon — fast-path, dispatchMessage, interrupt, heartbeat, a
     });
     t.after(() => stream.close());
 
+    const observer = await openSseStream({
+      port: daemon.port,
+      path: '/api/intercom/events',
+      token: daemon.authToken
+    });
+    t.after(() => observer.close());
+
     // 1. Pre-formed MessageEnvelope via handleSend
     const env = MessageEnvelope.create({
       sender: 'lead',
@@ -313,6 +320,8 @@ describe('IntercomDaemon — fast-path, dispatchMessage, interrupt, heartbeat, a
     );
 
     // 2. dispatchMessage via POST /api/intercom/broadcast (to both online worker_1 and offline worker_2)
+    //    worker_1 must receive a targeted `event: message` and MUST NOT receive `event: broadcast`
+    //    while the observer stream receives `event: broadcast`.
     const bcastRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/broadcast`, {
       method: 'POST',
       headers: {
@@ -326,9 +335,83 @@ describe('IntercomDaemon — fast-path, dispatchMessage, interrupt, heartbeat, a
       })
     });
     assert.equal(bcastRes.status, 200);
+    const bcastBody = await bcastRes.json();
+    const worker2Result = bcastBody.results.find((r) => r.to === 'worker_2');
+    assert.ok(worker2Result && worker2Result.id, 'broadcast result must include worker_2 id');
+
     await waitForCondition(
-      () => stream.events.some((e) => e.event === 'broadcast' && e.data?.payload?.message === 'broadcast-ping'),
-      { label: 'broadcast SSE event' }
+      () => stream.events.some((e) => e.event === 'message' && e.data?.payload?.message === 'broadcast-ping') &&
+            observer.events.some((e) => e.event === 'broadcast' && e.data?.payload?.message === 'broadcast-ping'),
+      { label: 'targeted broadcast message on agent stream and broadcast summary on observer stream' }
+    );
+    assert.equal(
+      stream.events.some((e) => e.event === 'broadcast'),
+      false,
+      'Per-agent SSE stream must not receive global event: broadcast frames'
+    );
+
+    // 2b. Unrelated channel_message, broadcast to another agent, and task_ack for another agent
+    //     must reach observer SSE but MUST NOT leak to worker_1's per-agent SSE stream.
+    const chanRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/channels/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.authToken}`
+      },
+      body: JSON.stringify({
+        channel: '#ops',
+        from: 'lead',
+        message: 'ops-only-announcement'
+      })
+    });
+    assert.equal(chanRes.status, 200);
+
+    const otherBcastRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/broadcast`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.authToken}`
+      },
+      body: JSON.stringify({
+        from: 'lead',
+        to: ['worker_2'],
+        message: 'worker2-only-broadcast'
+      })
+    });
+    assert.equal(otherBcastRes.status, 200);
+
+    const ackRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.authToken}`
+      },
+      body: JSON.stringify({
+        agent: 'worker_2',
+        messageId: worker2Result.id,
+        status: 'COMPLETED',
+        result: 'done'
+      })
+    });
+    assert.equal(ackRes.status, 200);
+
+    await waitForCondition(
+      () => observer.events.some((e) => e.event === 'channel_message' && e.data?.payload?.message === 'ops-only-announcement') &&
+            observer.events.some((e) => e.event === 'broadcast' && e.data?.payload?.message === 'worker2-only-broadcast') &&
+            observer.events.some((e) => e.event === 'task_ack' && e.data?.payload?.id === worker2Result.id),
+      { label: 'observer receives channel_message, broadcast, and task_ack' }
+    );
+
+    // Confirm none of those global events leaked to worker_1
+    assert.equal(
+      stream.events.some((e) => ['broadcast', 'channel_message', 'task_ack'].includes(e.event)),
+      false,
+      'Per-agent SSE stream must not receive broadcast, channel_message, or task_ack events'
+    );
+    assert.equal(
+      stream.events.some((e) => e.data?.payload?.message === 'worker2-only-broadcast'),
+      false,
+      'Broadcast targeting worker_2 must not leak to worker_1'
     );
 
     // 3. handleInterrupt with connected SSE client -> fastPathSseNotified: true
@@ -361,6 +444,205 @@ describe('IntercomDaemon — fast-path, dispatchMessage, interrupt, heartbeat, a
     });
     assert.equal(intOffline.status, 'INTERRUPTED');
     assert.equal(intOffline.fastPathSseNotified, false);
+  });
+
+  test('CLI watch dispatches message and interrupt SSE events cleanly and ignores unrecognized events', async (t) => {
+    const { spawn } = require('child_process');
+    const { env } = withIsolatedMeshEnv(t, 'intercom-cli-watch-sse-');
+    const sseServer = http.createServer((req, res) => {
+      if (req.url && req.url.startsWith('/api/intercom/events')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive'
+        });
+        res.write(': connected\n\n');
+        res.write('event: broadcast\ndata: ' + JSON.stringify({ type: 'broadcast', payload: { message: 'ignored-broadcast' } }) + '\n\n');
+        res.write('event: channel_message\ndata: ' + JSON.stringify({ type: 'channel_message', payload: { channel: '#ops', message: 'ignored-chan' } }) + '\n\n');
+        res.write('event: task_ack\ndata: ' + JSON.stringify({ type: 'task_ack', payload: { status: 'COMPLETED' } }) + '\n\n');
+        res.write('event: message\ndata: ' + JSON.stringify({
+          id: '11111111-1111-4111-8111-111111111111',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          sender: 'lead',
+          recipient: 'worker1',
+          type: 'task_dispatch',
+          priority: 'HIGH',
+          payload: { message: 'clean-direct-msg' }
+        }) + '\n\n');
+        res.write('event: interrupt\ndata: ' + JSON.stringify({
+          type: 'interrupt',
+          priority: 'CRITICAL',
+          target: 'worker1',
+          reason: 'Emergency halt',
+          timestamp: '2026-01-01T00:00:01.000Z'
+        }) + '\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => sseServer.listen(0, '127.0.0.1', resolve));
+    const ssePort = sseServer.address().port;
+    t.after(() => new Promise((resolve) => {
+      if (typeof sseServer.closeAllConnections === 'function') sseServer.closeAllConnections();
+      sseServer.close(() => resolve());
+    }));
+
+    const child = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'intercom.js'), 'watch', 'worker1'], {
+      env: { ...env, INTERCOM_PORT: String(ssePort) }
+    });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+
+    await waitForCondition(
+      () => stdout.includes('clean-direct-msg') && stdout.includes('Emergency halt'),
+      { label: 'CLI watch message and interrupt output', timeoutMs: 4000 }
+    );
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+
+    assert.match(stdout, /\[MESSAGE 2026-01-01T00:00:00\.000Z\] ID: 11111111-1111-4111-8111-111111111111/);
+    assert.match(stdout, /FROM: lead/);
+    assert.match(stdout, /\[INTERRUPT 2026-01-01T00:00:01\.000Z\] TARGET: worker1\s+\|\s+PRIORITY: CRITICAL/);
+    assert.match(stdout, /REASON: Emergency halt/);
+    assert.equal(stdout.includes('ID: undefined'), false, 'CLI watch must never print ID: undefined');
+    assert.equal(stdout.includes('FROM: undefined'), false, 'CLI watch must never print FROM: undefined');
+    assert.equal(stdout.includes('ignored-broadcast'), false, 'CLI watch must ignore broadcast events');
+    assert.equal(stdout.includes('ignored-chan'), false, 'CLI watch must ignore channel_message events');
+  });
+
+  test('handleSend forwards ttl, ttlMs, expiresAt, metadata, string/fallback payloads and rejects invalid inputs with HTTP 400', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-daemon-send-validation-');
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const postSend = async (body) => {
+      const res = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.authToken}`
+        },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      return { status: res.status, data };
+    };
+
+    // 1. ttl + metadata forwarding
+    const ttlRes = await postSend({
+      from: 'lead',
+      to: 'worker_ttl',
+      message: 'with-ttl',
+      ttl: 15000,
+      metadata: { traceId: 'trace-1', attempt: 2 }
+    });
+    assert.equal(ttlRes.status, 200);
+    assert.equal(ttlRes.data.envelope.ttl, 15000);
+    assert.equal(ttlRes.data.envelope.expiresAt, ttlRes.data.envelope.epochMs + 15000);
+    assert.deepEqual(ttlRes.data.envelope.metadata, { traceId: 'trace-1', attempt: 2 });
+
+    // 2. ttlMs forwarding
+    const ttlMsRes = await postSend({
+      from: 'lead',
+      to: 'worker_ttlms',
+      message: 'with-ttlms',
+      ttlMs: 8000
+    });
+    assert.equal(ttlMsRes.status, 200);
+    assert.equal(ttlMsRes.data.envelope.ttl, 8000);
+    assert.equal(ttlMsRes.data.envelope.expiresAt, ttlMsRes.data.envelope.epochMs + 8000);
+
+    // 3. expiresAt forwarding (epoch ms and ISO string)
+    const explicitExpiresAt = Date.now() + 60000;
+    const expRes = await postSend({
+      from: 'lead',
+      to: 'worker_exp',
+      message: 'with-expires-at',
+      expiresAt: explicitExpiresAt
+    });
+    assert.equal(expRes.status, 200);
+    assert.equal(expRes.data.envelope.expiresAt, explicitExpiresAt);
+
+    // 4. String payload normalized to { message: '...' }
+    const strPayloadRes = await postSend({
+      from: 'lead',
+      to: 'worker_str',
+      payload: 'string-payload-content'
+    });
+    assert.equal(strPayloadRes.status, 200);
+    assert.deepEqual(strPayloadRes.data.envelope.payload, { message: 'string-payload-content' });
+    assert.equal(strPayloadRes.data.envelope.message, 'string-payload-content');
+
+    // 5. Explicit payload: null with message fallback succeeds
+    const nullPayloadFallback = await postSend({
+      from: 'lead',
+      to: 'worker_null_fb',
+      payload: null,
+      message: 'fallback-after-null-payload'
+    });
+    assert.equal(nullPayloadFallback.status, 200);
+    assert.deepEqual(nullPayloadFallback.data.envelope.payload, { message: 'fallback-after-null-payload' });
+
+    // 6. Array payload rejected with HTTP 400
+    const arrPayloadRes = await postSend({
+      from: 'lead',
+      to: 'worker_arr',
+      payload: ['not', 'an', 'object']
+    });
+    assert.equal(arrPayloadRes.status, 400);
+
+    // 7. Missing from/sender rejected with HTTP 400 (no 'anonymous' fallback)
+    const missingFromRes = await postSend({
+      to: 'worker_no_from',
+      message: 'orphan-message'
+    });
+    assert.equal(missingFromRes.status, 400);
+
+    // 8. Missing to/recipient rejected with HTTP 400
+    const missingToRes = await postSend({
+      from: 'lead',
+      message: 'no-recipient'
+    });
+    assert.equal(missingToRes.status, 400);
+
+    // 9. Missing message/payload/body rejected with HTTP 400
+    const missingMsgRes = await postSend({
+      from: 'lead',
+      to: 'worker_no_msg'
+    });
+    assert.equal(missingMsgRes.status, 400);
+
+    // 10. Invalid ttl and invalid metadata rejected with HTTP 400
+    const badTtlRes = await postSend({
+      from: 'lead',
+      to: 'worker_bad_ttl',
+      message: 'hi',
+      ttl: -100
+    });
+    assert.equal(badTtlRes.status, 400);
+
+    const badMetaRes = await postSend({
+      from: 'lead',
+      to: 'worker_bad_meta',
+      message: 'hi',
+      metadata: ['not-an-object']
+    });
+    assert.equal(badMetaRes.status, 400);
+
+    // 11. Direct handleSend with non-object body throws statusCode 400
+    await assert.rejects(
+      () => daemon.handleSend(null),
+      (err) => err && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => daemon.handleSend(['invalid']),
+      (err) => err && err.statusCode === 400
+    );
   });
 
   test('_writeSsePacket and _writeObserverPacket handle destroyed streams, write throws, and >1MiB backpressure eviction', (t) => {

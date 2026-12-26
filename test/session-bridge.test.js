@@ -106,11 +106,12 @@ test('session-bridge CLI spawns command and routes inbox messages to child stdin
         assert.match(stdout, /RECVD:do session task/);
         assert.match(stdout, /RECVD:do general task/);
 
-        const sessionInbox = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}-${session}.json`), 'utf8'));
-        assert.strictEqual(sessionInbox[0].read, true);
+        const { readInboxSync } = require('../src/core/mesh');
+        assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}-${session}.json`)), false);
+        assert.strictEqual(readInboxSync(`${agent}-${session}`, { meshDir }).filter(m => !m.read).length, 0);
 
-        const generalInbox = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-        assert.strictEqual(generalInbox[0].read, true);
+        assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}.json`)), false);
+        assert.strictEqual(readInboxSync(agent, { meshDir }).filter(m => !m.read).length, 0);
 
         resolve();
       } catch (err) {
@@ -164,8 +165,9 @@ test('session-bridge persists general-inbox read=true even when child exits imme
         assert.strictEqual(code, 0);
         assert.match(stdout, /FAST_RECVD:single general task/);
 
-        const generalInbox = JSON.parse(fs.readFileSync(path.join(meshDir, `${agent}.json`), 'utf8'));
-        assert.strictEqual(generalInbox[0].read, true);
+        const { readInboxSync } = require('../src/core/mesh');
+        assert.strictEqual(fs.existsSync(path.join(meshDir, `${agent}.json`)), false);
+        assert.strictEqual(readInboxSync(agent, { meshDir }).filter(m => !m.read).length, 0);
         resolve();
       } catch (err) {
         reject(err);

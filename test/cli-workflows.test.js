@@ -6,6 +6,11 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+
+const execFileAsync = promisify(execFile);
+const CLI_BIN = path.resolve(__dirname, '..', 'bin', 'intercom.js');
 
 const {
   run,
@@ -19,6 +24,8 @@ const { getBrokerConnectTarget } = require('../src/config');
 const { writeMessage } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const { enqueueDlq } = require('../src/core/dlq');
+const { IntercomDaemon } = require('../src/core/daemon');
+const { metrics } = require('../src/core/metrics');
 const {
   withIsolatedMeshEnv,
   getFreePort,
@@ -935,4 +942,210 @@ test('runDoctor covers DEGRADED (offline daemon, active lock, DLQ) and HEALTHY (
   assert.match(cap.out(), /Pi Broker IPC\s*:\s*ONLINE/);
   assert.match(cap.out(), /Google Jules CLI\s*:\s*DETECTED \(jules 2\.0\.0\)/);
   assert.match(cap.out(), /doc-agent/);
+});
+
+test('bin/intercom.js metrics queries live daemon in a separate process and falls back cleanly when offline', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'cli-metrics-live-');
+  metrics.invalidateGaugeCache();
+  const daemon = new IntercomDaemon({ port: 0, compactIntervalMs: 0 });
+  await daemon.start();
+  let sseReq = null;
+  let daemonStopped = false;
+  t.after(async () => {
+    if (sseReq) {
+      try { sseReq.destroy(); } catch {}
+      sseReq = null;
+    }
+    if (!daemonStopped) {
+      await daemon.stop();
+      daemonStopped = true;
+    }
+    metrics.invalidateGaugeCache();
+  });
+
+  // Connect an active SSE client so intercom_sse_clients_active >= 1 and fast-path delivery triggers
+  await new Promise((resolve, reject) => {
+    sseReq = http.request({
+      hostname: '127.0.0.1',
+      port: daemon.port,
+      path: '/api/intercom/events?agent=cli-metrics-sse-peer',
+      method: 'GET',
+      headers: { Authorization: `Bearer ${daemon.authToken}` }
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        reject(new Error(`Expected SSE 200, got ${res.statusCode}`));
+        return;
+      }
+      res.once('data', () => resolve());
+    });
+    sseReq.on('error', reject);
+    sseReq.end();
+  });
+
+  // Send a message through the daemon so counters, fast-queue, and delivery latency histogram increment
+  const sendRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${daemon.authToken}`
+    },
+    body: JSON.stringify({
+      from: 'cli-metrics-sender',
+      to: 'cli-metrics-sse-peer',
+      type: 'task_dispatch',
+      priority: 'HIGH',
+      message: 'Live cross-process telemetry check'
+    })
+  });
+  assert.strictEqual(sendRes.status, 200);
+
+  // Build isolated child env without INTERCOM_API_TOKEN so CLI exercises token-file auth
+  const childEnv = {
+    ...process.env,
+    INTERCOM_MESH_DIR: meshDir,
+    INTERCOM_PORT: String(daemon.port),
+    INTERCOM_ENABLE_LIVE_SYNC: '0'
+  };
+  delete childEnv.INTERCOM_API_TOKEN;
+
+  // 1. Live daemon Prometheus text from a separate CLI process
+  const liveText = await execFileAsync(process.execPath, [CLI_BIN, 'metrics'], { env: childEnv, timeout: 10000 });
+  assert.strictEqual(liveText.stderr.trim(), '', 'Live Prometheus output should not emit fallback notice on stderr');
+  assert.match(liveText.stdout, /intercom_messages_total\{[^}]*status="sent"[^}]*\}\s+[1-9]\d*/);
+  assert.match(liveText.stdout, /intercom_sse_clients_active\s+[1-9]\d*/);
+  assert.match(liveText.stdout, /intercom_delivery_latency_ms_count\{[^}]*\}\s+[1-9]\d*/);
+
+  // 2. Live daemon JSON snapshot from a separate CLI process
+  const liveJsonRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics', '--json'], { env: childEnv, timeout: 10000 });
+  assert.strictEqual(liveJsonRun.stderr.trim(), '');
+  const liveJson = JSON.parse(liveJsonRun.stdout);
+  assert.strictEqual(liveJson.daemonRunning, true);
+  assert.strictEqual(liveJson.source, 'daemon');
+  assert.ok(liveJson.mailboxCounts && typeof liveJson.mailboxCounts === 'object');
+  assert.ok(liveJson.mailboxCounts['cli-metrics-sse-peer'] >= 1);
+  assert.ok(
+    Array.isArray(liveJson.counters) &&
+    liveJson.counters.some((c) => c.name === 'intercom_messages_total' && c.labels?.status === 'sent' && c.value >= 1),
+    'Expected live sent message counter in JSON snapshot'
+  );
+  assert.ok(
+    Array.isArray(liveJson.gauges) &&
+    liveJson.gauges.some((g) => g.name === 'intercom_sse_clients_active' && g.value >= 1),
+    'Expected active SSE client gauge in JSON snapshot'
+  );
+  assert.ok(
+    Array.isArray(liveJson.histograms) &&
+    liveJson.histograms.some((h) => h.name === 'intercom_delivery_latency_ms' && h.count >= 1),
+    'Expected delivery latency histogram observation in JSON snapshot'
+  );
+  assert.strictEqual(liveJson.process?.pid, process.pid);
+
+  // 3. Stop daemon and verify offline fallback in both --json and Prometheus modes
+  if (sseReq) {
+    sseReq.destroy();
+    sseReq = null;
+  }
+  await daemon.stop();
+  daemonStopped = true;
+
+  const offlineJsonRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics', '--json'], { env: childEnv, timeout: 10000 });
+  const offlineJson = JSON.parse(offlineJsonRun.stdout);
+  assert.strictEqual(offlineJson.daemonRunning, false);
+  assert.strictEqual(offlineJson.source, 'local-fallback');
+  assert.strictEqual(typeof offlineJson.activeMailboxes, 'number');
+  assert.ok(offlineJson.mailboxCounts && typeof offlineJson.mailboxCounts === 'object');
+  assert.ok(offlineJson.mailboxCounts['cli-metrics-sse-peer'] >= 1);
+  assert.strictEqual(typeof offlineJson.dlqCount, 'number');
+  assert.strictEqual(typeof offlineJson.dlqPoisonCount, 'number');
+  assert.strictEqual(typeof offlineJson.activeLocks, 'number');
+
+  const offlineTextRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics'], { env: childEnv, timeout: 10000 });
+  assert.match(offlineTextRun.stdout, /# HELP intercom_messages_total/);
+  assert.match(offlineTextRun.stdout, /intercom_mailboxes_total\s+[1-9]\d*/);
+  assert.match(offlineTextRun.stderr, /local filesystem fallback/i);
+});
+
+test('runDoctor hardens meshDir to 0o700, tightens existing 0o755, and rejects symlink or file targets', async (t) => {
+  const cap = captureConsole(t);
+  const offlinePort = await getFreePort();
+  const prevMeshDir = process.env.INTERCOM_MESH_DIR;
+  const prevPort = process.env.INTERCOM_PORT;
+  const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-doctor-harden-'));
+  process.env.INTERCOM_PORT = String(offlinePort);
+  t.after(() => {
+    if (prevMeshDir === undefined) delete process.env.INTERCOM_MESH_DIR;
+    else process.env.INTERCOM_MESH_DIR = prevMeshDir;
+    if (prevPort === undefined) delete process.env.INTERCOM_PORT;
+    else process.env.INTERCOM_PORT = prevPort;
+    try { fs.rmSync(sandboxRoot, { recursive: true, force: true }); } catch {}
+  });
+
+  // 1. Fresh meshDir creation enforces 0o700 on POSIX
+  const freshMeshDir = path.join(sandboxRoot, 'fresh-mesh');
+  process.env.INTERCOM_MESH_DIR = freshMeshDir;
+  cap.reset();
+  await runDoctor();
+  assert.ok(fs.existsSync(freshMeshDir));
+  assert.match(cap.out(), /Mesh Storage Permissions\s*:\s*READ\/WRITE OK/);
+  if (process.platform !== 'win32') {
+    const mode = fs.statSync(freshMeshDir).mode & 0o777;
+    assert.strictEqual(mode, 0o700, `Expected fresh meshDir mode 0o700, got 0o${mode.toString(8)}`);
+  }
+
+  // 2. Existing 0o755 meshDir is tightened to 0o700 on POSIX
+  const looseMeshDir = path.join(sandboxRoot, 'loose-mesh');
+  fs.mkdirSync(looseMeshDir, { mode: 0o755 });
+  if (process.platform !== 'win32') {
+    fs.chmodSync(looseMeshDir, 0o755);
+    assert.strictEqual(fs.statSync(looseMeshDir).mode & 0o777, 0o755);
+  }
+  process.env.INTERCOM_MESH_DIR = looseMeshDir;
+  cap.reset();
+  await runDoctor();
+  assert.match(cap.out(), /Mesh Storage Permissions\s*:\s*READ\/WRITE OK/);
+  if (process.platform !== 'win32') {
+    const tightenedMode = fs.statSync(looseMeshDir).mode & 0o777;
+    assert.strictEqual(tightenedMode, 0o700, `Expected tightened meshDir mode 0o700, got 0o${tightenedMode.toString(8)}`);
+  }
+
+  // 3. Symlinked meshDir is rejected with SecurityError, traversal is skipped, and exitCode = 1
+  const realTarget = path.join(sandboxRoot, 'real-target');
+  fs.mkdirSync(path.join(realTarget, 'locks'), { recursive: true });
+  fs.mkdirSync(path.join(realTarget, 'dlq'), { recursive: true });
+  fs.writeFileSync(path.join(realTarget, 'locks', 'canary.lock'), 'locked', 'utf8');
+  fs.writeFileSync(path.join(realTarget, 'dlq', 'canary.json'), '{}', 'utf8');
+  const symlinkMeshDir = path.join(sandboxRoot, 'symlink-mesh');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(realTarget, symlinkMeshDir, 'dir');
+    symlinkCreated = true;
+  } catch (err) {
+    if (process.platform !== 'win32' || (err.code !== 'EPERM' && err.code !== 'EACCES')) {
+      throw err;
+    }
+  }
+  if (symlinkCreated) {
+    process.env.INTERCOM_MESH_DIR = symlinkMeshDir;
+    cap.reset();
+    await runDoctor();
+    assert.strictEqual(process.exitCode, 1);
+    assert.match(cap.out(), /Mesh Storage Permissions\s*:\s*REJECTED \(SECURITY:/);
+    assert.match(cap.out(), /Registry Active Agents\s*:\s*SKIPPED \(unsafe mesh directory rejected\)/);
+    assert.match(cap.out(), /Inbox Queues\s*:\s*SKIPPED \(unsafe mesh directory rejected\)/);
+    assert.match(cap.out(), /CAS Locks\s*:\s*SKIPPED \(unsafe mesh directory rejected\)/);
+    assert.match(cap.out(), /Dead Letter Queue \(DLQ\)\s*:\s*SKIPPED \(unsafe mesh directory rejected\)/);
+    assert.doesNotMatch(cap.out(), /1 active locks/);
+    assert.doesNotMatch(cap.out(), /1 failed messages/);
+    assert.match(cap.out(), /Result: UNHEALTHY - .*security check failed/);
+  }
+
+  // 4. Regular file at meshDir reports UNAVAILABLE / READ-ONLY and UNHEALTHY
+  const fileMeshPath = path.join(sandboxRoot, 'not-a-dir');
+  fs.writeFileSync(fileMeshPath, 'blocking file', 'utf8');
+  process.env.INTERCOM_MESH_DIR = fileMeshPath;
+  cap.reset();
+  await runDoctor();
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(cap.out(), /Mesh Storage Permissions\s*:\s*UNAVAILABLE \/ READ-ONLY/);
+  assert.match(cap.out(), /Result: UNHEALTHY - .*mesh directory not writable/);
 });
