@@ -605,4 +605,185 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       assert.equal(tui.getState().targetDropdownOpen, true);
     });
   });
+
+  describe("6. Non-Composer View Draft Isolation (Settings, Peers, Activity)", () => {
+    it("ignores hidden plain and slash drafts in isTextOrComposerActive and slashMenuOpen on non-composer views", () => {
+      for (const nav of [3, 4, 5, 6, 7]) {
+        for (const draft of ["unsent draft", "/help", "/m"]) {
+          tui.setState({
+            activeNav: nav,
+            composerBuffer: draft,
+            slashMenuDismissed: false,
+            peerFilterActive: false
+          });
+          assert.equal(tui.isTextOrComposerActive(), false, `isTextOrComposerActive must be false on nav=${nav} with draft="${draft}"`);
+          assert.equal(tui.getState().slashMenuOpen, false, `slashMenuOpen must be false on nav=${nav} with draft="${draft}"`);
+        }
+      }
+
+      // Peers filter remains active on Peers view
+      tui.setState({
+        activeNav: 3,
+        composerBuffer: "/help",
+        peerFilterActive: true
+      });
+      assert.equal(tui.isTextOrComposerActive(), true);
+      assert.equal(tui.getState().slashMenuOpen, false);
+    });
+
+    it("allows global hotkeys (z, a, q) on Settings, Peers, and Activity with hidden plain or slash drafts", async () => {
+      for (const nav of [3, 5, 7]) {
+        for (const draft of ["hidden draft", "/help"]) {
+          tui.setState({
+            activeNav: nav,
+            composerBuffer: draft,
+            zenMode: false,
+            peerFilterActive: false
+          });
+
+          const zRes = await tui.handleKey("z", { name: "z" });
+          assert.equal(zRes.action, "toggle_zen", `z must toggle zen on nav=${nav} with draft="${draft}"`);
+          assert.equal(tui.getState().zenMode, true);
+
+          const aRes = await tui.handleKey("a", { name: "a" });
+          assert.equal(aRes.action, "toggle_activity", `a must toggle activity on nav=${nav} with draft="${draft}"`);
+
+          // Restore non-composer nav and check q
+          tui.setState({ activeNav: nav, composerBuffer: draft, peerFilterActive: false });
+          const qRes = await tui.handleKey("q", { name: "q" });
+          assert.equal(qRes.action, "quit", `q must quit on nav=${nav} with draft="${draft}"`);
+          assert.equal(tui.getState().composerBuffer, draft, "draft must remain preserved");
+        }
+      }
+    });
+
+    it("allows Settings navigation, Enter/Space toggle, and toggle_setting click with hidden plain and slash drafts", async () => {
+      for (const draft of ["unsent draft", "/help"]) {
+        tui.setState({
+          activeNav: 5,
+          composerBuffer: draft,
+          selectedSettingIndex: 0,
+          settings: { showCornerStats: true }
+        });
+
+        const downRes = await tui.handleKey("", { name: "down" });
+        assert.equal(downRes.action, "setting_move");
+        assert.equal(tui.getState().selectedSettingIndex, 1);
+
+        const upRes = await tui.handleKey("", { name: "up" });
+        assert.equal(upRes.action, "setting_move");
+        assert.equal(tui.getState().selectedSettingIndex, 0);
+
+        const beforeToggle = tui.getState().settings.showCornerStats;
+        const enterRes = await tui.handleKey("", { name: "return" });
+        assert.equal(enterRes.action, "setting_toggled", `Enter must toggle setting, not run slash command for draft="${draft}"`);
+        assert.equal(tui.getState().activeNav, 5);
+        assert.equal(tui.getState().composerBuffer, draft, "hidden draft must not be consumed on Settings Enter");
+
+        // Render Settings and click a toggle_setting hitbox via handleHit
+        tui.renderFrame(100, 30);
+        const settingHit = tui.getHitboxes().find((h) => h.action === "toggle_setting");
+        assert.ok(settingHit, "Settings view should register a toggle_setting hitbox");
+        const beforeClick = { ...tui.getState().settings };
+        const clickCol = settingHit.startCol + (draft === "/help" ? 1 : 0);
+        tui.handleHit(settingHit.row, clickCol);
+        // Allow async executeHitAction microtask to settle
+        await new Promise((r) => setTimeout(r, 10));
+        const afterClick = tui.getState().settings;
+        const key = settingHit.payload.key;
+        assert.notEqual(afterClick[key], beforeClick[key], `Clicking toggle_setting must not be swallowed for draft="${draft}"`);
+        assert.equal(tui.getState().composerBuffer, draft, "hidden draft must stay intact after Settings click");
+      }
+    });
+
+    it("closes rightSidebarOpen and exits zenMode on Escape without clearing hidden draft on non-composer views", async () => {
+      tui.setState({
+        activeNav: 5,
+        composerBuffer: "/help",
+        rightSidebarOpen: true,
+        zenMode: true,
+        peerFilterActive: false
+      });
+
+      const esc1 = await tui.handleKey("", { name: "escape" });
+      assert.equal(esc1.action, "close_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, false);
+      assert.equal(tui.getState().composerBuffer, "/help");
+
+      const esc2 = await tui.handleKey("", { name: "escape" });
+      assert.equal(esc2.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().composerBuffer, "/help");
+
+      // Further Escape does not wipe hidden draft
+      const esc3 = await tui.handleKey("", { name: "escape" });
+      assert.notEqual(esc3.action, "clear_prompt");
+      assert.equal(tui.getState().composerBuffer, "/help");
+    });
+
+    it("scrolls Peers and Activity via Up/Down and mouse wheel without slash-menu hijacking", async () => {
+      // Peers Up/Down + wheel with slash draft (enough peers to exceed viewport height)
+      const manyPeers = Array.from({ length: 30 }, (_, i) => `peer-${String(i).padStart(2, "0")}`);
+      tui.setState({
+        activeNav: 3,
+        agentList: manyPeers,
+        agentIdx: 0,
+        selectedAgent: manyPeers[0],
+        scrollOffset: 0,
+        composerBuffer: "/help",
+        slashSelectedIndex: 0,
+        peerFilterActive: false
+      });
+
+      const peerDown = await tui.handleKey("", { name: "down" });
+      assert.equal(peerDown.action, "peer_move");
+      assert.equal(tui.getState().selectedAgent, manyPeers[1]);
+
+      await tui.handleMouseWheel(65); // Wheel down on list view increases scrollOffset
+      assert.equal(tui.getState().scrollOffset, 3);
+      assert.equal(tui.getState().slashSelectedIndex, 0, "Wheel must not hijack slashSelectedIndex on Peers");
+
+      // Activity Up/Down + wheel with slash draft (enough entries to scroll)
+      const manyLogs = Array.from({ length: 40 }, (_, i) => `Event ${i + 1}`);
+      tui.setState({
+        activeNav: 7,
+        activityLog: manyLogs,
+        scrollOffset: 0,
+        composerBuffer: "/help",
+        slashSelectedIndex: 0
+      });
+
+      const actDown = await tui.handleKey("", { name: "down" });
+      assert.equal(actDown.action, "scroll");
+      assert.equal(tui.getState().scrollOffset, 1);
+
+      await tui.handleMouseWheel(65); // Wheel down
+      assert.equal(tui.getState().scrollOffset, 4);
+      assert.equal(tui.getState().slashSelectedIndex, 0, "Wheel must not hijack slashSelectedIndex on Activity");
+      assert.equal(tui.getState().composerBuffer, "/help");
+    });
+
+    it("guards @/# Tab autocomplete on non-composer views and restores slash menu upon returning to Home", async () => {
+      tui.setState({
+        activeNav: 5,
+        composerFocused: true, // simulate stale focus state
+        composerBuffer: "@alpha",
+        agentList: ["alpha", "beta"]
+      });
+
+      const tabRes = await tui.handleKey("\t", { name: "tab" });
+      assert.notEqual(tabRes.action, "autocomplete_peer", "Tab must not mutate hidden @ draft on non-composer view");
+      assert.equal(tui.getState().composerBuffer, "@alpha");
+
+      // Return to Home with a slash draft -> preserved and slash menu automatically reopens
+      tui.setState({ activeNav: 5, composerBuffer: "/he" });
+      assert.equal(tui.getState().slashMenuOpen, false);
+
+      tui.switchSubTab(0); // Back to Home (activeNav = 0)
+      assert.equal(tui.getState().activeNav, 0);
+      assert.equal(tui.getState().composerBuffer, "/he");
+      assert.equal(tui.getState().slashMenuOpen, true, "Slash menu should reopen automatically on return to composer view");
+      assert.equal(tui.isTextOrComposerActive(), true);
+    });
+  });
 });
