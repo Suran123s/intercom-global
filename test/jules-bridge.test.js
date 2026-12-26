@@ -9,6 +9,7 @@ const {
   checkJulesEnvironment,
   newSession,
   listSessions,
+  normalizeSessionStatus,
   parseSessionListOutput,
   listRepos,
   pullSession,
@@ -485,4 +486,106 @@ test('listRepos, pullSession, teleportSession, and validateSessionId cover dry-r
 
   process.env.FAKE_JULES_MODE = 'teleport-fail';
   await assert.rejects(() => teleportSession('s_live_98765'));
+});
+
+test('normalizeSessionStatus and parseSessionListOutput enforce column-aware exact status token matching', () => {
+  // Exact token normalization
+  assert.strictEqual(normalizeSessionStatus('COMPLETED'), 'COMPLETED');
+  assert.strictEqual(normalizeSessionStatus('done'), 'COMPLETED');
+  assert.strictEqual(normalizeSessionStatus('  running  '), 'EXECUTING');
+  assert.strictEqual(normalizeSessionStatus('IN_PROGRESS'), 'EXECUTING');
+  assert.strictEqual(normalizeSessionStatus('PLANNING'), 'PLANNING');
+  assert.strictEqual(normalizeSessionStatus('TESTING'), 'TESTING');
+  assert.strictEqual(normalizeSessionStatus('QUEUED'), 'QUEUED');
+  assert.strictEqual(normalizeSessionStatus('ERROR'), 'FAILED');
+  assert.strictEqual(normalizeSessionStatus('CANCELED'), 'CANCELLED');
+  assert.strictEqual(normalizeSessionStatus('COMPLETED_SOON'), 'UNKNOWN');
+  assert.strictEqual(normalizeSessionStatus('owner/done-repo'), 'UNKNOWN');
+  assert.strictEqual(normalizeSessionStatus('Fix completed bug'), 'UNKNOWN');
+  assert.strictEqual(normalizeSessionStatus('toString'), 'UNKNOWN');
+  assert.strictEqual(normalizeSessionStatus(null), 'UNKNOWN');
+
+  // Headered multi-space table with conflicting status words in repo and title
+  const headeredMultiSpace = parseSessionListOutput([
+    'ID               REPO                     STATUS      TITLE',
+    '--------------------------------------------------------------------------',
+    's_active_1       owner/done-service       RUNNING     Fix completed cache bug',
+    's_active_2       owner/cancelled-jobs     PLANNING    Handle failed retries',
+    's_active_3       owner/error-tracker      TESTING     Verify done callback',
+    's_failed_4       owner/running-worker     FAILED      Keep running worker alive',
+    's_cancel_5       owner/executing-app      CANCELLED   Stop queued pipeline',
+    's_unknown_6      owner/done-repo          FUTURE_ST   Already completed locally'
+  ].join('\n'));
+
+  assert.deepStrictEqual(
+    Object.fromEntries(headeredMultiSpace.map((s) => [s.id, s.status])),
+    {
+      s_active_1: 'EXECUTING',
+      s_active_2: 'PLANNING',
+      s_active_3: 'TESTING',
+      s_failed_4: 'FAILED',
+      s_cancel_5: 'CANCELLED',
+      s_unknown_6: 'UNKNOWN'
+    }
+  );
+
+  // Headered pipe-delimited table using STATE header and outer pipes
+  const headeredPipe = parseSessionListOutput([
+    '| ID | REPO | STATE | TITLE |',
+    '|---|---|---|---|',
+    '| s_pipe_1 | owner/done-app | IN_PROGRESS | Mark job completed |',
+    '| s_pipe_2 | owner/repo | FAILED | Keep running tests |',
+    '| s_pipe_3 | owner/repo | NEW_STATUS | Done |'
+  ].join('\n'));
+
+  assert.deepStrictEqual(
+    Object.fromEntries(headeredPipe.map((s) => [s.id, s.status])),
+    {
+      s_pipe_1: 'EXECUTING',
+      s_pipe_2: 'FAILED',
+      s_pipe_3: 'UNKNOWN'
+    }
+  );
+
+  // Headered tab-delimited table
+  const headeredTab = parseSessionListOutput([
+    'ID\tREPO\tSTATUS\tTITLE',
+    's_tab_1\towner/cancelled\tQUEUED\tFix failed completed build'
+  ].join('\n'));
+  assert.strictEqual(headeredTab.length, 1);
+  assert.strictEqual(headeredTab[0].status, 'QUEUED');
+
+  // Headerless multi-space and pipe rows
+  const headerlessDelimited = parseSessionListOutput([
+    's_hl_1   owner/done-repo   RUNNING   Fix completed cache',
+    's_hl_2 | owner/failed-repo | PLANNING | Cancelled old job',
+    's_hl_3   owner/repo   FUTURE_STATE   Fix done and completed bugs'
+  ].join('\n'));
+  assert.deepStrictEqual(
+    Object.fromEntries(headerlessDelimited.map((s) => [s.id, s.status])),
+    {
+      s_hl_1: 'EXECUTING',
+      s_hl_2: 'PLANNING',
+      s_hl_3: 'UNKNOWN'
+    }
+  );
+
+  // Headerless single-space rows: check only token after ID or after repo token containing '/'
+  const headerlessSingleSpace = parseSessionListOutput([
+    's_ss_1 EXECUTING owner/done-repo Fix completed and cancelled jobs',
+    's_ss_2 owner/done-repo RUNNING Fix completed parser',
+    's_ss_3 FAILED owner/repo Keep running worker',
+    's_ss_4 FUTURE_STATE owner/repo Fix done bug',
+    's_ss_5 owner/done-repo FUTURE_STATE Fix completed bug'
+  ].join('\n'));
+  assert.deepStrictEqual(
+    Object.fromEntries(headerlessSingleSpace.map((s) => [s.id, s.status])),
+    {
+      s_ss_1: 'EXECUTING',
+      s_ss_2: 'EXECUTING',
+      s_ss_3: 'FAILED',
+      s_ss_4: 'UNKNOWN',
+      s_ss_5: 'UNKNOWN'
+    }
+  );
 });

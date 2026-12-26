@@ -353,20 +353,87 @@ async function listSessions(options = {}) {
   });
 }
 
+const SESSION_STATUS_MAP = Object.freeze({
+  COMPLETED: 'COMPLETED',
+  DONE: 'COMPLETED',
+  PLANNING: 'PLANNING',
+  EXECUTING: 'EXECUTING',
+  RUNNING: 'EXECUTING',
+  IN_PROGRESS: 'EXECUTING',
+  TESTING: 'TESTING',
+  QUEUED: 'QUEUED',
+  FAILED: 'FAILED',
+  ERROR: 'FAILED',
+  CANCELLED: 'CANCELLED',
+  CANCELED: 'CANCELLED'
+});
+
+/**
+ * Normalizes an exact uppercase status token into a canonical Jules session status.
+ * Returns 'UNKNOWN' for any token that does not exactly match a known status word.
+ * @param {string} token
+ * @returns {string}
+ */
+function normalizeSessionStatus(token) {
+  if (typeof token !== 'string') return 'UNKNOWN';
+  const normalized = token.trim().toUpperCase();
+  if (!normalized) return 'UNKNOWN';
+  return Object.prototype.hasOwnProperty.call(SESSION_STATUS_MAP, normalized)
+    ? SESSION_STATUS_MAP[normalized]
+    : 'UNKNOWN';
+}
+
+function detectRowDelimiter(line) {
+  if (line.includes('|')) return 'pipe';
+  if (line.includes('\t')) return 'tab';
+  if (/\s{2,}/.test(line)) return 'multispace';
+  return null;
+}
+
+function splitRowByDelimiter(line, delimiterType) {
+  if (delimiterType === 'pipe') {
+    const trimmed = line.replace(/^\|/, '').replace(/\|$/, '');
+    return trimmed.split('|').map((c) => c.trim());
+  }
+  if (delimiterType === 'tab') {
+    return line.split(/\t+/).map((c) => c.trim());
+  }
+  if (delimiterType === 'multispace') {
+    return line.split(/\s{2,}/).map((c) => c.trim());
+  }
+  return null;
+}
+
 /**
  * Parses stdout from `jules remote list --session` into structured objects
  * Handles tabular format or lines with session IDs
  * @param {string} rawOutput
- * @returns {Array<{ id: string, repo: string, status: string, title: string }>}
+ * @returns {Array<{ id: string, repo: string, status: string, raw: string }>}
  */
 function parseSessionListOutput(rawOutput) {
   if (!rawOutput || typeof rawOutput !== 'string') return [];
 
   const lines = rawOutput.split('\n').map(l => l.trim()).filter(Boolean);
   const sessions = [];
+  let headerDelimiter = null;
+  let statusColIndex = -1;
 
   for (const line of lines) {
-    if (line.startsWith('ID') || line.startsWith('---') || line.startsWith('===')) {
+    const normalizedHeaderStart = line.replace(/^\|/, '').trim();
+    if (/^ID(?:\b|\s|\||$)/i.test(normalizedHeaderStart)) {
+      const detected = detectRowDelimiter(line);
+      if (detected) {
+        const cols = splitRowByDelimiter(line, detected).map((c) => c.toUpperCase());
+        const idx = cols.findIndex((c) => c === 'STATUS' || c === 'STATE');
+        if (idx !== -1) {
+          headerDelimiter = detected;
+          statusColIndex = idx;
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith('---') || line.startsWith('===')) {
       continue;
     }
 
@@ -375,15 +442,39 @@ function parseSessionListOutput(rawOutput) {
     if (idMatch) {
       const id = idMatch[1];
       let status = 'UNKNOWN';
-      const upper = line.toUpperCase();
 
-      if (upper.includes('COMPLETED') || upper.includes('DONE')) status = 'COMPLETED';
-      else if (upper.includes('PLANNING')) status = 'PLANNING';
-      else if (upper.includes('EXECUTING') || upper.includes('RUNNING') || upper.includes('IN_PROGRESS')) status = 'EXECUTING';
-      else if (upper.includes('TESTING')) status = 'TESTING';
-      else if (upper.includes('QUEUED')) status = 'QUEUED';
-      else if (upper.includes('FAILED') || upper.includes('ERROR')) status = 'FAILED';
-      else if (upper.includes('CANCELLED') || upper.includes('CANCELED')) status = 'CANCELLED';
+      if (statusColIndex !== -1 && headerDelimiter) {
+        const cols = splitRowByDelimiter(line, headerDelimiter);
+        if (cols && statusColIndex < cols.length) {
+          status = normalizeSessionStatus(cols[statusColIndex]);
+        }
+      } else {
+        const rowDelimiter = detectRowDelimiter(line);
+        if (rowDelimiter) {
+          const cols = splitRowByDelimiter(line, rowDelimiter);
+          for (const col of cols) {
+            if (!col || col === id || /(s_[a-zA-Z0-9_\-]+)/.test(col)) continue;
+            if (/\s/.test(col)) continue;
+            const candidate = normalizeSessionStatus(col);
+            if (candidate !== 'UNKNOWN') {
+              status = candidate;
+              break;
+            }
+          }
+        } else {
+          const tokens = line.split(/\s+/);
+          const idIdx = tokens.findIndex((t) => t === id || t.includes(id));
+          if (idIdx !== -1 && idIdx + 1 < tokens.length) {
+            const firstAfterId = tokens[idIdx + 1];
+            const directStatus = normalizeSessionStatus(firstAfterId);
+            if (directStatus !== 'UNKNOWN') {
+              status = directStatus;
+            } else if (firstAfterId.includes('/') && idIdx + 2 < tokens.length) {
+              status = normalizeSessionStatus(tokens[idIdx + 2]);
+            }
+          }
+        }
+      }
 
       sessions.push({
         id,
@@ -478,6 +569,7 @@ module.exports = {
   checkJulesEnvironment,
   newSession,
   listSessions,
+  normalizeSessionStatus,
   parseSessionListOutput,
   listRepos,
   pullSession,
