@@ -3,10 +3,11 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { getPort, getMeshDir } = require('../config');
-const { MessageEnvelope } = require('./message');
+const { MessageEnvelope, UUID_REGEX } = require('./message');
 const {
   writeMessage,
   readInboxAsync,
+  isEnvelopeRead,
   listActiveMailboxes,
   compactMailboxes,
   validateAgentName,
@@ -435,85 +436,129 @@ class IntercomDaemon {
       throw err;
     }
 
-    let envelope;
-    if (body.id && body.timestamp && body.sender && body.recipient) {
-      try {
-        envelope = MessageEnvelope.fromJSON(body);
-      } catch (err) {
-        if (err && !Number.isInteger(err.statusCode)) err.statusCode = 400;
-        throw err;
-      }
-    } else {
-      const sender = body.sender || body.from;
-      const recipient = body.recipient || body.to;
-      const hasPayload = body.payload !== undefined && body.payload !== null && (
-        typeof body.payload === 'object' ||
-        (typeof body.payload === 'string' && body.payload.length > 0)
-      );
-      const hasMessage = typeof body.message === 'string'
-        ? body.message.length > 0
-        : (body.message !== undefined && body.message !== null && body.message !== '');
-      const hasBody = typeof body.body === 'string'
-        ? body.body.length > 0
-        : (body.body !== undefined && body.body !== null && body.body !== '');
+    const sender = body.sender || body.from;
+    const recipient = body.recipient || body.to;
+    const hasPayload = body.payload !== undefined && body.payload !== null && (
+      typeof body.payload === 'object' ||
+      (typeof body.payload === 'string' && body.payload.length > 0)
+    );
+    const hasMessage = typeof body.message === 'string'
+      ? body.message.length > 0
+      : (body.message !== undefined && body.message !== null && body.message !== '');
+    const hasBody = typeof body.body === 'string'
+      ? body.body.length > 0
+      : (body.body !== undefined && body.body !== null && body.body !== '');
 
-      if (!sender || !recipient || !(hasPayload || hasMessage || hasBody)) {
-        const err = new Error('Missing required fields: sender (or from), recipient (or to), and message content (payload, message, or body)');
-        err.statusCode = 400;
-        throw err;
-      }
+    if (!sender || !recipient || !(hasPayload || hasMessage || hasBody)) {
+      const err = new Error('Missing required fields: sender (or from), recipient (or to), and message content (payload, message, or body)');
+      err.statusCode = 400;
+      throw err;
+    }
 
-      if (body.ttl !== undefined && (!Number.isInteger(body.ttl) || body.ttl <= 0)) {
-        const err = new Error('Field "ttl" must be a positive integer representing milliseconds');
-        err.statusCode = 400;
-        throw err;
-      }
-      if (body.ttlMs !== undefined && (!Number.isInteger(body.ttlMs) || body.ttlMs <= 0)) {
-        const err = new Error('Field "ttlMs" must be a positive integer representing milliseconds');
-        err.statusCode = 400;
-        throw err;
-      }
-      if (body.metadata !== undefined && (typeof body.metadata !== 'object' || body.metadata === null || Array.isArray(body.metadata))) {
-        const err = new Error('Field "metadata" must be an object if provided');
-        err.statusCode = 400;
-        throw err;
-      }
+    if (body.id !== undefined && (typeof body.id !== 'string' || !UUID_REGEX.test(body.id))) {
+      const err = new Error('Field "id" must be a valid UUID string if provided');
+      err.statusCode = 400;
+      throw err;
+    }
 
-      const createOptions = {
-        sender,
-        recipient,
-        type: body.type || 'task_dispatch',
-        priority: body.priority || 'NORMAL',
-        correlationId: body.correlationId || body.correlation_id,
-        parentId: body.parentId || body.parent_id
-      };
-      if (body.payload !== undefined && body.payload !== null) {
-        createOptions.payload = body.payload;
-      }
-      if (!Array.isArray(body.payload)) {
-        if (body.message !== undefined) createOptions.message = body.message;
-        if (body.body !== undefined) createOptions.body = body.body;
-      }
-      if (body.ttl !== undefined) createOptions.ttl = body.ttl;
-      if (body.ttlMs !== undefined) createOptions.ttlMs = body.ttlMs;
-      if (body.expiresAt !== undefined) createOptions.expiresAt = body.expiresAt;
-      if (body.metadata !== undefined) createOptions.metadata = body.metadata;
+    if (body.read !== undefined && body.read !== false) {
+      const err = new Error('Field "read" cannot be set to a forged value on send');
+      err.statusCode = 400;
+      throw err;
+    }
 
-      try {
-        envelope = MessageEnvelope.create(createOptions);
-      } catch (err) {
-        if (err && !Number.isInteger(err.statusCode)) err.statusCode = 400;
+    const forgedFields = ['readAt', 'status', 'statusUpdatedAt', 'result', 'deadLetterReason'];
+    for (const field of forgedFields) {
+      if (body[field] !== undefined) {
+        const err = new Error(`Field "${field}" is server-managed and cannot be supplied on send`);
+        err.statusCode = 400;
         throw err;
       }
     }
 
-    const recipient = envelope.recipient;
+    if (body.ttl !== undefined && (!Number.isInteger(body.ttl) || body.ttl <= 0)) {
+      const err = new Error('Field "ttl" must be a positive integer representing milliseconds');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (body.ttlMs !== undefined && (!Number.isInteger(body.ttlMs) || body.ttlMs <= 0)) {
+      const err = new Error('Field "ttlMs" must be a positive integer representing milliseconds');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (body.metadata !== undefined && (typeof body.metadata !== 'object' || body.metadata === null || Array.isArray(body.metadata))) {
+      const err = new Error('Field "metadata" must be an object if provided');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (body.metadata && body.metadata.read !== undefined && body.metadata.read !== false) {
+      const err = new Error('Field "metadata.read" cannot be set to a forged value on send');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let validatedExpiresAt;
+    if (body.ttl === undefined && body.ttlMs === undefined && body.expiresAt !== undefined) {
+      let parsedExpiresAt = NaN;
+      if (typeof body.expiresAt === 'number') {
+        parsedExpiresAt = body.expiresAt;
+      } else if (typeof body.expiresAt === 'string') {
+        parsedExpiresAt = Date.parse(body.expiresAt);
+      }
+      if (!Number.isFinite(parsedExpiresAt) || parsedExpiresAt <= Date.now()) {
+        const err = new Error('Field "expiresAt" must be a finite future timestamp');
+        err.statusCode = 400;
+        throw err;
+      }
+      validatedExpiresAt = Math.trunc(parsedExpiresAt);
+    }
+
+    const createOptions = {
+      sender,
+      recipient,
+      type: body.type || 'task_dispatch',
+      priority: body.priority || 'NORMAL',
+      correlationId: body.correlationId || body.correlation_id,
+      parentId: body.parentId || body.parent_id
+    };
+    if (body.id !== undefined) {
+      createOptions.id = body.id;
+    }
+    if (body.payload !== undefined && body.payload !== null) {
+      createOptions.payload = body.payload;
+    }
+    if (!Array.isArray(body.payload)) {
+      if (body.message !== undefined) createOptions.message = body.message;
+      if (body.body !== undefined) createOptions.body = body.body;
+    }
+    if (body.ttl !== undefined) createOptions.ttl = body.ttl;
+    if (body.ttlMs !== undefined) createOptions.ttlMs = body.ttlMs;
+    if (validatedExpiresAt !== undefined) createOptions.expiresAt = validatedExpiresAt;
+    if (body.metadata !== undefined) {
+      const sanitizedMetadata = { ...body.metadata };
+      if (sanitizedMetadata.read === false) {
+        delete sanitizedMetadata.read;
+      }
+      if (Object.keys(sanitizedMetadata).length > 0 || !Object.prototype.hasOwnProperty.call(body.metadata, 'read')) {
+        createOptions.metadata = sanitizedMetadata;
+      }
+    }
+
+    let envelope;
+    try {
+      envelope = MessageEnvelope.create(createOptions);
+    } catch (err) {
+      if (err && !Number.isInteger(err.statusCode)) err.statusCode = 400;
+      throw err;
+    }
+
+    const resolvedRecipient = envelope.recipient;
 
     // Persist durably to the discrete file-mesh BEFORE Fast-Path SSE fanout
     let writeResult;
     try {
       const writeFn = this._writeMessage ? this._writeMessage.bind(this) : writeMessage;
-      writeResult = await writeFn(recipient, envelope);
+      writeResult = await writeFn(resolvedRecipient, envelope, { noOverwrite: true });
     } catch (err) {
       if (err && err.name !== 'SecurityError' && !Number.isInteger(err.statusCode)) {
         err.statusCode = 500;
@@ -522,12 +567,12 @@ class IntercomDaemon {
     }
 
     // Fast-Path: In-memory live delivery only after durable persistence succeeds
-    const clientSet = this.sseClients.get(recipient);
+    const clientSet = this.sseClients.get(resolvedRecipient);
     const ssePacket = `event: message\ndata: ${JSON.stringify(envelope.toJSON())}\n\n`;
     let deliveredCount = 0;
     if (clientSet && clientSet.size > 0) {
       for (const clientRes of Array.from(clientSet)) {
-        if (this._writeSsePacket(recipient, clientRes, ssePacket)) {
+        if (this._writeSsePacket(resolvedRecipient, clientRes, ssePacket)) {
           deliveredCount++;
         }
       }
@@ -538,7 +583,7 @@ class IntercomDaemon {
 
     if (deliveredCount > 0) {
       metrics.recordFastQueueDelivery('fast-path-sse');
-      metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_fast_path', latencyMs, 'fast_path_sse');
+      metrics.recordMessageDelivered(envelope.type, resolvedRecipient, 'delivered_fast_path', latencyMs, 'fast_path_sse');
       return {
         status: 'DELIVERED_FAST_PATH',
         messageId: envelope.id,
@@ -548,7 +593,7 @@ class IntercomDaemon {
       };
     }
 
-    metrics.recordMessageDelivered(envelope.type, recipient, 'delivered_safe_path', latencyMs, 'safe_path_disk');
+    metrics.recordMessageDelivered(envelope.type, resolvedRecipient, 'delivered_safe_path', latencyMs, 'safe_path_disk');
     return {
       status: 'DELIVERED_SAFE_PATH',
       messageId: envelope.id,
@@ -687,11 +732,12 @@ class IntercomDaemon {
       return;
     }
 
-    // Drain bounded pending discrete inbox messages
+    // Drain bounded pending discrete inbox messages (unread only)
     try {
-      const pending = await readInboxAsync(agentName, { limit: this.maxSseBacklog });
+      const pending = await readInboxAsync(agentName, { limit: this.maxSseBacklog, unreadOnly: true });
       for (const env of pending) {
         if (cleaned) break;
+        if (isEnvelopeRead(env)) continue;
         const ok = this._writeSsePacket(
           agentName,
           res,
