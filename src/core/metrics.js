@@ -34,7 +34,7 @@ const VALID_A2A_STATUSES = new Set(['SUBMITTED', 'WORKING', 'COMPLETED', 'FAILED
 const VALID_LOCK_MODES = new Set(['async', 'sync']);
 const VALID_FAST_QUEUE_FALLBACK_REASONS = new Set(['worker_error', 'unregistered_agent', 'unregister_flush']);
 const VALID_FAST_QUEUE_ERROR_SOURCES = new Set(['worker_handler', 'subscriber_handler', 'unregister_flush']);
-const VALID_DLQ_IO_OPERATIONS = new Set(['move_to_poison', 'claim_write', 'unlink', 'reschedule_write', 'poll_tick']);
+const VALID_DLQ_IO_OPERATIONS = new Set(['move_to_poison', 'claim_write', 'unlink', 'reschedule_write', 'poll_tick', 'read_parse']);
 const VALID_BACKGROUND_SUBSYSTEMS = new Set(['compaction', 'sse_backlog', 'a2a_ack_sync']);
 const VALID_WAKE_CHANNELS = new Set([
   'pi-intercom-ipc',
@@ -73,6 +73,9 @@ const VALID_INTERRUPT_TIERS = new Set([
 const VALID_INTERRUPT_STATUSES = new Set(['attempted', 'succeeded', 'failed', 'timeout']);
 const VALID_CONTROLLER_CONFIG_SOURCES = new Set(['agents_config']);
 const VALID_CONTROLLER_CONFIG_REASONS = new Set(['parse_error', 'unsafe_file', 'invalid_schema', 'read_error']);
+const VALID_MESSAGE_TYPES = new Set(['task_dispatch', 'task_response', 'interrupt', 'heartbeat', 'ack']);
+const VALID_MESSAGE_PRIORITIES = new Set(['LOW', 'NORMAL', 'HIGH', 'CRITICAL']);
+const VALID_DELIVERY_STATUSES = new Set(['delivered', 'delivered_fast_path', 'delivered_safe_path', 'dlq_retried']);
 
 function sanitizeErrorMessage(rawMessage) {
   let str = String(rawMessage || 'Unknown error')
@@ -171,6 +174,8 @@ class MetricsRegistry {
     // Short TTL cache for async filesystem gauge scans (protects against scrape storms)
     this.gaugeCacheTtlMs = DEFAULT_GAUGE_CACHE_TTL_MS;
     this._gaugeCache = new Map(); // cacheKey -> { expiresAt, data }
+    this._gaugeScanGeneration = new Map(); // cacheKey -> monotonic scan generation
+    this._gaugeCacheGeneration = new Map(); // cacheKey -> latest committed generation
     this._inFlightGaugeScans = new Map(); // cacheKey -> Promise
   }
 
@@ -315,13 +320,18 @@ class MetricsRegistry {
   }
 
   /**
-   * Records a sent message event.
+   * Records a sent message event with bounded label cardinality.
    */
   recordMessageSent(type = 'task_dispatch', priority = 'NORMAL', recipient = 'unknown') {
-    this.increment('intercom_messages_total', {
-      status: 'sent',
-      type: String(type || 'task_dispatch').slice(0, 48),
-      priority: String(priority || 'NORMAL').toUpperCase().slice(0, 16)
+    const rawType = String(type || 'task_dispatch');
+    const cleanType = VALID_MESSAGE_TYPES.has(rawType) ? rawType : 'other';
+    const rawPriority = String(priority || 'NORMAL').toUpperCase();
+    const cleanPriority = VALID_MESSAGE_PRIORITIES.has(rawPriority) ? rawPriority : 'OTHER';
+    const boundedRecipient = this._boundRecipientLabel(recipient);
+    this.increment('intercom_messages_sent_total', {
+      priority: cleanPriority,
+      recipient: boundedRecipient,
+      type: cleanType
     });
   }
 
@@ -335,11 +345,15 @@ class MetricsRegistry {
     latencyMs = 0,
     transport = 'atomic_discrete'
   ) {
+    const rawType = String(type || 'task_dispatch');
+    const cleanType = VALID_MESSAGE_TYPES.has(rawType) ? rawType : 'other';
+    const rawStatus = String(status || 'delivered');
+    const cleanStatus = VALID_DELIVERY_STATUSES.has(rawStatus) ? rawStatus : 'other';
     const boundedRecipient = this._boundRecipientLabel(recipient);
     this.increment('intercom_messages_total', {
-      status: String(status || 'delivered').slice(0, 32),
+      status: cleanStatus,
       recipient: boundedRecipient,
-      type: String(type || 'task_dispatch').slice(0, 48)
+      type: cleanType
     });
     if (latencyMs > 0) {
       const cleanTransport = transport
@@ -637,6 +651,9 @@ class MetricsRegistry {
    */
   invalidateGaugeCache() {
     this._gaugeCache.clear();
+    for (const [k, gen] of this._gaugeScanGeneration.entries()) {
+      this._gaugeCacheGeneration.set(k, Math.max(this._gaugeCacheGeneration.get(k) || 0, gen));
+    }
   }
 
   /**
@@ -657,11 +674,17 @@ class MetricsRegistry {
       if (cached && Date.now() < cached.expiresAt) {
         return cached.data;
       }
-      const inFlight = this._inFlightGaugeScans.get(cacheKey);
-      if (inFlight) {
-        return inFlight;
-      }
     }
+
+    const inFlightKey = forceRefresh ? `${cacheKey}:force` : cacheKey;
+    const inFlight = this._inFlightGaugeScans.get(inFlightKey)
+      || (!forceRefresh ? this._inFlightGaugeScans.get(`${cacheKey}:force`) : null);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const scanGen = (this._gaugeScanGeneration.get(cacheKey) || 0) + 1;
+    this._gaugeScanGeneration.set(cacheKey, scanGen);
 
     const scanPromise = (async () => {
       let activeMailboxes = 0;
@@ -723,7 +746,8 @@ class MetricsRegistry {
         activeLocks
       };
 
-      if (ttlMs > 0) {
+      if (ttlMs > 0 && scanGen > (this._gaugeCacheGeneration.get(cacheKey) || 0)) {
+        this._gaugeCacheGeneration.set(cacheKey, scanGen);
         this._gaugeCache.set(cacheKey, {
           expiresAt: Date.now() + ttlMs,
           data: result
@@ -733,15 +757,13 @@ class MetricsRegistry {
       return result;
     })();
 
-    if (!forceRefresh && ttlMs > 0) {
-      this._inFlightGaugeScans.set(cacheKey, scanPromise);
-    }
+    this._inFlightGaugeScans.set(inFlightKey, scanPromise);
 
     try {
       return await scanPromise;
     } finally {
-      if (this._inFlightGaugeScans.get(cacheKey) === scanPromise) {
-        this._inFlightGaugeScans.delete(cacheKey);
+      if (this._inFlightGaugeScans.get(inFlightKey) === scanPromise) {
+        this._inFlightGaugeScans.delete(inFlightKey);
       }
     }
   }
@@ -874,13 +896,12 @@ class MetricsRegistry {
     lines.push('# HELP intercom_messages_total Total count of messages dispatched across mesh');
     lines.push('# TYPE intercom_messages_total counter');
     const msgCounters = Array.from(this.counters.values()).filter((c) => c.name === 'intercom_messages_total');
-    if (msgCounters.length === 0) {
-      lines.push('intercom_messages_total{status="delivered"} 0');
-    } else {
-      for (const c of msgCounters) {
-        lines.push(`intercom_messages_total${this.formatLabels(c.labels)} ${c.value}`);
-      }
+    for (const c of msgCounters) {
+      lines.push(`intercom_messages_total${this.formatLabels(c.labels)} ${c.value}`);
     }
+
+    // 1b. intercom_messages_sent_total (when recorded)
+    this._appendCounterBlock(lines, 'intercom_messages_sent_total', 'Total count of messages written to mesh storage');
 
     // 2. intercom_delivery_latency_ms
     lines.push('# HELP intercom_delivery_latency_ms Message delivery latency in milliseconds');
@@ -1204,12 +1225,42 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
       return;
     }
 
-    if (req.url === '/metrics' || req.url === '/') {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      res.writeHead(400, getSecurityHeaders({ 'Content-Type': 'application/json' }));
+      res.end(JSON.stringify({ error: 'Bad Request' }));
+      return;
+    }
+
+    if (parsedUrl.pathname === '/metrics' || parsedUrl.pathname === '/') {
       try {
+        const format = (parsedUrl.searchParams.get('format') || '').toLowerCase();
+        if (format === 'json') {
+          const refreshParam = (parsedUrl.searchParams.get('refresh') || '').toLowerCase();
+          const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+          const snapshot = await metrics.getJsonSnapshotAsync(forceRefresh ? { forceRefresh: true } : {});
+          res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'application/json; charset=utf-8' }));
+          res.end(JSON.stringify({
+            daemonRunning: true,
+            source: 'daemon',
+            ...snapshot
+          }));
+          return;
+        }
         const payload = await metrics.formatPrometheusAsync();
         res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
         res.end(payload);
-      } catch {
+      } catch (err) {
+        logStructuredError({
+          event: 'metrics_server_render_error',
+          subsystem: 'metrics_server',
+          method: req.method,
+          route: parsedUrl.pathname,
+          statusCode: 500,
+          err
+        });
         res.writeHead(500, getSecurityHeaders({ 'Content-Type': 'application/json' }));
         res.end(JSON.stringify({ error: 'Internal server error' }));
       }

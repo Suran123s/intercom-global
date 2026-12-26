@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
-const { metrics } = require('./metrics');
+const { metrics, logStructuredError } = require('./metrics');
 const {
   retryNtfsOperation,
   withLock,
@@ -245,6 +245,54 @@ class DlqRetryDaemon {
             item = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.dlqDir }));
           } catch (err) {
             if (err instanceof SecurityError) throw err;
+            if (err && err.code === 'ENOENT') continue;
+            try { metrics.recordDlqIoError('read_parse'); } catch {}
+            logStructuredError({
+              event: 'dlq_read_parse_error',
+              subsystem: 'dlq_retry',
+              err
+            });
+            if (err instanceof SyntaxError) {
+              try {
+                await this._moveToPoison(filePath, file);
+                this.stats.poisoned++;
+                try { metrics.recordDlqPoisoned('CORRUPT_JSON'); } catch {}
+              } catch (moveErr) {
+                if (moveErr instanceof SecurityError) throw moveErr;
+                try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+                logStructuredError({
+                  event: 'dlq_move_to_poison_error',
+                  subsystem: 'dlq_retry',
+                  err: moveErr,
+                  message: `Failed to quarantine corrupt DLQ file ${file}`
+                });
+              }
+            }
+            continue;
+          }
+
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            try { metrics.recordDlqIoError('read_parse'); } catch {}
+            logStructuredError({
+              event: 'dlq_read_parse_error',
+              subsystem: 'dlq_retry',
+              errorName: 'TypeError',
+              message: `Corrupt DLQ payload in ${file}: expected JSON object`
+            });
+            try {
+              await this._moveToPoison(filePath, file);
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned('CORRUPT_JSON'); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to quarantine corrupt DLQ file ${file}`
+              });
+            }
             continue;
           }
 
@@ -260,11 +308,18 @@ class DlqRetryDaemon {
           if (!transient) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned(errorReason || 'FATAL_ERROR'); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
               try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to move fatal DLQ file ${file} to poison`
+              });
             }
-            this.stats.poisoned++;
-            try { metrics.recordDlqPoisoned(errorReason || 'FATAL_ERROR'); } catch {}
             continue;
           }
 
@@ -278,11 +333,18 @@ class DlqRetryDaemon {
           if (retryCount >= this.maxRetries) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned('MAX_RETRIES_EXCEEDED'); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
               try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to move exhausted DLQ file ${file} to poison`
+              });
             }
-            this.stats.poisoned++;
-            try { metrics.recordDlqPoisoned('MAX_RETRIES_EXCEEDED'); } catch {}
             continue;
           }
 
@@ -426,11 +488,18 @@ class DlqRetryDaemon {
                 fsync: true
               });
               await this._moveToPoison(filePath, file);
-            } catch {
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned(deliveryError || errMsg); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
               try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to move fatally retried DLQ file ${file} to poison`
+              });
             }
-            this.stats.poisoned++;
-            try { metrics.recordDlqPoisoned(deliveryError || errMsg); } catch {}
           } else {
             const delay = this.calculateBackoff(nextRetryCount);
             updated.nextRetryAt = Date.now() + delay;
@@ -453,7 +522,14 @@ class DlqRetryDaemon {
           if (!this.running || this.isProcessing) return;
           try {
             await this.processDlqOnce(deliveryFn);
-          } catch {}
+          } catch (err) {
+            try { metrics.recordDlqIoError('poll_tick'); } catch {}
+            logStructuredError({
+              event: 'dlq_poll_tick_error',
+              subsystem: 'dlq_retry',
+              err
+            });
+          }
         }, 0);
         this._immediateTimer.unref?.();
       }
@@ -467,8 +543,13 @@ class DlqRetryDaemon {
       if (this.isProcessing) return;
       try {
         await this.processDlqOnce();
-      } catch {
+      } catch (err) {
         try { metrics.recordDlqIoError('poll_tick'); } catch {}
+        logStructuredError({
+          event: 'dlq_poll_tick_error',
+          subsystem: 'dlq_retry',
+          err
+        });
       }
     }, intervalMs);
     this.timer.unref?.();

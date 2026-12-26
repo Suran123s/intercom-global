@@ -649,4 +649,161 @@ describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
     await retryPromise;
     assert.equal(daemon.stats.retried, 1);
   });
+
+  test('processDlqOnce quarantines corrupt JSON and non-object DLQ files to poison/ and records read_parse IO error metrics', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-corrupt-quarantine-');
+    const { metrics } = require('../src/core/metrics');
+    const daemon = new DlqRetryDaemon(ctx.meshDir);
+
+    const corruptFile = 'corrupt_syntax.json';
+    const nonObjFile = 'corrupt_array.json';
+    fs.writeFileSync(path.join(daemon.dlqDir, corruptFile), '{not valid json', 'utf8');
+    fs.writeFileSync(path.join(daemon.dlqDir, nonObjFile), '["not", "an", "object"]', 'utf8');
+
+    const getCounterVal = (name, labels) => {
+      const key = `${name}:${JSON.stringify(labels)}`;
+      return (metrics.counters.get(key) && metrics.counters.get(key).value) || 0;
+    };
+    const beforeReadParse = getCounterVal('intercom_dlq_io_errors_total', { operation: 'read_parse' });
+    const beforePoisoned = getCounterVal('intercom_dlq_poisoned_total', { reason: 'CORRUPT_JSON' });
+
+    const stderrChunks = [];
+    const origStderrWrite = process.stderr.write;
+    process.stderr.write = function captureStderr(chunk, ...args) {
+      stderrChunks.push(String(chunk));
+      return true;
+    };
+
+    try {
+      await daemon.processDlqOnce();
+    } finally {
+      process.stderr.write = origStderrWrite;
+    }
+
+    assert.equal(daemon.stats.poisoned, 2);
+    assert.equal(fs.existsSync(path.join(daemon.dlqDir, corruptFile)), false, 'Corrupt syntax DLQ file must be moved out of dlq/');
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, corruptFile)), true, 'Corrupt syntax DLQ file must be quarantined in dlq/poison/');
+    assert.equal(fs.existsSync(path.join(daemon.dlqDir, nonObjFile)), false, 'Non-object DLQ file must be moved out of dlq/');
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, nonObjFile)), true, 'Non-object DLQ file must be quarantined in dlq/poison/');
+
+    const afterReadParse = getCounterVal('intercom_dlq_io_errors_total', { operation: 'read_parse' });
+    const afterPoisoned = getCounterVal('intercom_dlq_poisoned_total', { reason: 'CORRUPT_JSON' });
+    assert.equal(afterReadParse - beforeReadParse, 2, 'Expected 2 read_parse IO error increments');
+    assert.equal(afterPoisoned - beforePoisoned, 2, 'Expected 2 CORRUPT_JSON poison increments');
+    assert.ok(stderrChunks.some((line) => line.includes('dlq_read_parse_error')), 'Expected structured error log on stderr');
+  });
+
+  test('processDlqOnce ignores ENOENT and does not poison files on transient EBUSY read errors', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-read-err-edge-');
+    const { metrics } = require('../src/core/metrics');
+    const daemon = new DlqRetryDaemon(ctx.meshDir);
+
+    const ebusyFile = 'transient_ebusy.json';
+    const enoentFile = 'vanished_enoent.json';
+    const ebusyPath = path.join(daemon.dlqDir, ebusyFile);
+    const enoentPath = path.join(daemon.dlqDir, enoentFile);
+    fs.writeFileSync(ebusyPath, '{"id":"transient_ebusy"}', 'utf8');
+    fs.writeFileSync(enoentPath, '{"id":"vanished_enoent"}', 'utf8');
+
+    const getCounterVal = (name, labels) => {
+      const key = `${name}:${JSON.stringify(labels)}`;
+      return (metrics.counters.get(key) && metrics.counters.get(key).value) || 0;
+    };
+    const beforeReadParse = getCounterVal('intercom_dlq_io_errors_total', { operation: 'read_parse' });
+
+    const origOpen = fs.promises.open;
+    const origReadFile = fs.promises.readFile;
+    const maybeThrow = (targetPath) => {
+      if (targetPath === ebusyPath) {
+        const err = new Error('EBUSY: resource busy or locked');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      if (targetPath === enoentPath) {
+        const err = new Error('ENOENT: no such file or directory');
+        err.code = 'ENOENT';
+        throw err;
+      }
+    };
+    fs.promises.open = async function wrappedOpen(targetPath, ...args) {
+      maybeThrow(targetPath);
+      return origOpen.call(this, targetPath, ...args);
+    };
+    fs.promises.readFile = async function wrappedReadFile(targetPath, ...args) {
+      maybeThrow(targetPath);
+      return origReadFile.call(this, targetPath, ...args);
+    };
+
+    const origStderrWrite = process.stderr.write;
+    process.stderr.write = () => true;
+    try {
+      await daemon.processDlqOnce();
+    } finally {
+      fs.promises.open = origOpen;
+      fs.promises.readFile = origReadFile;
+      process.stderr.write = origStderrWrite;
+    }
+
+    assert.equal(daemon.stats.poisoned, 0, 'Transient read errors and ENOENT must not quarantine DLQ files');
+    assert.equal(fs.existsSync(ebusyPath), true, 'EBUSY file must stay in dlq/');
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, ebusyFile)), false);
+    const afterReadParse = getCounterVal('intercom_dlq_io_errors_total', { operation: 'read_parse' });
+    assert.equal(afterReadParse - beforeReadParse, 1, 'EBUSY increments read_parse once while ENOENT is ignored');
+  });
+
+  test('_immediateTimer records poll_tick IO error and emits structured error log when follow-up sweep throws', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-immediate-timer-err-');
+    const { metrics } = require('../src/core/metrics');
+    const daemon = new DlqRetryDaemon(ctx.meshDir, { maxBatchSize: 1 });
+    daemon.running = true;
+
+    // Enqueue 2 transient items so first pass stops early (maxBatchSize: 1) and schedules _immediateTimer
+    daemon.enqueueDeadLetter({ id: 'imm-1', recipient: 'target-1', lastError: 'EBUSY: retry 1', payload: { n: 1 } });
+    daemon.enqueueDeadLetter({ id: 'imm-2', recipient: 'target-2', lastError: 'EBUSY: retry 2', payload: { n: 2 } });
+
+    const getCounterVal = (name, labels) => {
+      const key = `${name}:${JSON.stringify(labels)}`;
+      return (metrics.counters.get(key) && metrics.counters.get(key).value) || 0;
+    };
+    const beforePollTick = getCounterVal('intercom_dlq_io_errors_total', { operation: 'poll_tick' });
+
+    const stderrChunks = [];
+    const origStderrWrite = process.stderr.write;
+    process.stderr.write = function captureStderr(chunk) {
+      stderrChunks.push(String(chunk));
+      return true;
+    };
+
+    let callCount = 0;
+    const origProcess = daemon.processDlqOnce.bind(daemon);
+    let immediateFailedResolve;
+    const immediateFailed = new Promise((resolve) => { immediateFailedResolve = resolve; });
+
+    daemon.processDlqOnce = async function wrappedProcess(fn) {
+      callCount++;
+      if (callCount === 2) {
+        try {
+          throw new Error('Synthetic follow-up sweep failure');
+        } finally {
+          setImmediate(immediateFailedResolve);
+        }
+      }
+      return origProcess(fn);
+    };
+
+    const keepAlive = setTimeout(() => {}, 5000);
+    try {
+      await daemon.processDlqOnce(async () => {});
+      await immediateFailed;
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      clearTimeout(keepAlive);
+      daemon.stop();
+      process.stderr.write = origStderrWrite;
+    }
+
+    const afterPollTick = getCounterVal('intercom_dlq_io_errors_total', { operation: 'poll_tick' });
+    assert.equal(afterPollTick - beforePollTick, 1, 'Expected _immediateTimer catch to record poll_tick IO error');
+    assert.ok(stderrChunks.some((line) => line.includes('dlq_poll_tick_error')), 'Expected structured poll_tick error log');
+  });
 });
