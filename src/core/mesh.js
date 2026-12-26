@@ -627,6 +627,9 @@ async function writeMessage(recipient, envelopeData, options = {}) {
   }
 
   const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
+  if (typeof envelope.id === 'string') {
+    envelope.id = envelope.id.toLowerCase();
+  }
   const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
   const finalFilePath = resolveSafePath(inboxDir, finalFileName);
   const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
@@ -634,8 +637,38 @@ async function writeMessage(recipient, envelopeData, options = {}) {
     ? options.fsync
     : getFsyncMode() === 'strict';
 
-  await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir, fsync: shouldFsync });
-  await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, { ...options, fsync: shouldFsync });
+  const persistEnvelope = async () => {
+    await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir, fsync: shouldFsync });
+    await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, { ...options, fsync: shouldFsync });
+  };
+
+  if (options && options.noOverwrite === true) {
+    const lockOpts = { meshDir };
+    if (options && typeof options.timeoutMs === 'number') lockOpts.timeoutMs = options.timeoutMs;
+    if (options && typeof options.ttlMs === 'number') lockOpts.ttlMs = options.ttlMs;
+    await withLock(cleanRecipient, async () => {
+      const existingIds = await collectExistingDiscreteIdsAsync(inboxDir, meshDir, { strict: true });
+      const normalizedId = String(envelope.id).toLowerCase();
+      let fileExists = existingIds.has(normalizedId);
+      if (!fileExists) {
+        try {
+          await fs.promises.access(finalFilePath);
+          fileExists = true;
+        } catch (accessErr) {
+          if (accessErr && accessErr.code !== 'ENOENT') throw accessErr;
+        }
+      }
+      if (fileExists) {
+        const err = new Error(`Message envelope with id "${envelope.id}" already exists in inbox for "${cleanRecipient}"`);
+        err.code = 'EEXIST';
+        err.statusCode = 409;
+        throw err;
+      }
+      await persistEnvelope();
+    }, lockOpts);
+  } else {
+    await persistEnvelope();
+  }
 
   invalidateInboxCache(inboxDir, finalFilePath);
   metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
@@ -1093,7 +1126,8 @@ function collectExistingDiscreteIdsSync(inboxDir, meshDir) {
   return existingIds;
 }
 
-async function collectExistingDiscreteIdsAsync(inboxDir, meshDir) {
+async function collectExistingDiscreteIdsAsync(inboxDir, meshDir, options = {}) {
+  const strict = Boolean(options && options.strict === true);
   const existingIds = new Set();
   try {
     await assertNoSymlinkPath(inboxDir, meshDir);
@@ -1102,11 +1136,13 @@ async function collectExistingDiscreteIdsAsync(inboxDir, meshDir) {
       if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
       const sepIdx = f.indexOf('_');
       if (sepIdx > 0) {
-        existingIds.add(f.slice(sepIdx + 1, -5));
+        existingIds.add(f.slice(sepIdx + 1, -5).toLowerCase());
       }
     }
   } catch (err) {
     if (err instanceof SecurityError) throw err;
+    if (err && err.code === 'ENOENT') return existingIds;
+    if (strict) throw err;
   }
   return existingIds;
 }
@@ -1275,8 +1311,10 @@ async function readLegacyMailboxArrayAsync(legacyFile, meshDir) {
   }
 }
 
-function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn = null) {
-  const merged = [...discreteEnvelopes];
+function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn = null, unreadOnly = false) {
+  const merged = unreadOnly
+    ? discreteEnvelopes.filter((env) => !isEnvelopeRead(env))
+    : [...discreteEnvelopes];
   const seenIds = new Set();
   for (const env of discreteEnvelopes) {
     if (env && env.id) seenIds.add(String(env.id));
@@ -1291,6 +1329,7 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
     const normalized = buildMigratedEnvelope(cleanRecipient, item, idx, fallbackBaseEpochMs);
     if (seenIds.has(normalized.id)) continue;
     seenIds.add(normalized.id);
+    if (unreadOnly && isEnvelopeRead(normalized)) continue;
     merged.push(normalized);
   }
 
@@ -3478,6 +3517,7 @@ async function readInboxAsync(recipient, options = {}) {
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? "desc" : "asc");
   const filterFn = buildInboxReadFilter(options);
   const hasDeliveryFilter = filterFn !== null;
+  const unreadOnly = Boolean(options && options.unreadOnly === true);
 
   let hasLegacyBefore = false;
   try {
@@ -3515,7 +3555,30 @@ async function readInboxAsync(recipient, options = {}) {
     let cacheHandled = false;
 
     if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
-      if (dirCached.allLoaded) {
+      if (unreadOnly && !hasDeliveryFilter) {
+        if (dirCached.allLoaded) {
+          const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
+          const unreadList = list.filter((env) => !isEnvelopeRead(env));
+          const sliced = effectiveDiscreteLimit !== null ? unreadList.slice(0, effectiveDiscreteLimit) : unreadList;
+          envelopes.push(...sliced.map(cloneEnvelope));
+          cacheHandled = true;
+        } else if (dirCached.unread) {
+          if (dirCached.unread.allLoaded) {
+            const list = resolvedOrder === 'desc' ? dirCached.unread.allDesc : dirCached.unread.allAsc;
+            const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+            envelopes.push(...sliced.map(cloneEnvelope));
+            cacheHandled = true;
+          } else if (
+            dirCached.unread.limit !== null &&
+            effectiveDiscreteLimit !== null &&
+            dirCached.unread.limit >= effectiveDiscreteLimit &&
+            dirCached.unread.order === resolvedOrder
+          ) {
+            envelopes.push(...dirCached.unread.envelopes.slice(0, effectiveDiscreteLimit).map(cloneEnvelope));
+            cacheHandled = true;
+          }
+        }
+      } else if (dirCached.allLoaded) {
         const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
         const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
         const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
@@ -3546,95 +3609,182 @@ async function readInboxAsync(recipient, options = {}) {
       });
 
       const messageFiles = parsedFiles.map((p) => p.file);
-      const allLoaded = effectiveDiscreteLoadLimit === null || messageFiles.length <= effectiveDiscreteLoadLimit;
-      let targetFiles = messageFiles;
-
-      if (!allLoaded) {
-        targetFiles = resolvedOrder === 'desc'
-          ? messageFiles.slice(-effectiveDiscreteLoadLimit)
-          : messageFiles.slice(0, effectiveDiscreteLoadLimit);
-      }
-
       const READ_INBOX_CONCURRENCY = 16;
       const requestedConcurrency = (options && typeof options.concurrency === 'number' && Number.isFinite(options.concurrency))
         ? Math.max(1, Math.min(64, Math.floor(options.concurrency)))
         : READ_INBOX_CONCURRENCY;
-      const workerCount = Math.min(requestedConcurrency, targetFiles.length);
-      const results = new Array(targetFiles.length);
-      let nextIndex = 0;
-      let securityError = null;
 
-      const readWorker = async () => {
-        while (nextIndex < targetFiles.length && !securityError) {
-          const idx = nextIndex++;
-          const file = targetFiles[idx];
-          const fullPath = path.join(inboxDir, file);
-          try {
-            const fileStat = await fs.promises.lstat(fullPath);
-            if (fileStat.isSymbolicLink()) {
-              throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
-            }
-            const cachedFile = fileEnvelopeCache.get(fullPath);
-            if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
-              results[idx] = cachedFile.envelope;
-            } else {
-              const content = await retryNtfsOperation(() =>
-                safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
-              );
-              const parsed = JSON.parse(content);
-              const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
-              fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
-              results[idx] = env;
-            }
-          } catch (err) {
-            if (err instanceof SecurityError) {
-              securityError = err;
-              return;
-            }
-            results[idx] = null;
-          }
+      const loadSingleEnvelopeFile = async (file) => {
+        const fullPath = path.join(inboxDir, file);
+        const fileStat = await fs.promises.lstat(fullPath);
+        if (fileStat.isSymbolicLink()) {
+          throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
         }
+        const cachedFile = fileEnvelopeCache.get(fullPath);
+        if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
+          return cachedFile.envelope;
+        }
+        const content = await retryNtfsOperation(() =>
+          safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
+        );
+        const parsed = JSON.parse(content);
+        const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
+        fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
+        return env;
       };
 
-      if (workerCount > 0) {
-        const workers = [];
-        for (let i = 0; i < workerCount; i++) {
-          workers.push(readWorker());
+      if (unreadOnly) {
+        const orderedFiles = resolvedOrder === 'desc' ? [...messageFiles].reverse() : messageFiles;
+        const collectedUnread = [];
+        let stoppedEarly = false;
+        let securityError = null;
+
+        if (effectiveDiscreteLimit === 0) {
+          stoppedEarly = orderedFiles.length > 0;
+        } else {
+          let cursor = 0;
+          while (cursor < orderedFiles.length && !stoppedEarly && !securityError) {
+            const batchSize = Math.min(requestedConcurrency, orderedFiles.length - cursor);
+            const batchFiles = orderedFiles.slice(cursor, cursor + batchSize);
+            cursor += batchSize;
+
+            const batchResults = await Promise.all(
+              batchFiles.map(async (file) => {
+                try {
+                  return await loadSingleEnvelopeFile(file);
+                } catch (err) {
+                  if (err instanceof SecurityError) {
+                    if (!securityError) securityError = err;
+                    return null;
+                  }
+                  return null;
+                }
+              })
+            );
+
+            if (securityError) {
+              throw securityError;
+            }
+
+            for (let i = 0; i < batchResults.length; i++) {
+              const env = batchResults[i];
+              if (!env || isEnvelopeRead(env)) continue;
+              collectedUnread.push(env);
+              if (effectiveDiscreteLimit !== null && collectedUnread.length >= effectiveDiscreteLimit) {
+                const hasMoreInBatch = i + 1 < batchResults.length;
+                const hasMoreBatches = cursor < orderedFiles.length;
+                if (hasMoreInBatch || hasMoreBatches) {
+                  stoppedEarly = true;
+                }
+                break;
+              }
+            }
+          }
         }
-        await Promise.all(workers);
-      }
 
-      if (securityError) {
-        throw securityError;
-      }
+        const existingEntry = (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) ? dirCached : null;
+        let unreadCacheEntry;
+        if (!stoppedEarly) {
+          const unreadAsc = resolvedOrder === 'desc' ? [...collectedUnread].reverse() : collectedUnread;
+          const unreadDesc = resolvedOrder === 'desc' ? collectedUnread : [...collectedUnread].reverse();
+          unreadCacheEntry = {
+            allLoaded: true,
+            allAsc: unreadAsc,
+            allDesc: unreadDesc
+          };
+        } else {
+          unreadCacheEntry = {
+            allLoaded: false,
+            limit: effectiveDiscreteLimit,
+            order: resolvedOrder,
+            envelopes: collectedUnread
+          };
+        }
 
-      const loadedEnvelopes = results.filter((env) => env !== null && env !== undefined);
-
-      if (allLoaded) {
-        const allAsc = loadedEnvelopes;
-        const allDesc = [...loadedEnvelopes].reverse();
         inboxDirCache.set(inboxDir, {
+          ...(existingEntry || { mtimeMs: dirStat.mtimeMs, allLoaded: false, limit: null }),
           mtimeMs: dirStat.mtimeMs,
-          allLoaded: true,
-          allAsc,
-          allDesc
+          unread: unreadCacheEntry
         });
-        const list = resolvedOrder === 'desc' ? allDesc : allAsc;
-        const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
-        const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
-        envelopes.push(...sliced.map(cloneEnvelope));
+
+        const unreadResult = (!legacyStillExists && filterFn) ? collectedUnread.filter(filterFn) : collectedUnread;
+        envelopes.push(...unreadResult.map(cloneEnvelope));
       } else {
-        if (resolvedOrder === 'desc') {
-          loadedEnvelopes.reverse();
+        const allLoaded = effectiveDiscreteLoadLimit === null || messageFiles.length <= effectiveDiscreteLoadLimit;
+        let targetFiles = messageFiles;
+
+        if (!allLoaded) {
+          targetFiles = resolvedOrder === 'desc'
+            ? messageFiles.slice(-effectiveDiscreteLoadLimit)
+            : messageFiles.slice(0, effectiveDiscreteLoadLimit);
         }
-        inboxDirCache.set(inboxDir, {
-          mtimeMs: dirStat.mtimeMs,
-          allLoaded: false,
-          limit: effectiveDiscreteLimit,
-          order: resolvedOrder,
-          envelopes: loadedEnvelopes
-        });
-        envelopes.push(...loadedEnvelopes.map(cloneEnvelope));
+
+        const workerCount = Math.min(requestedConcurrency, targetFiles.length);
+        const results = new Array(targetFiles.length);
+        let nextIndex = 0;
+        let securityError = null;
+
+        const readWorker = async () => {
+          while (nextIndex < targetFiles.length && !securityError) {
+            const idx = nextIndex++;
+            const file = targetFiles[idx];
+            try {
+              results[idx] = await loadSingleEnvelopeFile(file);
+            } catch (err) {
+              if (err instanceof SecurityError) {
+                securityError = err;
+                return;
+              }
+              results[idx] = null;
+            }
+          }
+        };
+
+        if (workerCount > 0) {
+          const workers = [];
+          for (let i = 0; i < workerCount; i++) {
+            workers.push(readWorker());
+          }
+          await Promise.all(workers);
+        }
+
+        if (securityError) {
+          throw securityError;
+        }
+
+        const loadedEnvelopes = results.filter((env) => env !== null && env !== undefined);
+        const preservedUnread = (dirCached && dirCached.mtimeMs === dirStat.mtimeMs && dirCached.unread)
+          ? dirCached.unread
+          : undefined;
+
+        if (allLoaded) {
+          const allAsc = loadedEnvelopes;
+          const allDesc = [...loadedEnvelopes].reverse();
+          inboxDirCache.set(inboxDir, {
+            mtimeMs: dirStat.mtimeMs,
+            allLoaded: true,
+            allAsc,
+            allDesc
+          });
+          const list = resolvedOrder === 'desc' ? allDesc : allAsc;
+          const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+          const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
+          envelopes.push(...sliced.map(cloneEnvelope));
+        } else {
+          if (resolvedOrder === 'desc') {
+            loadedEnvelopes.reverse();
+          }
+          const cacheEntry = {
+            mtimeMs: dirStat.mtimeMs,
+            allLoaded: false,
+            limit: effectiveDiscreteLimit,
+            order: resolvedOrder,
+            envelopes: loadedEnvelopes
+          };
+          if (preservedUnread) cacheEntry.unread = preservedUnread;
+          inboxDirCache.set(inboxDir, cacheEntry);
+          envelopes.push(...loadedEnvelopes.map(cloneEnvelope));
+        }
       }
     }
   } catch (err) {
@@ -3645,7 +3795,7 @@ async function readInboxAsync(recipient, options = {}) {
   if (legacyStillExists) {
     const legacyItems = await readLegacyMailboxArrayAsync(legacyFile, meshDir);
     if (legacyItems && legacyItems.length > 0) {
-      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn);
+      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn, unreadOnly);
     }
     const filtered = filterFn ? envelopes.filter(filterFn) : envelopes;
     return limit !== null ? filtered.slice(0, limit) : filtered;
