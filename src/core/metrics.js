@@ -35,7 +35,16 @@ const VALID_LOCK_MODES = new Set(['async', 'sync']);
 const VALID_FAST_QUEUE_FALLBACK_REASONS = new Set(['worker_error', 'unregistered_agent', 'unregister_flush']);
 const VALID_FAST_QUEUE_ERROR_SOURCES = new Set(['worker_handler', 'subscriber_handler', 'unregister_flush']);
 const VALID_DLQ_IO_OPERATIONS = new Set(['move_to_poison', 'claim_write', 'unlink', 'reschedule_write', 'poll_tick', 'read_parse']);
-const VALID_BACKGROUND_SUBSYSTEMS = new Set(['compaction', 'sse_backlog', 'a2a_ack_sync']);
+const VALID_BACKGROUND_SUBSYSTEMS = new Set([
+  'compaction',
+  'sse_backlog',
+  'a2a_ack_sync',
+  'mcp_server',
+  'session_bridge',
+  'antigravity_bridge',
+  'pi_intercom',
+  'jules_bridge'
+]);
 const VALID_WAKE_CHANNELS = new Set([
   'pi-intercom-ipc',
   'durable-mailbox',
@@ -76,6 +85,21 @@ const VALID_CONTROLLER_CONFIG_REASONS = new Set(['parse_error', 'unsafe_file', '
 const VALID_MESSAGE_TYPES = new Set(['task_dispatch', 'task_response', 'interrupt', 'heartbeat', 'ack']);
 const VALID_MESSAGE_PRIORITIES = new Set(['LOW', 'NORMAL', 'HIGH', 'CRITICAL']);
 const VALID_DELIVERY_STATUSES = new Set(['delivered', 'delivered_fast_path', 'delivered_safe_path', 'dlq_retried']);
+const VALID_MCP_TOOLS = new Set([
+  'send_message',
+  'receive_messages',
+  'interrupt_agent',
+  'get_agent_status',
+  'list_agents',
+  'intercom_send',
+  'intercom_wake',
+  'intercom_watch',
+  'intercom_read',
+  'intercom_clear',
+  'intercom_list_peers'
+]);
+const VALID_MCP_TOOL_OUTCOMES = new Set(['success', 'error', 'denied', 'unknown_tool']);
+const VALID_MCP_FALLBACK_REASONS = new Set(['http_error', 'timeout', 'network_error', 'other']);
 
 function sanitizeErrorMessage(rawMessage) {
   let str = String(rawMessage || 'Unknown error')
@@ -112,6 +136,8 @@ function logStructuredError(fields = {}) {
       event: String(fields.event || 'error')
     };
     if (fields.subsystem) record.subsystem = String(fields.subsystem);
+    if (fields.operation) record.operation = String(fields.operation).slice(0, 64);
+    if (fields.tool) record.tool = String(fields.tool).slice(0, 64);
     if (fields.method) record.method = String(fields.method).toUpperCase().slice(0, 16);
     if (fields.route) record.route = String(fields.route).slice(0, 64);
     if (Number.isInteger(fields.statusCode)) record.statusCode = fields.statusCode;
@@ -122,6 +148,54 @@ function logStructuredError(fields = {}) {
 
     process.stderr.write(`${JSON.stringify(record)}\n`);
   } catch {}
+}
+
+/**
+ * Creates a bounded per-key error log throttler for polling loops so repeated
+ * failures on the same corrupt file do not flood stderr on every poll tick.
+ * Callers should still increment metrics on every failure before calling log().
+ * @param {object} [options={}]
+ * @returns {{ log: (key: string, fields: object) => boolean, reset: () => void }}
+ */
+function createErrorLogThrottler(options = {}) {
+  const defaultWindowMs = 60000;
+  const maxKeys = (Number.isFinite(options.maxKeys) && options.maxKeys > 0) ? Math.floor(options.maxKeys) : 500;
+  const lastLoggedAt = new Map();
+
+  const resolveWindowMs = () => {
+    if (Number.isFinite(options.windowMs) && options.windowMs >= 0) {
+      return options.windowMs;
+    }
+    const envVal = Number(process.env.INTERCOM_ERROR_LOG_THROTTLE_MS);
+    if (Number.isFinite(envVal) && envVal >= 0 && process.env.INTERCOM_ERROR_LOG_THROTTLE_MS !== undefined && process.env.INTERCOM_ERROR_LOG_THROTTLE_MS !== '') {
+      return envVal;
+    }
+    return defaultWindowMs;
+  };
+
+  return {
+    log(key, fields) {
+      const now = Date.now();
+      const windowMs = resolveWindowMs();
+      const normalizedKey = String(key || 'default');
+      const prev = lastLoggedAt.get(normalizedKey);
+      if (prev !== undefined && windowMs > 0 && (now - prev) < windowMs) {
+        return false;
+      }
+      if (lastLoggedAt.has(normalizedKey)) {
+        lastLoggedAt.delete(normalizedKey);
+      } else if (lastLoggedAt.size >= maxKeys) {
+        const oldest = lastLoggedAt.keys().next().value;
+        if (oldest !== undefined) lastLoggedAt.delete(oldest);
+      }
+      lastLoggedAt.set(normalizedKey, now);
+      logStructuredError(fields);
+      return true;
+    },
+    reset() {
+      lastLoggedAt.clear();
+    }
+  };
 }
 
 function normalizeDlqReason(reason) {
@@ -476,6 +550,28 @@ class MetricsRegistry {
       source: cleanSource,
       reason: cleanReason
     });
+  }
+
+  /**
+   * Records an MCP tool invocation outcome with bounded static label cardinality.
+   * @param {string} [tool='other']
+   * @param {string} [outcome='success']
+   */
+  recordMcpToolCall(tool = 'other', outcome = 'success') {
+    const cleanTool = VALID_MCP_TOOLS.has(String(tool)) ? String(tool) : 'other';
+    const cleanOutcome = VALID_MCP_TOOL_OUTCOMES.has(String(outcome)) ? String(outcome) : 'other';
+    this.increment('intercom_mcp_tool_calls_total', { tool: cleanTool, outcome: cleanOutcome });
+  }
+
+  /**
+   * Records an MCP daemon fast-path fallback to disk with bounded static label cardinality.
+   * @param {string} [tool='send_message']
+   * @param {string} [reason='other']
+   */
+  recordMcpFallback(tool = 'send_message', reason = 'other') {
+    const cleanTool = VALID_MCP_TOOLS.has(String(tool)) ? String(tool) : 'other';
+    const cleanReason = VALID_MCP_FALLBACK_REASONS.has(String(reason)) ? String(reason) : 'other';
+    this.increment('intercom_mcp_fallbacks_total', { tool: cleanTool, reason: cleanReason });
   }
 
   /**
@@ -1018,6 +1114,8 @@ class MetricsRegistry {
     this._appendCounterBlock(lines, 'intercom_a2a_tasks_total', 'Total A2A tasks created and transitioned to terminal states');
     this._appendCounterBlock(lines, 'intercom_a2a_rpc_errors_total', 'Total A2A JSON-RPC 2.0 error responses by error code');
     this._appendCounterBlock(lines, 'intercom_background_errors_total', 'Total caught background daemon and async sync errors by subsystem');
+    this._appendCounterBlock(lines, 'intercom_mcp_tool_calls_total', 'Total MCP tool invocations by tool name and outcome');
+    this._appendCounterBlock(lines, 'intercom_mcp_fallbacks_total', 'Total MCP daemon fast-path fallbacks to safe-path disk by tool name and reason');
 
     // 6b4. Orchestration controller telemetry (when recorded)
     this._appendCounterBlock(lines, 'intercom_controller_wake_total', 'Total agent auto-wake outcomes by channel and status');
@@ -1286,5 +1384,8 @@ module.exports = {
   metrics,
   startMetricsServer,
   logStructuredError,
+  sanitizeErrorMessage,
+  createErrorLogThrottler,
+  VALID_BACKGROUND_SUBSYSTEMS,
   DEFAULT_LATENCY_BUCKETS
 };
