@@ -921,7 +921,7 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
     ? options.fsync
     : getFsyncMode() === 'strict';
 
-  return withLock(cleanRecipient, async () => {
+  return withLock(cleanRecipient, async (lockHandle) => {
     await assertNoSymlinkPath(inboxDir, meshDir);
     let files;
     try {
@@ -939,6 +939,10 @@ async function updateDiscreteEnvelopeAsync(agentName, msgId, updaterFn, options 
           const raw = await retryNtfsOperation(() => safeReadFile(fullPath, 'utf8', { baseDir: meshDir }));
           const parsed = JSON.parse(raw);
           if (parsed && String(parsed.id) === targetId) {
+            if (lockHandle && lockHandle.leaseLost) {
+              if (lockHandle.leaseError instanceof SecurityError) throw lockHandle.leaseError;
+              throw new Error(`Lock lease lost before committing update to envelope "${targetId}"`);
+            }
             const updated = updaterFn(parsed);
             await atomicWriteFile(fullPath, JSON.stringify(updated, null, 2), { baseDir: meshDir, fsync: shouldFsync });
             invalidateInboxCache(inboxDir, fullPath);
@@ -4270,6 +4274,7 @@ async function withLock(resourceName, fn, options = {}) {
   const ttlMs = (options && Number.isFinite(options.ttlMs) && options.ttlMs > 0) ? options.ttlMs : 5000;
   const lockHandle = await acquireLock(resourceName, ttlMs, options);
   lockHandle.leaseLost = false;
+  lockHandle.leaseError = null;
 
   const renewEnabled = Boolean(
     options && (
@@ -4306,8 +4311,12 @@ async function withLock(resourceName, fn, options = {}) {
             if (!stopped) {
               scheduleRenewal();
             }
-          } catch {
+          } catch (err) {
             lockHandle.leaseLost = true;
+            lockHandle.leaseError = err;
+            if (typeof options.onLeaseLost === 'function') {
+              try { options.onLeaseLost(lockHandle, err); } catch {}
+            }
           }
         })().finally(() => {
           renewInFlight = null;
@@ -4321,8 +4330,14 @@ async function withLock(resourceName, fn, options = {}) {
     scheduleRenewal();
   }
 
+  let fnThrew = false;
+  let fnError = null;
   try {
     return await fn(lockHandle);
+  } catch (err) {
+    fnThrew = true;
+    fnError = err;
+    throw err;
   } finally {
     stopped = true;
     if (timer) {
@@ -4333,6 +4348,9 @@ async function withLock(resourceName, fn, options = {}) {
       try { await renewInFlight; } catch {}
     }
     await releaseLock(lockHandle);
+    if (lockHandle.leaseError instanceof SecurityError && !(fnThrew && fnError instanceof SecurityError)) {
+      throw lockHandle.leaseError;
+    }
   }
 }
 
@@ -5745,7 +5763,7 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
           }
 
           if (anyMutated) {
-            inboxDirCache.delete(inboxDir);
+            invalidateInboxCache(inboxDir);
           }
           return updatedList;
         }, { meshDir, ttlMs: 5000, timeoutMs: 10000, renew: true });
