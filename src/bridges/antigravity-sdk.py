@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000  # 24 hours
@@ -698,6 +699,69 @@ def _extract_message_id_from_filename(filename: str):
     return filename[sep_idx + 1 : -5]
 
 
+TERMINAL_ENVELOPE_STATUSES = {"COMPLETED", "ACKNOWLEDGED"}
+
+
+def _parse_iso_timestamp_ms(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp() * 1000.0
+        except ValueError:
+            return None
+    return None
+
+
+def _is_envelope_expired(data: dict, now_ms: float) -> bool:
+    if not isinstance(data, dict):
+        return False
+    ttl = data.get("ttl")
+    epoch_ms = data.get("epochMs")
+    if (
+        not isinstance(ttl, bool)
+        and isinstance(ttl, (int, float))
+        and math.isfinite(ttl)
+        and not isinstance(epoch_ms, bool)
+        and isinstance(epoch_ms, (int, float))
+        and math.isfinite(epoch_ms)
+        and epoch_ms
+    ):
+        if now_ms > (epoch_ms + ttl):
+            return True
+    expires_at = data.get("expiresAt")
+    if expires_at is not None:
+        exp_ms = _parse_iso_timestamp_ms(expires_at)
+        if exp_ms is not None and exp_ms != 0 and now_ms > exp_ms:
+            return True
+    return False
+
+
+def _is_suppressed_envelope(data: dict, now_ms: float) -> bool:
+    if not isinstance(data, dict):
+        return True
+    if data.get("read") is True:
+        return True
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("read") is True:
+        return True
+    status = data.get("status")
+    if isinstance(status, str) and status.strip().upper() in TERMINAL_ENVELOPE_STATUSES:
+        return True
+    if _is_envelope_expired(data, now_ms):
+        return True
+    return False
+
+
 def check_inbox(
     agent_name="antigravity",
     lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS,
@@ -705,6 +769,7 @@ def check_inbox(
 ):
     unread = []
     seen_ids = set()
+    now_ms = time.time() * 1000.0
     mesh_dir = get_mesh_dir()
     validated_agent = validate_agent_name(agent_name)
     clean_agent = validated_agent.lower()
@@ -755,11 +820,20 @@ def check_inbox(
                 if not isinstance(data, dict):
                     continue
                 msg_id = data.get("id") or data.get("messageId") or json_file.stem
-                if str(msg_id) in tombstones:
+                msg_id_str = str(msg_id)
+                if msg_id_str in tombstones:
+                    seen_ids.add(msg_id_str)
+                    if file_msg_id:
+                        seen_ids.add(file_msg_id)
                     continue
-                if msg_id in seen_ids:
+                if _is_suppressed_envelope(data, now_ms):
+                    seen_ids.add(msg_id_str)
+                    if file_msg_id:
+                        seen_ids.add(file_msg_id)
                     continue
-                seen_ids.add(msg_id)
+                if msg_id_str in seen_ids:
+                    continue
+                seen_ids.add(msg_id_str)
 
                 sender = data.get("sender") or data.get("from") or "unknown"
                 payload = data.get("payload")

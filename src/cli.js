@@ -371,14 +371,31 @@ async function run(rawArgv = process.argv.slice(2)) {
                 dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
               }
             }
-            if (eventName === 'ping' || eventName === 'shutdown') return;
             if (dataLines.length === 0) return;
             const dataPayload = dataLines.join('\n');
-            try {
-              const parsed = JSON.parse(dataPayload);
-              printMessage(parsed);
-            } catch {
-              console.log(`[RAW]: ${dataPayload}`);
+            switch (eventName) {
+              case 'message': {
+                try {
+                  const parsed = JSON.parse(dataPayload);
+                  printMessage(parsed);
+                } catch {
+                  console.log(`[RAW]: ${dataPayload}`);
+                }
+                break;
+              }
+              case 'interrupt': {
+                try {
+                  const parsed = JSON.parse(dataPayload);
+                  printInterrupt(parsed);
+                } catch {
+                  console.log(`[INTERRUPT RAW]: ${dataPayload}`);
+                }
+                break;
+              }
+              case 'ping':
+              case 'shutdown':
+              default:
+                return;
             }
           };
 
@@ -639,7 +656,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         }
 
         const registered = await listActiveAgents();
-        const mailboxes = await listActiveMailboxes();
+        const mailboxes = await listActiveMailboxes({ mode: 'totals' });
 
         console.log('\n=== CONNECTED FAST-PATH PEERS ===');
         if (connected.length === 0) {
@@ -889,6 +906,16 @@ async function run(rawArgv = process.argv.slice(2)) {
             console.log(`[JULES FALLBACK ACTIVATED] ${result.reason}`);
             console.log(`  Fallback Strategy: ${result.type}`);
             console.log(`  Disallow Re-Delegation: ${result.disallowJulesReDelegation}`);
+            if (Array.isArray(result.sessions) && result.sessions.length > 0) {
+              console.log(`  Dispatched Sessions (${result.sessions.length}): ${result.sessions.map(s => s.sessionId).join(', ')}`);
+            }
+          } else if (result.partitioned && Array.isArray(result.sessions)) {
+            console.log(`[JULES DISPATCH SUCCESS] Partitioned into ${result.sessions.length} sessions: ${result.sessions.map(s => s.sessionId).join(', ')}`);
+            console.log(`  Status : ${result.status}`);
+            for (const s of result.sessions) {
+              console.log(`  Session: ${s.sessionId} (${s.files.join(', ')})`);
+            }
+            console.log(`  Files  : ${result.files.join(', ')}`);
           } else {
             console.log(`[JULES DISPATCH SUCCESS] Session ID: ${result.sessionId}`);
             console.log(`  Status : ${result.status}`);
@@ -1417,6 +1444,17 @@ function printMessage(msg) {
   console.log(`--------------------------------------------------------------------------------`);
 }
 
+function printInterrupt(evt) {
+  const ts = (evt && evt.timestamp) || new Date().toISOString();
+  const target = (evt && (evt.target || evt.agent)) || 'unknown';
+  const priority = (evt && evt.priority) || 'CRITICAL';
+  const reason = (evt && evt.reason) || 'Interrupt requested';
+  console.log(`\n================================================================================`);
+  console.log(`[INTERRUPT ${ts}] TARGET: ${target}  |  PRIORITY: ${priority}`);
+  console.log(`  REASON: ${reason}`);
+  console.log(`================================================================================`);
+}
+
 async function startFileMeshWatcher(agentName, options = {}) {
   const signal = options.signal;
   const seenIds = new Set();
@@ -1585,7 +1623,7 @@ async function runDoctor() {
     for (const a of regAgents.slice(0, 5)) {
       console.log(`    - ${a.name.padEnd(16)} (IDE: ${a.ide.padEnd(10)}, PID: ${String(a.pid).padEnd(6)}, Status: ${a.status})`);
     }
-    const mailboxes = await listActiveMailboxes();
+    const mailboxes = await listActiveMailboxes({ mode: 'totals' });
     const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
     console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
 

@@ -16,6 +16,7 @@ const {
   checkAndMarkReadAsync,
   clearInbox,
   waitForUnread,
+  isEnvelopeRead,
   getChannelFile,
   listActiveMailboxes,
   compactMailboxes,
@@ -23,6 +24,7 @@ const {
   isMessageTombstoned,
   ENVELOPE_FILENAME_REGEX
 } = require('../src/core/mesh');
+const { updateMessageStatusAsync } = require('../src/core/dlq');
 const { MessageEnvelope } = require('../src/core/message');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
@@ -101,6 +103,181 @@ test('waitForUnread times out cleanly if no message arrives', async (t) => {
 
   const unread = await waitForUnread(testAgent, 200);
   assert.deepStrictEqual(unread, []);
+});
+
+test('isEnvelopeRead evaluates direct read flags, metadata.read, and MessageEnvelope instances', () => {
+  assert.strictEqual(isEnvelopeRead(null), false);
+  assert.strictEqual(isEnvelopeRead(undefined), false);
+  assert.strictEqual(isEnvelopeRead({}), false);
+  assert.strictEqual(isEnvelopeRead({ read: false }), false);
+  assert.strictEqual(isEnvelopeRead({ read: 'true' }), false);
+  assert.strictEqual(isEnvelopeRead({ read: true }), true);
+  assert.strictEqual(isEnvelopeRead({ metadata: { read: true } }), true);
+  assert.strictEqual(isEnvelopeRead({ read: false, metadata: { read: true } }), true);
+  assert.strictEqual(isEnvelopeRead({ read: false, metadata: { read: false } }), false);
+
+  const unreadEnv = new MessageEnvelope({ sender: 'alice', recipient: 'bob', payload: { message: 'hi' }, read: false });
+  assert.strictEqual(isEnvelopeRead(unreadEnv), false);
+
+  const readEnv = new MessageEnvelope({ sender: 'alice', recipient: 'bob', payload: { message: 'hi' }, read: true });
+  assert.strictEqual(isEnvelopeRead(readEnv), true);
+
+  const metaReadEnv = new MessageEnvelope({ sender: 'alice', recipient: 'bob', payload: { message: 'hi' }, metadata: { read: true } });
+  assert.strictEqual(isEnvelopeRead(metaReadEnv), true);
+});
+
+test('waitForUnread ignores read-only discrete inbox after checkAndMarkReadAsync', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mesh-read-check-');
+  const testAgent = 'test-agent-read-check';
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-read-1',
+    sender: 'alice',
+    recipient: testAgent,
+    payload: { message: 'already handled' },
+    read: false
+  }), { meshDir });
+
+  const marked = await checkAndMarkReadAsync(testAgent, { meshDir });
+  assert.strictEqual(marked.length, 1);
+
+  const startedAt = Date.now();
+  const unread = await waitForUnread(testAgent, 200);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.deepStrictEqual(unread, []);
+  assert.ok(elapsedMs >= 150, `Expected waitForUnread to wait until timeout, resolved in ${elapsedMs}ms`);
+});
+
+test('waitForUnread ignores read-only discrete inbox after updateMessageStatusAsync', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mesh-read-status-');
+  const testAgent = 'test-agent-read-status';
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-completed-1',
+    sender: 'alice',
+    recipient: testAgent,
+    payload: { message: 'done task' },
+    read: false
+  }), { meshDir });
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-acked-1',
+    sender: 'bob',
+    recipient: testAgent,
+    payload: { message: 'acked task' },
+    read: false
+  }), { meshDir });
+
+  const updated1 = await updateMessageStatusAsync(testAgent, 'msg-completed-1', 'COMPLETED');
+  const updated2 = await updateMessageStatusAsync(testAgent, 'msg-acked-1', 'ACKNOWLEDGED');
+  assert.ok(updated1);
+  assert.ok(updated2);
+
+  const startedAt = Date.now();
+  const unread = await waitForUnread(testAgent, 200);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.deepStrictEqual(unread, []);
+  assert.ok(elapsedMs >= 150, `Expected waitForUnread to wait until timeout, resolved in ${elapsedMs}ms`);
+});
+
+test('waitForUnread returns only unread messages from a mixed read and unread mailbox', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mesh-mixed-');
+  const testAgent = 'test-agent-mixed';
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-old-read',
+    sender: 'alice',
+    recipient: testAgent,
+    payload: { message: 'old read message' },
+    epochMs: 1700000000001,
+    read: false
+  }), { meshDir });
+  await checkAndMarkReadAsync(testAgent, { meshDir });
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-new-unread',
+    sender: 'bob',
+    recipient: testAgent,
+    payload: { message: 'new unread message' },
+    epochMs: 1700000000002,
+    read: false
+  }), { meshDir });
+
+  const unread = await waitForUnread(testAgent, 1000);
+  assert.strictEqual(unread.length, 1);
+  assert.strictEqual(unread[0].id, 'msg-new-unread');
+  assert.strictEqual(unread[0].message, 'new unread message');
+
+  // Verify read envelope remains intact on disk
+  const allOnDisk = await readInboxAsync(testAgent, { meshDir });
+  assert.deepStrictEqual(allOnDisk.map((m) => m.id), ['msg-old-read', 'msg-new-unread']);
+});
+
+test('waitForUnread blocks when only read mail exists and resolves on delayed unread arrival', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mesh-delayed-with-read-');
+  const testAgent = 'test-agent-delayed-read';
+
+  await writeMessage(testAgent, new MessageEnvelope({
+    id: 'msg-existing-read',
+    sender: 'alice',
+    recipient: testAgent,
+    payload: { message: 'previous read mail' },
+    epochMs: 1700000000001,
+    read: false
+  }), { meshDir });
+  await checkAndMarkReadAsync(testAgent, { meshDir });
+
+  const startedAt = Date.now();
+  const waitPromise = waitForUnread(testAgent, 3000);
+
+  const timer = setTimeout(() => {
+    writeMessage(testAgent, new MessageEnvelope({
+      id: 'msg-delayed-unread',
+      sender: 'carol',
+      recipient: testAgent,
+      payload: { message: 'fresh arrival' },
+      epochMs: 1700000000002,
+      read: false
+    }), { meshDir }).catch(() => {});
+  }, 150);
+
+  const unread = await waitPromise;
+  clearTimeout(timer);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.ok(elapsedMs >= 100, `Expected waitForUnread to block until delayed arrival, resolved in ${elapsedMs}ms`);
+  assert.strictEqual(unread.length, 1);
+  assert.strictEqual(unread[0].id, 'msg-delayed-unread');
+  assert.strictEqual(unread[0].message, 'fresh arrival');
+});
+
+test('waitForUnread ignores legacy inbox entries with metadata.read: true', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-mesh-legacy-meta-read-');
+  const testAgent = 'test-agent-legacy-meta';
+
+  // Legacy read-only inbox where read state is stored only under metadata.read
+  writeInbox(testAgent, [
+    { id: 'legacy-read-1', from: 'alice', to: testAgent, message: 'meta read only', metadata: { read: true } }
+  ]);
+
+  const startedAt = Date.now();
+  const emptyResult = await waitForUnread(testAgent, 200);
+  const elapsedMs = Date.now() - startedAt;
+  assert.deepStrictEqual(emptyResult, []);
+  assert.ok(elapsedMs >= 150, `Expected waitForUnread to ignore metadata.read legacy entries, resolved in ${elapsedMs}ms`);
+
+  // Legacy mixed inbox: metadata.read: true entry + unread entry
+  writeInbox(testAgent, [
+    { id: 'legacy-read-1', from: 'alice', to: testAgent, message: 'meta read only', metadata: { read: true } },
+    { id: 'legacy-unread-1', from: 'bob', to: testAgent, message: 'legacy unread', read: false }
+  ]);
+
+  const mixedResult = await waitForUnread(testAgent, 1000);
+  assert.strictEqual(mixedResult.length, 1);
+  assert.strictEqual(mixedResult[0].id, 'legacy-unread-1');
+  assert.strictEqual(mixedResult[0].message, 'legacy unread');
 });
 
 test('safeWriteJson atomically writes JSON data to file', (t) => {
