@@ -30,11 +30,13 @@ const {
   clearInbox,
   sendChannelMessage,
   listChannels,
+  readChannelAsync,
   writeMessage,
   readInboxSync,
   updateDiscreteEnvelopeSync,
   checkAndMarkRead,
   HeartbeatRegistry,
+  sanitizeName,
   validateAgentName,
   ENVELOPE_FILENAME_REGEX
 } = require("../src/core/mesh");
@@ -1125,8 +1127,12 @@ function resetPeerFilter() {
   peerFilterCursor = 0;
 }
 
+function isComposerView(navIndex = activeNav) {
+  return navIndex <= 2;
+}
+
 function syncComposerFocusForNav(navIndex) {
-  composerFocused = navIndex <= 2;
+  composerFocused = isComposerView(navIndex);
   composerFocusZone = composerFocused ? "input" : "none";
   if (navIndex !== 3) {
     resetPeerFilter();
@@ -1134,10 +1140,11 @@ function syncComposerFocusForNav(navIndex) {
 }
 
 function isTextOrComposerActive() {
+  if (peerFilterActive) return true;
+  if (!isComposerView()) return false;
   return Boolean(
     composerFocused ||
     (composerFocusZone && composerFocusZone !== "none") ||
-    peerFilterActive ||
     targetDropdownOpen ||
     isSlashMenuVisible() ||
     composerBuffer.length > 0
@@ -1324,6 +1331,7 @@ function getFilteredSlashCommands(buf = composerBuffer) {
 }
 
 function isSlashMenuVisible() {
+  if (!isComposerView()) return false;
   if (targetDropdownOpen) return false;
   if (slashMenuDismissed) return false;
   const buf = String(composerBuffer || "");
@@ -2871,29 +2879,32 @@ async function loadThreadMessages(isChannel, targetName, { force = false } = {})
   const meshDir = getMeshDir();
 
   if (isChannel) {
-    const cleanCh = cleanRaw.replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase();
-    const file = path.join(meshDir, "channels", `${cleanCh}.json`);
-    let mtimeMs = 0;
-    try {
-      const st = await fs.promises.stat(file);
-      mtimeMs = st.mtimeMs || 0;
-    } catch {
-      const cached = threadCache.get(key);
-      if (!force && cached && cached.mtimeMs === 0) return cached.messages;
-      threadCache.set(key, { messages: [], mtimeMs: 0, loadedAt: Date.now() });
+    const clean = sanitizeName(cleanRaw);
+    const channelsDir = path.resolve(meshDir, "channels");
+    const jsonlFile = path.join(channelsDir, `${clean}.jsonl`);
+    const legacyFile = path.join(channelsDir, `${clean}.json`);
+    const [jsonlStat, legacyStat] = await Promise.all([
+      fs.promises.stat(jsonlFile).catch(() => null),
+      fs.promises.stat(legacyFile).catch(() => null)
+    ]);
+
+    const stamp = `jsonl:${jsonlStat ? `${jsonlStat.mtimeMs || 0}:${jsonlStat.size || 0}` : "none"}|json:${legacyStat ? `${legacyStat.mtimeMs || 0}:${legacyStat.size || 0}` : "none"}`;
+    const cached = threadCache.get(key);
+
+    if (!jsonlStat && !legacyStat) {
+      if (!force && cached && cached.mtimeMs === stamp) return cached.messages;
+      threadCache.set(key, { messages: [], mtimeMs: stamp, loadedAt: Date.now() });
       return [];
     }
 
-    const cached = threadCache.get(key);
-    if (!force && cached && cached.mtimeMs === mtimeMs) {
+    if (!force && cached && cached.mtimeMs === stamp) {
       return cached.messages;
     }
 
     try {
-      const raw = await fs.promises.readFile(file, "utf8");
-      const parsed = JSON.parse(raw);
-      const messages = Array.isArray(parsed) ? parsed.slice(-50) : [];
-      threadCache.set(key, { messages, mtimeMs, loadedAt: Date.now() });
+      const parsed = await readChannelAsync(cleanRaw, { meshDir, limit: 50 });
+      const messages = Array.isArray(parsed) ? parsed : [];
+      threadCache.set(key, { messages, mtimeMs: stamp, loadedAt: Date.now() });
       return messages;
     } catch {
       return cached ? cached.messages : [];
@@ -4041,7 +4052,7 @@ async function handleKey(str, key = {}) {
   }
 
   // Settings View Up/Down/Enter/Space navigation
-  if (activeNav === 5 && !composerBuffer) {
+  if (activeNav === 5) {
     if (key.name === "up") {
       selectedSettingIndex = Math.max(0, selectedSettingIndex - 1);
       await refresh();
@@ -4154,7 +4165,7 @@ async function handleKey(str, key = {}) {
 
   // Tab key: autocomplete @/#, step composer focus ring, or cycle Row-1 sub-tabs
   if (key.name === "tab") {
-    if (composerFocused && composerBuffer.startsWith("@")) {
+    if (isComposerView() && composerFocused && composerBuffer.startsWith("@")) {
       const idx = (agentList.indexOf(selectedAgent) + 1) % Math.max(1, agentList.length);
       selectedAgent = agentList[idx] || "antigravity";
       composerBuffer = `@${selectedAgent} `;
@@ -4162,7 +4173,7 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "autocomplete_peer" };
     }
-    if (composerFocused && composerBuffer.startsWith("#")) {
+    if (isComposerView() && composerFocused && composerBuffer.startsWith("#")) {
       const idx = (channelList.indexOf(selectedChannel) + 1) % Math.max(1, channelList.length);
       selectedChannel = channelList[idx] || "general";
       composerBuffer = `#${selectedChannel} `;
@@ -4216,7 +4227,7 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "peer_filter_escape" };
     }
-    if (composerBuffer.length > 0) {
+    if (isComposerView() && composerBuffer.length > 0) {
       composerBuffer = "";
       composerCursor = 0;
       slashMenuDismissed = false;
@@ -4280,8 +4291,8 @@ async function handleKey(str, key = {}) {
     }
   }
 
-  // Up/Down when on Inbox/Channels/Peers/Activity and prompt empty -> scroll or navigate
-  if ((key.name === "up" || key.name === "down") && composerBuffer.length === 0) {
+  // Up/Down when on Inbox/Channels/Peers/Activity and prompt empty (or non-composer view) -> scroll or navigate
+  if ((key.name === "up" || key.name === "down") && (!isComposerView() || composerBuffer.length === 0)) {
     const delta = key.name === "up" ? -1 : 1;
     if (activeNav === 3) {
       const filtered = getFilteredAgents();
