@@ -376,7 +376,7 @@ test('daemon covers status (online/offline), start (already running), stop (offl
   const stubDaemon = http.createServer((req, res) => {
     if (req.url === '/api/intercom/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ pid: 99999, uptime: 42.5, version: '2.0.0' }));
+      res.end(JSON.stringify({ status: 'ONLINE', pid: 99999, uptime: 42.5, version: '2.0.0' }));
       return;
     }
     res.writeHead(404);
@@ -457,7 +457,7 @@ test('register, interrupt, compact, peers (online & offline), and metrics (text 
   const peersServer = http.createServer((req, res) => {
     if (req.url === '/api/intercom/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ pid: process.pid, uptime: 10, version: '2.0.0' }));
+      res.end(JSON.stringify({ status: 'ONLINE', pid: process.pid, uptime: 10, version: '2.0.0' }));
       return;
     }
     if (req.url === '/api/intercom/peers') {
@@ -899,7 +899,7 @@ test('runDoctor covers DEGRADED (offline daemon, active lock, DLQ) and HEALTHY (
   const stubDaemon = http.createServer((req, res) => {
     if (req.url === '/api/intercom/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ pid: process.pid, uptime: 120, version: '2.0.0' }));
+      res.end(JSON.stringify({ status: 'ONLINE', pid: process.pid, uptime: 120, version: '2.0.0' }));
       return;
     }
     res.writeHead(404);
