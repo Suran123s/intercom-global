@@ -15,12 +15,116 @@ const {
   syncA2ATaskFromMeshAckAsync
 } = require('../bridges/a2a');
 const {
-  isAuthorizedRequest,
+  authenticateRequest,
+  issueScopedToken,
+  isStrictAgentAuthEnabled,
+  loadAuthToken,
   getSecurityHeaders,
   validateLoopbackHost,
   resolveCanonicalBaseUrl,
   sanitizeInterruptOptions
 } = require('../core/auth');
+
+function createForbiddenError(message) {
+  const err = new Error(message);
+  err.statusCode = 403;
+  return err;
+}
+
+function requireAdminPrincipal(principal) {
+  if (!principal || principal.role !== 'admin' || principal.isMaster !== true) {
+    throw createForbiddenError('Forbidden: master admin token required');
+  }
+}
+
+function enforceSenderPrincipal(principal, rawSender, options = {}) {
+  if (!principal) return rawSender;
+  const strictAgentAuth = isStrictAgentAuthEnabled(options.strictAgentAuth);
+  if (principal.role === 'observer') {
+    throw createForbiddenError('Forbidden: observer token is read-only');
+  }
+  if (principal.role === 'admin') {
+    if (strictAgentAuth && principal.isMaster) {
+      throw createForbiddenError('Forbidden: strict agent auth requires a scoped agent token');
+    }
+    return rawSender;
+  }
+  if (principal.role === 'agent') {
+    if (rawSender !== undefined && rawSender !== null && String(rawSender).trim() !== '') {
+      let cleanSender;
+      try {
+        cleanSender = validateAgentName(String(rawSender));
+      } catch {
+        throw createForbiddenError('Forbidden: sender does not match authenticated agent');
+      }
+      if (cleanSender !== principal.agent) {
+        throw createForbiddenError('Forbidden: sender does not match authenticated agent');
+      }
+    }
+    return principal.agent;
+  }
+  throw createForbiddenError('Forbidden: unsupported token scope');
+}
+
+function enforceAgentTargetAccess(principal, targetAgent, options = {}) {
+  if (!principal) return;
+  if (principal.role === 'admin') return;
+  if (principal.role === 'observer') {
+    if (options.allowObserverRead) return;
+    throw createForbiddenError('Forbidden: observer token is read-only');
+  }
+  if (principal.role === 'agent') {
+    if (targetAgent !== principal.agent) {
+      throw createForbiddenError('Forbidden: token is not authorized for requested agent');
+    }
+    return;
+  }
+  throw createForbiddenError('Forbidden: unsupported token scope');
+}
+
+function authorizeSsePrincipal(principal, { isObserver, agentName, strictAgentAuth } = {}) {
+  if (!principal) {
+    return { allowed: false, statusCode: 401, error: 'Unauthorized' };
+  }
+  if (isObserver) {
+    if (principal.role === 'observer' || principal.role === 'admin') {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: 'Forbidden: agent token cannot subscribe to observer stream'
+    };
+  }
+  if (principal.role === 'observer') {
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: 'Forbidden: observer token cannot attach to per-agent SSE stream'
+    };
+  }
+  if (principal.role === 'agent') {
+    if (agentName !== principal.agent) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: 'Forbidden: token is not authorized for requested agent'
+      };
+    }
+    return { allowed: true };
+  }
+  if (principal.role === 'admin') {
+    if (isStrictAgentAuthEnabled(strictAgentAuth) && principal.isMaster) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: 'Forbidden: strict agent auth requires a scoped agent token'
+      };
+    }
+    return { allowed: true };
+  }
+  return { allowed: false, statusCode: 403, error: 'Forbidden' };
+}
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB strict cap
 const BODY_TIMEOUT_MS = 10000;
@@ -190,6 +294,33 @@ async function handleHealth(req, res, ctx) {
   return sendJson(res, 200, { status: 'ONLINE', timestamp: new Date().toISOString() });
 }
 
+// 0b. Issue Scoped Token (Admin Only)
+async function handleIssueToken(req, res, ctx) {
+  try {
+    requireAdminPrincipal(ctx.principal);
+    const body = await parseJsonBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendError(res, 'Request body must be a JSON object', 400);
+    }
+    const rawScope = typeof body.scope === 'string' ? body.scope.trim().toLowerCase() : '';
+    if (rawScope !== 'agent' && rawScope !== 'observer') {
+      return sendError(res, 'Field "scope" must be "agent" or "observer"', 400);
+    }
+    const masterToken = (typeof ctx.authToken === 'string' && ctx.authToken.trim())
+      ? ctx.authToken.trim()
+      : loadAuthToken();
+    const issued = issueScopedToken(masterToken, {
+      scope: rawScope,
+      agent: body.agent,
+      sub: body.sub,
+      ttlSeconds: body.ttlSeconds !== undefined ? body.ttlSeconds : body.ttl
+    });
+    return sendJson(res, 200, issued);
+  } catch (err) {
+    sendError(res, err, err.statusCode || 400);
+  }
+}
+
 // 1. A2A Agent Card Discovery
 async function handleA2AAgentCard(req, res, ctx) {
   try {
@@ -203,6 +334,14 @@ async function handleA2AAgentCard(req, res, ctx) {
 
 // 2. A2A Send Message / Create Task / JSON-RPC 2.0 Dispatcher
 async function handleA2ASendMessage(req, res, ctx) {
+  if (ctx.principal) {
+    if (ctx.principal.role === 'observer') {
+      return sendError(res, 'Forbidden: observer token is read-only', 403);
+    }
+    if (ctx.principal.role === 'admin' && ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
+      return sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
+    }
+  }
   let parsed;
   try {
     parsed = await parseJsonBody(req);
@@ -213,13 +352,24 @@ async function handleA2ASendMessage(req, res, ctx) {
     return sendError(res, err, err.statusCode || 400);
   }
 
+  const scopedDispatch = (ctx.principal && ctx.principal.role === 'agent')
+    ? async (from, to, message, ...rest) => {
+        const boundFrom = enforceSenderPrincipal(ctx.principal, from, { strictAgentAuth: ctx.strictAgentAuth });
+        return ctx.dispatchMessage(boundFrom, to, message, ...rest);
+      }
+    : ctx.dispatchMessage;
+
   if (isJsonRpcRequest(parsed)) {
-    const rpcResponse = await handleA2AJsonRpc(parsed, ctx.dispatchMessage);
-    return sendJson(res, 200, rpcResponse);
+    try {
+      const rpcResponse = await handleA2AJsonRpc(parsed, scopedDispatch);
+      return sendJson(res, 200, rpcResponse);
+    } catch (err) {
+      return sendError(res, err, err.statusCode || 400);
+    }
   }
 
   try {
-    const task = await processA2AMessageAsync(parsed, ctx.dispatchMessage);
+    const task = await processA2AMessageAsync(parsed, scopedDispatch);
     sendJson(res, 200, task);
   } catch (err) {
     sendError(res, err, err.statusCode || 400);
@@ -275,21 +425,77 @@ async function handleGetDoctor(req, res, ctx) {
 // 4. Server-Sent Events (SSE) Stream
 async function handleEventsStream(req, res, ctx) {
   if (typeof ctx.handleSseConnect === 'function') {
-    return ctx.handleSseConnect(req, res, ctx.parsedUrl);
+    return ctx.handleSseConnect(req, res, ctx.parsedUrl, ctx.principal);
   }
 
-  // Prune dead or already-ended sockets before checking connection limit
-  if (ctx.sseClients) {
-    let pruned = false;
-    for (const client of Array.from(ctx.sseClients)) {
-      if (!client || client.destroyed || client.writableEnded || (client.socket && client.socket.destroyed)) {
-        ctx.sseClients.delete(client);
+  const rawAgentName = ctx.parsedUrl && ctx.parsedUrl.searchParams
+    ? ctx.parsedUrl.searchParams.get('agent')
+    : null;
+  const mode = ctx.parsedUrl && ctx.parsedUrl.searchParams
+    ? ctx.parsedUrl.searchParams.get('mode')
+    : null;
+  const isObserver = !rawAgentName || mode === 'observer';
+
+  let cleanAgent = null;
+  if (!isObserver) {
+    try {
+      cleanAgent = validateAgentName(rawAgentName);
+    } catch (e) {
+      return sendError(res, e.message, 400);
+    }
+  }
+
+  const authz = authorizeSsePrincipal(ctx.principal, {
+    isObserver,
+    agentName: cleanAgent,
+    strictAgentAuth: ctx.strictAgentAuth
+  });
+  if (!authz.allowed) {
+    return sendError(res, authz.error, authz.statusCode || 403);
+  }
+
+  const agentMap = ctx.agentSseClients instanceof Map ? ctx.agentSseClients : null;
+  const observerSet = ctx.observerSseClients instanceof Set
+    ? ctx.observerSseClients
+    : (ctx.sseClients instanceof Set ? ctx.sseClients : null);
+
+  const isDeadSocket = (client) => !client || client.destroyed || client.writableEnded || Boolean(client.socket && client.socket.destroyed);
+
+  const countTotalClients = () => {
+    let total = observerSet ? observerSet.size : 0;
+    if (agentMap) {
+      for (const clientSet of agentMap.values()) {
+        total += clientSet.size;
+      }
+    }
+    return total;
+  };
+
+  // Prune dead or already-ended sockets before checking connection limits
+  let pruned = false;
+  if (observerSet) {
+    for (const client of Array.from(observerSet)) {
+      if (isDeadSocket(client)) {
+        observerSet.delete(client);
         pruned = true;
       }
     }
-    if (pruned) {
-      try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
+  }
+  if (agentMap) {
+    for (const [agent, clientSet] of Array.from(agentMap.entries())) {
+      for (const client of Array.from(clientSet)) {
+        if (isDeadSocket(client)) {
+          clientSet.delete(client);
+          pruned = true;
+        }
+      }
+      if (clientSet.size === 0) {
+        agentMap.delete(agent);
+      }
     }
+  }
+  if (pruned) {
+    try { metrics.recordSseClientCount(countTotalClients()); } catch {}
   }
 
   const rawMax = ctx.maxSseClients !== undefined && ctx.maxSseClients !== null
@@ -298,7 +504,7 @@ async function handleEventsStream(req, res, ctx) {
   const parsedMax = Number(rawMax);
   const maxSseClients = (Number.isFinite(parsedMax) && parsedMax > 0 && Number.isInteger(parsedMax)) ? parsedMax : 100;
 
-  if (ctx.sseClients && ctx.sseClients.size >= maxSseClients) {
+  if (countTotalClients() >= maxSseClients) {
     try { metrics.recordSseRejection('global_limit'); } catch {}
     res.writeHead(429, getSecurityHeaders({
       'Content-Type': 'application/json',
@@ -309,6 +515,25 @@ async function handleEventsStream(req, res, ctx) {
     }));
   }
 
+  if (!isObserver && agentMap) {
+    const rawPerAgent = ctx.maxSseClientsPerAgent !== undefined && ctx.maxSseClientsPerAgent !== null
+      ? ctx.maxSseClientsPerAgent
+      : process.env.INTERCOM_MAX_SSE_CLIENTS_PER_AGENT;
+    const parsedPerAgent = Number(rawPerAgent);
+    const maxPerAgent = (Number.isFinite(parsedPerAgent) && parsedPerAgent > 0 && Number.isInteger(parsedPerAgent)) ? parsedPerAgent : 10;
+    const existingSet = agentMap.get(cleanAgent);
+    if (existingSet && existingSet.size >= maxPerAgent) {
+      try { metrics.recordSseRejection('per_agent_limit'); } catch {}
+      res.writeHead(429, getSecurityHeaders({
+        'Content-Type': 'application/json',
+        'Retry-After': '5'
+      }));
+      return res.end(JSON.stringify({
+        error: `Too Many Requests: per-agent SSE connection limit (${maxPerAgent}) reached for "${cleanAgent}"`
+      }));
+    }
+  }
+
   res.writeHead(200, getSecurityHeaders({
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-store, no-transform',
@@ -316,20 +541,40 @@ async function handleEventsStream(req, res, ctx) {
     'X-Accel-Buffering': 'no'
   }));
   try {
-    res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'connected', mode: isObserver ? 'observer' : 'agent', agent: cleanAgent, time: new Date().toISOString() })}\n\n`);
   } catch {
     try { res.destroy(); } catch {}
     return;
   }
-  ctx.sseClients.add(res);
-  try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
+
+  if (!isObserver && agentMap) {
+    if (!agentMap.has(cleanAgent)) {
+      agentMap.set(cleanAgent, new Set());
+    }
+    agentMap.get(cleanAgent).add(res);
+  } else if (observerSet) {
+    observerSet.add(res);
+  }
+  try { metrics.recordSseClientCount(countTotalClients()); } catch {}
 
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    if (ctx.sseClients.delete(res)) {
-      try { metrics.recordSseClientCount(ctx.sseClients.size); } catch {}
+    let deleted = false;
+    if (!isObserver && agentMap) {
+      const set = agentMap.get(cleanAgent);
+      if (set) {
+        deleted = set.delete(res);
+        if (set.size === 0) {
+          agentMap.delete(cleanAgent);
+        }
+      }
+    } else if (observerSet) {
+      deleted = observerSet.delete(res);
+    }
+    if (deleted) {
+      try { metrics.recordSseClientCount(countTotalClients()); } catch {}
     }
     req.removeListener('close', cleanup);
     req.removeListener('error', cleanup);
@@ -354,11 +599,50 @@ async function handleEventsStream(req, res, ctx) {
 async function handleIntercomSend(req, res, ctx) {
   try {
     const body = await parseJsonBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendError(res, 'Request body must be a JSON object', 400);
+    }
+    if (ctx.principal) {
+      if (ctx.principal.role === 'agent') {
+        if (body.sender !== undefined) {
+          enforceSenderPrincipal(ctx.principal, body.sender, { strictAgentAuth: ctx.strictAgentAuth });
+        }
+        if (body.from !== undefined) {
+          enforceSenderPrincipal(ctx.principal, body.from, { strictAgentAuth: ctx.strictAgentAuth });
+        }
+      } else {
+        enforceSenderPrincipal(ctx.principal, body.sender || body.from, { strictAgentAuth: ctx.strictAgentAuth });
+      }
+    }
+    const effectiveBody = (ctx.principal && ctx.principal.role === 'agent')
+      ? {
+          ...body,
+          sender: ctx.principal.agent,
+          from: ctx.principal.agent
+        }
+      : body;
+
+    if (ctx.principal && ctx.principal.role === 'agent' && String(effectiveBody.type || '').toLowerCase() === 'interrupt') {
+      const rawTarget = effectiveBody.recipient || effectiveBody.to;
+      if (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '') {
+        const cleanTarget = validateAgentName(String(rawTarget));
+        if (cleanTarget !== ctx.principal.agent) {
+          const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
+          const acl = loadMcpAcl();
+          if (!isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanTarget)) {
+            throw createForbiddenError(`Forbidden: agent "${ctx.principal.agent}" is not authorized to interrupt "${cleanTarget}"`);
+          }
+        }
+      }
+    }
+
     if (typeof ctx.handleSend === 'function') {
-      const result = await ctx.handleSend(body);
+      const result = await ctx.handleSend(effectiveBody, ctx.principal);
       return sendJson(res, 200, result);
     }
-    const { from, to, message } = body;
+    const from = effectiveBody.from || effectiveBody.sender;
+    const to = effectiveBody.to || effectiveBody.recipient;
+    const message = effectiveBody.message;
     if (!from || !to || !message) throw new Error('Missing from, to, or message fields');
     const msgObj = await ctx.dispatchMessage(from, to, message);
     return sendJson(res, 200, { status: 'delivered', to, messageId: msgObj.id, autoReply: ctx.AUTO_REPLY_ENABLED });
@@ -371,7 +655,20 @@ async function handleIntercomSend(req, res, ctx) {
 async function handleIntercomBroadcast(req, res, ctx) {
   try {
     const body = await parseJsonBody(req);
-    const { from, to, message } = body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendError(res, 'Request body must be a JSON object', 400);
+    }
+    if (ctx.principal && ctx.principal.role === 'agent') {
+      if (body.sender !== undefined) {
+        enforceSenderPrincipal(ctx.principal, body.sender, { strictAgentAuth: ctx.strictAgentAuth });
+      }
+      if (body.from !== undefined) {
+        enforceSenderPrincipal(ctx.principal, body.from, { strictAgentAuth: ctx.strictAgentAuth });
+      }
+    }
+    const boundFrom = enforceSenderPrincipal(ctx.principal, body.from || body.sender, { strictAgentAuth: ctx.strictAgentAuth });
+    const from = (ctx.principal && ctx.principal.role === 'agent') ? boundFrom : (body.from || body.sender);
+    const { to, message } = body;
     if (!from || !to || !message) throw new Error('Missing from, to, or message fields');
     const results = await broadcastToAgents(from, to, message, ctx.dispatchMessage);
     ctx.broadcastEvent('broadcast', { from, targets: to, message, results });
@@ -385,7 +682,20 @@ async function handleIntercomBroadcast(req, res, ctx) {
 async function handleChannelSend(req, res, ctx) {
   try {
     const body = await parseJsonBody(req);
-    const { channel, from, message } = body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendError(res, 'Request body must be a JSON object', 400);
+    }
+    if (ctx.principal && ctx.principal.role === 'agent') {
+      if (body.sender !== undefined) {
+        enforceSenderPrincipal(ctx.principal, body.sender, { strictAgentAuth: ctx.strictAgentAuth });
+      }
+      if (body.from !== undefined) {
+        enforceSenderPrincipal(ctx.principal, body.from, { strictAgentAuth: ctx.strictAgentAuth });
+      }
+    }
+    const boundFrom = enforceSenderPrincipal(ctx.principal, body.from || body.sender, { strictAgentAuth: ctx.strictAgentAuth });
+    const from = (ctx.principal && ctx.principal.role === 'agent') ? boundFrom : (body.from || body.sender);
+    const { channel, message } = body;
     if (!channel || !from || !message) throw new Error('Missing channel, from, or message fields');
     const msg = await sendChannelMessageAsync(channel, from, message);
     ctx.broadcastEvent('channel_message', msg);
@@ -447,6 +757,7 @@ async function handleReadInbox(req, res, ctx) {
   }
   try {
     const cleanAgent = validateAgentName(agent);
+    enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: true });
     const messages = await readInboxAsync(cleanAgent);
     const serialized = messages.map(m => (m && typeof m.toJSON === 'function' ? m.toJSON() : m));
     sendJson(res, 200, serialized);
@@ -467,6 +778,7 @@ async function handleClearInbox(req, res, ctx) {
       return sendError(res, 'agent query param or body field required', 400);
     }
     const cleanAgent = validateAgentName(agent);
+    enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: false });
     const cleared = await clearInbox(cleanAgent);
     sendJson(res, 200, { status: 'cleared', agent: cleanAgent, cleared });
   } catch (err) {
@@ -483,6 +795,7 @@ async function handleMarkInboxRead(req, res, ctx) {
       return sendError(res, 'agent field or query param required', 400);
     }
     const cleanAgent = validateAgentName(agent);
+    enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: false });
     const marked = await checkAndMarkReadAsync(cleanAgent);
     return sendJson(res, 200, { status: 'marked_read', agent: cleanAgent, count: marked.length, messages: marked });
   } catch (err) {
@@ -496,14 +809,16 @@ async function handleTaskAck(req, res, ctx) {
     const body = await parseJsonBody(req);
     const { agent, messageId, status, result } = body;
     if (!agent || !messageId) throw new Error('Missing agent or messageId');
+    const cleanAgent = validateAgentName(agent);
+    enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: false });
     const targetStatus = (status === undefined || status === null || status === '') ? 'COMPLETED' : status;
     validateMessageStatus(targetStatus);
-    const updated = await updateMessageStatusAsync(agent, messageId, targetStatus, result);
+    const updated = await updateMessageStatusAsync(cleanAgent, messageId, targetStatus, result);
     if (!updated) {
-      return sendError(res, `Message #${messageId} not found for agent ${agent}`, 404);
+      return sendError(res, `Message #${messageId} not found for agent ${cleanAgent}`, 404);
     }
     try {
-      await syncA2ATaskFromMeshAckAsync(agent, messageId, targetStatus, result, updated.statusUpdatedAt);
+      await syncA2ATaskFromMeshAckAsync(cleanAgent, messageId, targetStatus, result, updated.statusUpdatedAt);
     } catch (syncErr) {
       try { metrics.recordBackgroundError('a2a_ack_sync'); } catch {}
       logStructuredError({
@@ -539,13 +854,15 @@ async function handleTaskStatus(req, res, ctx) {
     if (!agent || !messageId) {
       return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
     }
-    const status = await getMessageStatusAsync(agent, messageId);
+    const cleanAgent = validateAgentName(agent);
+    enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: true });
+    const status = await getMessageStatusAsync(cleanAgent, messageId);
     if (!status) {
       return sendError(res, 'Message not found', 404);
     }
     sendJson(res, 200, status);
   } catch (err) {
-    sendError(res, err, err.name === 'SecurityError' ? 400 : 500);
+    sendError(res, err, err.statusCode || (err.name === 'SecurityError' ? 400 : 500));
   }
 }
 
@@ -561,16 +878,18 @@ async function handleGetDlq(req, res, ctx) {
 
 async function handleClearDlq(req, res, ctx) {
   try {
+    requireAdminPrincipal(ctx.principal);
     await clearDlqAsync();
     return sendJson(res, 200, { status: 'cleared' });
   } catch (err) {
-    sendError(res, err, 500);
+    sendError(res, err, err.statusCode || 500);
   }
 }
 
 // 14. Auto-Spawn Agent
 async function handleSpawnAgent(req, res, ctx) {
   try {
+    requireAdminPrincipal(ctx.principal);
     const body = await parseJsonBody(req);
     const { agent, visible, timeoutMs } = body;
     if (!agent) throw new Error('Missing agent field');
@@ -608,16 +927,44 @@ async function handleGetMetrics(req, res, ctx) {
 // 16. Interrupt Agent
 async function handleInterrupt(req, res, ctx) {
   try {
+    if (ctx.principal) {
+      if (ctx.principal.role === 'observer') {
+        throw createForbiddenError('Forbidden: observer token is read-only');
+      }
+      if (ctx.principal.role === 'admin' && ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
+        throw createForbiddenError('Forbidden: strict agent auth requires a scoped agent token');
+      }
+    }
     const body = await parseJsonBody(req);
+    const reqBody = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
+    const agent = reqBody.agent || reqBody.target;
+    const cleanAgent = validateAgentName(agent);
+
+    if (ctx.principal && ctx.principal.role === 'agent' && cleanAgent !== ctx.principal.agent) {
+      const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
+      const acl = loadMcpAcl();
+      if (!isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanAgent)) {
+        throw createForbiddenError(`Forbidden: agent "${ctx.principal.agent}" is not authorized to interrupt "${cleanAgent}"`);
+      }
+    }
+
+    const effectiveBody = (ctx.principal && ctx.principal.role === 'agent')
+      ? {
+          ...reqBody,
+          agent: cleanAgent,
+          options: {
+            ...(reqBody.options && typeof reqBody.options === 'object' && !Array.isArray(reqBody.options) ? reqBody.options : {}),
+            sender: ctx.principal.agent
+          }
+        }
+      : reqBody;
     if (typeof ctx.handleInterrupt === 'function') {
-      const result = await ctx.handleInterrupt(body);
+      const result = await ctx.handleInterrupt(effectiveBody, ctx.principal);
       return sendJson(res, 200, result);
     }
-    const agent = body.agent || body.target;
-    const reason = body.reason || 'User requested immediate interruption';
-    const cleanAgent = validateAgentName(agent);
+    const reason = effectiveBody.reason || 'User requested immediate interruption';
     const interrupter = require('../core/interrupter');
-    const safeOptions = sanitizeInterruptOptions(body.options);
+    const safeOptions = sanitizeInterruptOptions(effectiveBody.options);
     const details = await interrupter.interruptAgent(cleanAgent, reason, safeOptions);
     if (!interrupter.isSafePathInterruptPersisted(details)) {
       throw interrupter.createSafePathInterruptError(details);
@@ -653,6 +1000,11 @@ async function handleInterrupt(req, res, ctx) {
 
 // 17. Graceful Daemon Shutdown
 async function handleShutdown(req, res, ctx) {
+  try {
+    requireAdminPrincipal(ctx.principal);
+  } catch (err) {
+    return sendError(res, err, err.statusCode || 403);
+  }
   sendJson(res, 200, { status: 'SHUTTING_DOWN', message: 'Intercom daemon stopping gracefully' });
   if (typeof ctx.onShutdown === 'function') {
     const timer = setTimeout(() => {
@@ -671,6 +1023,12 @@ const routes = [
     route: '/api/intercom/health',
     match: pathname => pathname === '/health' || pathname === '/api/intercom/health',
     handler: handleHealth
+  },
+  {
+    method: 'POST',
+    route: '/api/intercom/auth/token',
+    match: pathname => pathname === '/api/intercom/auth/token',
+    handler: handleIssueToken
   },
   {
     method: 'GET',
@@ -864,16 +1222,21 @@ function handleRequest(req, res, ctx = {}) {
     method === 'GET' &&
     (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/api/intercom/health');
 
-  if (!isPublicHealthRoute && !isAuthorizedRequest(req, ctx.authToken)) {
-    httpTelemetry.route = 'unauthorized';
-    return sendError(res, 'Unauthorized', 401);
+  let authResult = null;
+  if (!isPublicHealthRoute) {
+    authResult = authenticateRequest(req, ctx.authToken);
+    if (!authResult.authorized) {
+      httpTelemetry.route = 'unauthorized';
+      return sendError(res, 'Unauthorized', 401);
+    }
   }
 
   const routeContext = {
     ...ctx,
     port: expectedPort,
     host,
-    parsedUrl
+    parsedUrl,
+    principal: authResult ? authResult.principal : null
   };
 
   for (const route of routes) {

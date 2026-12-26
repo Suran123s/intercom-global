@@ -31,7 +31,7 @@ const {
   listActiveAgents
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
-const { getAuthHeaders } = require('../core/auth');
+const { getAgentAuthHeaders } = require('../core/auth');
 const { readSafeJsonConfigSync } = require('../core/policy');
 const { safeAtomicWriteFileSync } = require('../core/safe-fs');
 const { getPort, getMeshDir } = require('../config');
@@ -425,7 +425,7 @@ function createMcpToolHandler(options = {}) {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...getAuthHeaders(daemonPort)
+              ...getAgentAuthHeaders(daemonPort)
             },
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)

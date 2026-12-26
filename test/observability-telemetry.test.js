@@ -141,8 +141,8 @@ describe('Prometheus Telemetry & Structured Error Observability', () => {
     iso.cleanup();
   });
 
-  test('All 24 routes declare static low-cardinality route templates and SSE routes are marked streaming', () => {
-    assert.equal(routes.length, 24);
+  test('All 25 routes declare static low-cardinality route templates and SSE routes are marked streaming', () => {
+    assert.equal(routes.length, 25);
     for (const r of routes) {
       assert.equal(typeof r.route, 'string', `Missing static route template on ${r.method}`);
       assert.ok(r.route.startsWith('/'), `Route template must start with /: ${r.route}`);

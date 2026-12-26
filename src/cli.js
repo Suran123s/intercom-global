@@ -28,7 +28,7 @@ const {
 } = require('./core/registry');
 const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
-const { getAuthHeaders } = require('./core/auth');
+const { getAgentAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 const { logStructuredError } = require('./core/metrics');
 const {
@@ -325,7 +325,7 @@ async function run(rawArgv = process.argv.slice(2)) {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...getAuthHeaders(daemonPort)
+              ...getAgentAuthHeaders(daemonPort)
             },
             body: JSON.stringify(envelope.toJSON()),
             signal: AbortSignal.timeout(1500)
@@ -466,7 +466,7 @@ async function run(rawArgv = process.argv.slice(2)) {
             method: 'GET',
             headers: {
               'Accept': 'text/event-stream',
-              ...getAuthHeaders(port)
+              ...getAgentAuthHeaders(port)
             }
           }, (res) => {
             if (res.statusCode !== 200) {
@@ -807,7 +807,7 @@ async function run(rawArgv = process.argv.slice(2)) {
         if (daemonStatus.running) {
           try {
             const res = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
-              headers: getAuthHeaders(port),
+              headers: getAgentAuthHeaders(port),
               signal: AbortSignal.timeout(1500)
             });
             if (res.ok) {
@@ -866,7 +866,7 @@ async function run(rawArgv = process.argv.slice(2)) {
             : `http://127.0.0.1:${port}/metrics`;
           try {
             const res = await fetch(endpoint, {
-              headers: getAuthHeaders(port),
+              headers: getAgentAuthHeaders(port),
               signal: AbortSignal.timeout(1500)
             });
             if (res.ok) {
