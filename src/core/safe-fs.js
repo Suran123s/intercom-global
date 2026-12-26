@@ -638,6 +638,148 @@ function safeRenameSync(srcPath, destPath, options = {}) {
 }
 
 /**
+ * Safely lists a directory after symlink verification on the path and its ancestors.
+ * @param {string} dirPath
+ * @param {object} [options]
+ * @returns {Promise<string[]|fs.Dirent[]>}
+ */
+async function safeReaddir(dirPath, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
+  const baseDir = opts.baseDir || null;
+  await assertNoSymlinkPath(dirPath, baseDir);
+  const fsOpts = {};
+  if (opts.withFileTypes !== undefined) fsOpts.withFileTypes = opts.withFileTypes;
+  if (opts.encoding !== undefined) fsOpts.encoding = opts.encoding;
+  if (opts.recursive !== undefined) fsOpts.recursive = opts.recursive;
+  return await fs.promises.readdir(dirPath, Object.keys(fsOpts).length > 0 ? fsOpts : undefined);
+}
+
+/**
+ * Synchronous variant of safeReaddir.
+ * @param {string} dirPath
+ * @param {object} [options]
+ * @returns {string[]|fs.Dirent[]}
+ */
+function safeReaddirSync(dirPath, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
+  const baseDir = opts.baseDir || null;
+  assertNoSymlinkPathSync(dirPath, baseDir);
+  const fsOpts = {};
+  if (opts.withFileTypes !== undefined) fsOpts.withFileTypes = opts.withFileTypes;
+  if (opts.encoding !== undefined) fsOpts.encoding = opts.encoding;
+  if (opts.recursive !== undefined) fsOpts.recursive = opts.recursive;
+  return fs.readdirSync(dirPath, Object.keys(fsOpts).length > 0 ? fsOpts : undefined);
+}
+
+/**
+ * Safely reads a file in fixed-size chunks backwards from EOF with symlink confinement and O_NOFOLLOW.
+ * Invokes `onChunk(chunkBuffer, offset, fileSize)` for each chunk from EOF toward offset 0;
+ * stops early if `onChunk` returns `false`.
+ * @param {string} filePath
+ * @param {(chunk: Buffer, offset: number, fileSize: number) => (boolean|void|Promise<boolean|void>)} onChunk
+ * @param {object} [options]
+ */
+async function safeReadReverseChunks(filePath, onChunk, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
+  const baseDir = opts.baseDir || null;
+  const rawChunkSize = Number(opts.chunkSize);
+  const chunkSize = (Number.isFinite(rawChunkSize) && rawChunkSize >= 1024)
+    ? Math.floor(rawChunkSize)
+    : 32768;
+
+  await assertNoSymlinkPath(filePath, baseDir);
+
+  let handle;
+  try {
+    const flags = (IS_WIN || !O_NOFOLLOW)
+      ? fs.constants.O_RDONLY
+      : (fs.constants.O_RDONLY | O_NOFOLLOW);
+    handle = await fs.promises.open(filePath, flags);
+    const stat = await handle.stat();
+    const fileSize = stat.size;
+    if (fileSize <= 0) return;
+
+    let position = fileSize;
+    while (position > 0) {
+      const readLen = Math.min(chunkSize, position);
+      position -= readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      let totalRead = 0;
+      while (totalRead < readLen) {
+        const res = await handle.read(buf, totalRead, readLen - totalRead, position + totalRead);
+        if (!res || res.bytesRead <= 0) break;
+        totalRead += res.bytesRead;
+      }
+      const chunk = totalRead === readLen ? buf : buf.subarray(0, totalRead);
+      const keepGoing = await onChunk(chunk, position, fileSize);
+      if (keepGoing === false) break;
+    }
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new SecurityError(`Symlink rejected during read: "${filePath}"`);
+    }
+    throw err;
+  } finally {
+    if (handle) {
+      try { await handle.close(); } catch {}
+    }
+  }
+}
+
+/**
+ * Synchronous variant of safeReadReverseChunks.
+ * @param {string} filePath
+ * @param {(chunk: Buffer, offset: number, fileSize: number) => (boolean|void)} onChunk
+ * @param {object} [options]
+ */
+function safeReadReverseChunksSync(filePath, onChunk, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
+  const baseDir = opts.baseDir || null;
+  const rawChunkSize = Number(opts.chunkSize);
+  const chunkSize = (Number.isFinite(rawChunkSize) && rawChunkSize >= 1024)
+    ? Math.floor(rawChunkSize)
+    : 32768;
+
+  assertNoSymlinkPathSync(filePath, baseDir);
+
+  let fd;
+  try {
+    const flags = (IS_WIN || !O_NOFOLLOW)
+      ? fs.constants.O_RDONLY
+      : (fs.constants.O_RDONLY | O_NOFOLLOW);
+    fd = fs.openSync(filePath, flags);
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize <= 0) return;
+
+    let position = fileSize;
+    while (position > 0) {
+      const readLen = Math.min(chunkSize, position);
+      position -= readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      let totalRead = 0;
+      while (totalRead < readLen) {
+        const bytesRead = fs.readSync(fd, buf, totalRead, readLen - totalRead, position + totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+      const chunk = totalRead === readLen ? buf : buf.subarray(0, totalRead);
+      const keepGoing = onChunk(chunk, position, fileSize);
+      if (keepGoing === false) break;
+    }
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new SecurityError(`Symlink rejected during read: "${filePath}"`);
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
  * Safely unlinks a file after symlink verification on the path and its ancestors.
  * @param {string} filePath
  * @param {object} [options]
@@ -949,8 +1091,12 @@ module.exports = {
   assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
+  safeReaddir,
+  safeReaddirSync,
   safeReadFile,
   safeReadFileSync,
+  safeReadReverseChunks,
+  safeReadReverseChunksSync,
   safeWriteFile,
   safeWriteFileSync,
   safeAppendFile,
