@@ -485,4 +485,124 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       assert.equal(tui.getState().peerFilterQuery, "");
     });
   });
+
+  describe("5. Target Dropdown Modal Key Trap & Overlay Precedence", () => {
+    it("blurs composer on open, traps printable/backspace/slash keys, keeps target dropdown visible, and restores focus on Escape", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: true,
+        composerFocusZone: "input",
+        composerBuffer: "draft",
+        slashMenuDismissed: false,
+        targetDropdownOpen: false
+      });
+
+      // Open target dropdown from a focused composer
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      const opened = tui.getState();
+      assert.equal(opened.targetDropdownOpen, true);
+      assert.equal(opened.composerFocused, false);
+      assert.equal(opened.composerFocusZone, "target");
+      assert.equal(opened.slashMenuOpen, false);
+
+      // Printable keys, Backspace, and "/" must be trapped without mutating composerBuffer
+      for (const [str, key] of [
+        ["h", { name: "h" }],
+        ["i", { name: "i" }],
+        ["!", { name: "!" }],
+        ["", { name: "backspace" }],
+        ["/", { name: "/" }]
+      ]) {
+        const res = await tui.handleKey(str, key);
+        assert.equal(res.handled, true);
+        assert.equal(res.action, "target_dropdown_noop");
+      }
+
+      const afterKeys = tui.getState();
+      assert.equal(afterKeys.composerBuffer, "draft");
+      assert.equal(afterKeys.targetDropdownOpen, true);
+      assert.equal(afterKeys.slashMenuOpen, false);
+
+      // Rendered frame must show the target dropdown and not the slash command menu
+      const frame = tui.stripAnsi(tui.renderFrame(100, 30));
+      assert.ok(frame.includes("Select Target"), "Target dropdown must remain visible");
+      assert.ok(!frame.includes("/msg"), "Slash menu must not override open target dropdown");
+
+      // Pressing Escape closes dropdown and restores composer focus for composer views
+      const escRes = await tui.handleKey("", { name: "escape" });
+      assert.equal(escRes.handled, true);
+      assert.equal(escRes.action, "close_target_dropdown");
+      const closed = tui.getState();
+      assert.equal(closed.targetDropdownOpen, false);
+      assert.equal(closed.composerFocused, true);
+      assert.equal(closed.composerFocusZone, "input");
+    });
+
+    it("keeps target dropdown visible when opened over a leading-slash draft and restores focus on toggle close", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: true,
+        composerFocusZone: "input",
+        composerBuffer: "/m",
+        slashMenuDismissed: false,
+        targetDropdownOpen: false
+      });
+
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, true);
+      assert.equal(tui.getState().composerFocused, false);
+      assert.equal(tui.getState().composerFocusZone, "target");
+
+      // Even if slashMenuDismissed is reset externally while dropdown is open, target dropdown wins precedence
+      tui.setState({ slashMenuDismissed: false });
+      const frame = tui.stripAnsi(tui.renderFrame(100, 30));
+      assert.ok(frame.includes("Select Target"), "Target dropdown must take visual precedence over slash menu");
+      assert.ok(!frame.includes("/msg"), "Slash menu must stay hidden while targetDropdownOpen is true");
+
+      // Closing via toggle_target_dropdown restores composer focus on composer views
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      const closed = tui.getState();
+      assert.equal(closed.targetDropdownOpen, false);
+      assert.equal(closed.composerFocused, true);
+      assert.equal(closed.composerFocusZone, "input");
+    });
+
+    it("blocks background draft edits even when setState sets both targetDropdownOpen and composerFocused true", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: true,
+        composerFocusZone: "input",
+        targetDropdownOpen: true,
+        composerBuffer: "keep",
+        slashMenuDismissed: false
+      });
+
+      const slashRes = await tui.handleKey("/", { name: "/" });
+      assert.equal(slashRes.handled, true);
+      assert.equal(slashRes.action, "target_dropdown_noop");
+
+      const bsRes = await tui.handleKey("", { name: "backspace" });
+      assert.equal(bsRes.handled, true);
+      assert.equal(bsRes.action, "target_dropdown_noop");
+
+      assert.equal(tui.getState().composerBuffer, "keep");
+      assert.equal(tui.getState().targetDropdownOpen, true);
+    });
+
+    it("preserves global Ctrl+B sidebar shortcut while targetDropdownOpen is true", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: false,
+        composerFocusZone: "target",
+        targetDropdownOpen: true,
+        rightSidebarOpen: false
+      });
+
+      const res = await tui.handleKey("\x02", { name: "b", ctrl: true });
+      assert.equal(res.handled, true);
+      assert.equal(res.action, "toggle_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, true);
+      assert.equal(tui.getState().targetDropdownOpen, true);
+    });
+  });
 });

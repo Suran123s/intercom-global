@@ -1,7 +1,7 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
 const { readInboxAsync, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
-const { metrics } = require('../core/metrics');
+const { metrics, logStructuredError } = require('../core/metrics');
 const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
 const {
@@ -62,6 +62,15 @@ function setCorsHeaders(req, res) {
 function sendError(res, err, statusCode = 400) {
   if (res.writableEnded || res.destroyed) return;
   const code = (err && Number.isInteger(err.statusCode)) ? err.statusCode : statusCode;
+  if (code >= 500) {
+    logStructuredError({
+      event: 'http_error',
+      method: res._intercomMethod,
+      route: res._intercomHttpTelemetry && res._intercomHttpTelemetry.route,
+      statusCode: code,
+      err
+    });
+  }
   const rawMessage = typeof err === 'string' ? err : (err && err.message ? err.message : 'Unknown error');
   const message = code >= 500 ? 'Internal server error' : rawMessage;
   if (!res.headersSent) {
@@ -495,7 +504,15 @@ async function handleTaskAck(req, res, ctx) {
     }
     try {
       await syncA2ATaskFromMeshAckAsync(agent, messageId, targetStatus, result, updated.statusUpdatedAt);
-    } catch {}
+    } catch (syncErr) {
+      try { metrics.recordBackgroundError('a2a_ack_sync'); } catch {}
+      logStructuredError({
+        event: 'background_error',
+        subsystem: 'a2a_ack_sync',
+        route: '/api/intercom/ack',
+        err: syncErr
+      });
+    }
     ctx.broadcastEvent('task_ack', updated);
     sendJson(res, 200, updated);
   } catch (err) {
@@ -506,8 +523,19 @@ async function handleTaskAck(req, res, ctx) {
 // 12. Task Status Check
 async function handleTaskStatus(req, res, ctx) {
   try {
-    const parts = ctx.parsedUrl.pathname.replace('/api/intercom/status/', '').split('/');
-    const [agent, messageId] = parts;
+    const suffix = ctx.parsedUrl.pathname.slice('/api/intercom/status/'.length);
+    const parts = suffix.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
+    }
+    let agent;
+    let messageId;
+    try {
+      agent = decodeURIComponent(parts[0]);
+      messageId = decodeURIComponent(parts[1]);
+    } catch {
+      return sendError(res, 'Malformed status URI encoding', 400);
+    }
     if (!agent || !messageId) {
       return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
     }
@@ -557,6 +585,15 @@ async function handleSpawnAgent(req, res, ctx) {
 async function handleGetMetrics(req, res, ctx) {
   try {
     const { metrics } = require('../core/metrics');
+    const format = (ctx && ctx.parsedUrl && ctx.parsedUrl.searchParams.get('format') || '').toLowerCase();
+    if (format === 'json') {
+      const snapshot = await metrics.getJsonSnapshotAsync({ forceRefresh: true });
+      return sendJson(res, 200, {
+        daemonRunning: true,
+        source: 'daemon',
+        ...snapshot
+      });
+    }
     const body = await metrics.formatPrometheusAsync();
     res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
     res.end(body);
@@ -602,140 +639,185 @@ async function handleShutdown(req, res, ctx) {
 const routes = [
   {
     method: 'GET',
+    route: '/api/intercom/health',
     match: pathname => pathname === '/health' || pathname === '/api/intercom/health',
     handler: handleHealth
   },
   {
     method: 'GET',
+    route: '/.well-known/agent.json',
     match: pathname => pathname === '/.well-known/agent.json' || pathname === '/a2a/agent-card' || pathname === '/a2a/v1/agent-card',
     handler: handleA2AAgentCard
   },
   {
     method: 'POST',
+    route: '/a2a/sendMessage',
     match: pathname => pathname === '/a2a/sendMessage' || pathname === '/a2a/v1/sendMessage' || pathname === '/a2a/tasks' || pathname === '/a2a/v1/tasks',
     handler: handleA2ASendMessage
   },
   {
     method: 'GET',
+    route: '/a2a/tasks/:taskId',
     match: pathname => pathname.startsWith('/a2a/tasks/') || pathname.startsWith('/a2a/v1/tasks/'),
     handler: handleA2AGetTask
   },
   {
     method: 'GET',
+    route: '/api/intercom/peers',
     match: pathname => pathname === '/api/intercom/peers',
     handler: handleGetPeers
   },
   {
     method: 'GET',
+    route: '/api/intercom/doctor',
     match: pathname => pathname === '/api/intercom/doctor',
     handler: handleGetDoctor
   },
   {
     method: 'GET',
+    route: '/api/intercom/events',
+    isStreaming: true,
     match: pathname => pathname === '/api/intercom/events' || pathname === '/api/intercom/stream',
     handler: handleEventsStream
   },
   {
     method: 'POST',
+    route: '/api/intercom/send',
     match: pathname => pathname === '/api/intercom/send' || pathname === '/messages',
     handler: handleIntercomSend
   },
   {
     method: 'POST',
+    route: '/api/intercom/broadcast',
     match: pathname => pathname === '/api/intercom/broadcast',
     handler: handleIntercomBroadcast
   },
   {
     method: 'POST',
+    route: '/api/intercom/channels/send',
     match: pathname => pathname === '/api/intercom/channels/send',
     handler: handleChannelSend
   },
   {
     method: 'GET',
+    route: '/api/intercom/channels',
     match: pathname => pathname === '/api/intercom/channels',
     handler: handleListChannels
   },
   {
     method: 'GET',
+    route: '/api/intercom/channels/:channel',
     match: pathname => pathname.startsWith('/api/intercom/channels/'),
     handler: handleReadChannel
   },
   {
     method: 'GET',
+    route: '/api/intercom/inbox',
     match: pathname => pathname === '/api/intercom/inbox',
     handler: handleReadInbox
   },
   {
     method: 'DELETE',
+    route: '/api/intercom/inbox',
     match: pathname => pathname === '/api/intercom/inbox',
     handler: handleClearInbox
   },
   {
     method: 'POST',
+    route: '/api/intercom/inbox/clear',
     match: pathname => pathname === '/api/intercom/inbox/clear',
     handler: handleClearInbox
   },
   {
     method: 'POST',
+    route: '/api/intercom/inbox/read',
     match: pathname => pathname === '/api/intercom/inbox/read',
     handler: handleMarkInboxRead
   },
   {
     method: 'POST',
+    route: '/api/intercom/ack',
     match: pathname => pathname === '/api/intercom/ack',
     handler: handleTaskAck
   },
   {
     method: 'GET',
+    route: '/api/intercom/status/:agent/:messageId',
     match: pathname => pathname.startsWith('/api/intercom/status/'),
     handler: handleTaskStatus
   },
   {
     method: 'GET',
+    route: '/api/intercom/dlq',
     match: pathname => pathname === '/api/intercom/dlq',
     handler: handleGetDlq
   },
   {
     method: 'POST',
+    route: '/api/intercom/dlq/clear',
     match: pathname => pathname === '/api/intercom/dlq/clear',
     handler: handleClearDlq
   },
   {
     method: 'POST',
+    route: '/api/intercom/spawn',
     match: pathname => pathname === '/api/intercom/spawn',
     handler: handleSpawnAgent
   },
   {
     method: 'POST',
+    route: '/api/intercom/interrupt',
     match: pathname => pathname === '/api/intercom/interrupt',
     handler: handleInterrupt
   },
   {
     method: 'POST',
+    route: '/api/intercom/shutdown',
     match: pathname => pathname === '/api/intercom/shutdown',
     handler: handleShutdown
   },
   {
     method: 'GET',
+    route: '/metrics',
     match: pathname => pathname === '/metrics' || pathname === '/api/intercom/metrics',
     handler: handleGetMetrics
   }
 ];
 
 function handleRequest(req, res, ctx = {}) {
+  const startMs = performance.now();
+  const method = (req.method || 'GET').toUpperCase();
+  const httpTelemetry = { route: 'unmatched', isStreaming: false };
+  res._intercomHttpTelemetry = httpTelemetry;
+  res._intercomMethod = method;
+
+  if (typeof res.on === 'function') {
+    res.on('finish', () => {
+      try {
+        const status = res.statusCode || 200;
+        const durationMs = Math.max(0, performance.now() - startMs);
+        metrics.recordHttpRequest(method, httpTelemetry.route, status, durationMs, {
+          observeDuration: !httpTelemetry.isStreaming
+        });
+      } catch {}
+    });
+  }
+
   const corsResult = setCorsHeaders(req, res);
   if (corsResult && corsResult.wildcardRejected) {
+    httpTelemetry.route = 'cors_rejected';
     return sendError(res, 'Forbidden: wildcard ALLOWED_ORIGINS=* is not permitted', 403);
   }
 
   const expectedPort = ctx.port || (req.socket && req.socket.localPort) || getPort();
   const hostValidation = validateLoopbackHost(req.headers && req.headers.host, expectedPort, expectedPort);
   if (!hostValidation.valid) {
+    httpTelemetry.route = 'host_rejected';
     return sendError(res, 'Forbidden: invalid Host header', 403);
   }
 
-  const method = (req.method || 'GET').toUpperCase();
   if (method === 'OPTIONS') {
+    httpTelemetry.route = 'cors_preflight';
     res.writeHead(204, getSecurityHeaders());
     return res.end();
   }
@@ -745,6 +827,7 @@ function handleRequest(req, res, ctx = {}) {
   try {
     parsedUrl = new URL(req.url || '/', host);
   } catch {
+    httpTelemetry.route = 'invalid_url';
     return sendError(res, 'Invalid request URL', 400);
   }
 
@@ -753,6 +836,7 @@ function handleRequest(req, res, ctx = {}) {
     (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/api/intercom/health');
 
   if (!isPublicHealthRoute && !isAuthorizedRequest(req, ctx.authToken)) {
+    httpTelemetry.route = 'unauthorized';
     return sendError(res, 'Unauthorized', 401);
   }
 
@@ -764,6 +848,8 @@ function handleRequest(req, res, ctx = {}) {
 
   for (const route of routes) {
     if (route.method === method && route.match(parsedUrl.pathname)) {
+      httpTelemetry.route = route.route;
+      httpTelemetry.isStreaming = Boolean(route.isStreaming);
       return Promise.resolve()
         .then(() => route.handler(req, res, routeContext))
         .catch((err) => {
@@ -773,12 +859,22 @@ function handleRequest(req, res, ctx = {}) {
           if (!res.headersSent) {
             sendError(res, err, code);
           } else {
+            if (code >= 500) {
+              logStructuredError({
+                event: 'http_error',
+                method,
+                route: httpTelemetry.route,
+                statusCode: code,
+                err
+              });
+            }
             try { res.end(); } catch {}
           }
         });
     }
   }
 
+  httpTelemetry.route = 'unmatched';
   return sendJson(res, 404, { error: `Not found: ${method} ${parsedUrl.pathname}` });
 }
 

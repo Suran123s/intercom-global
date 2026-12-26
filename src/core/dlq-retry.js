@@ -8,6 +8,7 @@ const {
   retryNtfsOperation,
   withLock,
   withLockSync,
+  renewLock,
   validateAgentName,
   resolveSafePath,
   atomicWriteFile,
@@ -27,6 +28,8 @@ const {
 } = require('./dlq');
 
 const CLAIM_LEASE_MS = 30000;
+const DEFAULT_MAX_BATCH_SIZE = 25;
+const DEFAULT_PHASE1_BUDGET_MS = 1500;
 
 function computeBackoffDelay(retryCount = 0, baseDelayMs = 50, maxDelayMs = 2000) {
   const count = Number.isFinite(retryCount) ? Math.max(0, retryCount) : 0;
@@ -91,6 +94,15 @@ class DlqRetryDaemon {
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
     this.baseDelayMs = options.baseDelayMs !== undefined ? options.baseDelayMs : 50;
     this.maxDelayMs = options.maxDelayMs !== undefined ? options.maxDelayMs : 2000;
+    this.maxBatchSize = (Number.isFinite(options.maxBatchSize) && options.maxBatchSize > 0)
+      ? Math.floor(options.maxBatchSize)
+      : DEFAULT_MAX_BATCH_SIZE;
+    this.phase1BudgetMs = (Number.isFinite(options.phase1BudgetMs) && options.phase1BudgetMs > 0)
+      ? options.phase1BudgetMs
+      : DEFAULT_PHASE1_BUDGET_MS;
+    this._scanCursor = null;
+    this._immediateTimer = null;
+    this._lastStoppedEarly = false;
     this.timer = null;
     this.running = false;
     this.isProcessing = false;
@@ -173,19 +185,60 @@ class DlqRetryDaemon {
     if (!fs.existsSync(this.dlqDir)) return;
 
     this.isProcessing = true;
+    this._lastStoppedEarly = false;
     const lockOpts = { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir };
-    try {
-      // Phase 1 (Short Lock): Scan, triage fatal/exhausted items, and claim ready items
-      const claimed = await withLock('dlq_storage', async () => {
-        if (!fs.existsSync(this.dlqDir)) return [];
-        const files = (await fs.promises.readdir(this.dlqDir)).filter(
-          (f) => f.endsWith('.json') && !f.startsWith('.')
-        );
-        this.stats.scanned += files.length;
-        const now = Date.now();
-        const ready = [];
+    const renewThresholdMs = Math.max(250, Math.floor(lockOpts.ttlMs / 2));
+    let stoppedEarly = false;
 
-        for (const file of files) {
+    try {
+      // Phase 1 (Bounded Short Lock): Scan from cursor, triage fatal/exhausted items, and claim up to maxBatchSize within phase1BudgetMs
+      const phase1Result = await withLock('dlq_storage', async (lockHandle) => {
+        if (!fs.existsSync(this.dlqDir)) {
+          this._scanCursor = null;
+          return { ready: [], stoppedEarly: false };
+        }
+        const files = (await fs.promises.readdir(this.dlqDir))
+          .filter((f) => f.endsWith('.json') && !f.startsWith('.'))
+          .sort();
+
+        if (files.length === 0) {
+          this._scanCursor = null;
+          return { ready: [], stoppedEarly: false };
+        }
+
+        let startIdx = 0;
+        if (this._scanCursor !== null) {
+          const nextIdx = files.findIndex((f) => f > this._scanCursor);
+          startIdx = nextIdx === -1 ? 0 : nextIdx;
+        }
+
+        const phase1Start = Date.now();
+        let lastRenewAt = phase1Start;
+        const ready = [];
+        let scannedInPass = 0;
+        let hitLimit = false;
+        let leaseLost = false;
+
+        for (let offset = 0; offset < files.length; offset++) {
+          const now = Date.now();
+          if (ready.length >= this.maxBatchSize || (now - phase1Start) >= this.phase1BudgetMs) {
+            hitLimit = true;
+            break;
+          }
+
+          if ((now - lastRenewAt) >= renewThresholdMs) {
+            const renewed = await renewLock(lockHandle, lockOpts.ttlMs);
+            if (!renewed) {
+              leaseLost = true;
+              break;
+            }
+            lastRenewAt = Date.now();
+          }
+
+          const file = files[(startIdx + offset) % files.length];
+          scannedInPass++;
+          this._scanCursor = file;
+
           const filePath = resolveSafePath(this.dlqDir, file);
           let item;
           try {
@@ -207,8 +260,11 @@ class DlqRetryDaemon {
           if (!transient) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned(errorReason || 'FATAL_ERROR'); } catch {}
             continue;
           }
 
@@ -222,12 +278,15 @@ class DlqRetryDaemon {
           if (retryCount >= this.maxRetries) {
             try {
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned('MAX_RETRIES_EXCEEDED'); } catch {}
             continue;
           }
 
-          // 4. Claim item with a short lease before releasing the storage lock
+          // 4. Claim item with a short lease before releasing the storage lock (transient lease write skips fsync)
           const claimToken = crypto.randomUUID();
           const claimedUntil = now + CLAIM_LEASE_MS;
           const cleanItem = { ...item };
@@ -239,20 +298,31 @@ class DlqRetryDaemon {
               ...cleanItem,
               claimToken,
               claimedUntil
-            }, null, 2));
+            }, null, 2), { baseDir: this.dlqDir, fsync: false });
             ready.push({ file, filePath, item: cleanItem, retryCount, claimToken });
-          } catch {}
+          } catch {
+            try { metrics.recordDlqIoError('claim_write'); } catch {}
+          }
         }
 
-        return ready;
+        this.stats.scanned += scannedInPass;
+        const moreRemaining = (hitLimit || leaseLost) && scannedInPass < files.length;
+        if (!moreRemaining) {
+          this._scanCursor = null;
+        }
+        return { ready, stoppedEarly: moreRemaining };
       }, lockOpts);
 
-      if (!claimed || claimed.length === 0) return;
+      const claimed = (phase1Result && phase1Result.ready) || [];
+      stoppedEarly = Boolean(phase1Result && phase1Result.stoppedEarly);
+      this._lastStoppedEarly = stoppedEarly;
 
-      // Phase 2 (Unlocked): Perform async delivery outside 'dlq_storage' lock
-      // Phase 3 (Short Lock): Commit delivery outcome back to DLQ storage
+      if (claimed.length === 0) return;
+
+      // Phase 2 (Unlocked): Perform async delivery outside 'dlq_storage' lock and collect outcomes
+      const outcomes = [];
       for (const entry of claimed) {
-        const { file, filePath, item, retryCount, claimToken } = entry;
+        const { item } = entry;
         let delivered = false;
         let deliveryError = null;
         const retryStartMs = performance.now();
@@ -271,40 +341,70 @@ class DlqRetryDaemon {
           deliveryError = err;
         }
 
-        await withLock('dlq_storage', async () => {
+        outcomes.push({
+          entry,
+          delivered,
+          deliveryError,
+          durationMs: Math.max(0.01, performance.now() - retryStartMs)
+        });
+      }
+
+      // Phase 3 (Single Batched Lock): Commit all delivery outcomes in one dlq_storage lock pass
+      await withLock('dlq_storage', async (lockHandle) => {
+        let lastRenewAt = Date.now();
+
+        for (const outcome of outcomes) {
+          if ((Date.now() - lastRenewAt) >= renewThresholdMs) {
+            const renewed = await renewLock(lockHandle, lockOpts.ttlMs);
+            if (!renewed) {
+              break;
+            }
+            lastRenewAt = Date.now();
+          }
+
+          const { entry, delivered, deliveryError, durationMs } = outcome;
+          const { file, filePath, item, retryCount, claimToken } = entry;
+
           // Verify the file still exists and belongs to our claim before mutating
           let current;
           try {
-            current = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
-          } catch {
+            current = JSON.parse(await safeReadFile(filePath, 'utf8', { baseDir: this.dlqDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             // File was concurrently removed/cleared; count success if delivered, otherwise do not resurrect
             if (delivered) {
               this.stats.retried++;
             }
-            return;
+            continue;
           }
 
           if (current.claimToken !== claimToken) {
-            return;
+            continue;
           }
 
           if (delivered) {
             try {
               await retryNtfsOperation(() => fs.promises.unlink(filePath));
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('unlink'); } catch {}
+            }
             this.stats.retried++;
-            metrics.recordMessageDelivered(
-              item.type || 'task_dispatch',
-              item.recipient || item.to || 'unknown',
-              'dlq_retried',
-              Math.max(0.01, performance.now() - retryStartMs)
-            );
-            return;
+            try {
+              metrics.recordMessageDelivered(
+                item.type || 'task_dispatch',
+                item.recipient || item.to || 'unknown',
+                'dlq_retried',
+                durationMs,
+                'dlq_retry'
+              );
+            } catch {}
+            continue;
           }
 
           const errMsg = (deliveryError && deliveryError.message)
             ? deliveryError.message
             : String(deliveryError);
+          try { metrics.recordDlqRetryFailure(deliveryError || errMsg); } catch {}
           const nextRetryCount = retryCount + 1;
           const isTransient = this.isTransientError(errMsg);
           const updated = {
@@ -319,23 +419,44 @@ class DlqRetryDaemon {
           delete updated.claimedUntil;
 
           if (!isTransient) {
-            // Fatal error on retry (e.g. SecurityError): poison-pill immediately
+            // Fatal error on retry (e.g. SecurityError): poison-pill immediately (durable fsync)
             try {
-              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
+              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2), {
+                baseDir: this.dlqDir,
+                fsync: true
+              });
               await this._moveToPoison(filePath, file);
-            } catch {}
+            } catch {
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+            }
             this.stats.poisoned++;
+            try { metrics.recordDlqPoisoned(deliveryError || errMsg); } catch {}
           } else {
             const delay = this.calculateBackoff(nextRetryCount);
             updated.nextRetryAt = Date.now() + delay;
             try {
-              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2));
-            } catch {}
+              await atomicWriteFile(filePath, JSON.stringify(updated, null, 2), {
+                baseDir: this.dlqDir,
+                fsync: true
+              });
+            } catch {
+              try { metrics.recordDlqIoError('reschedule_write'); } catch {}
+            }
           }
-        }, lockOpts);
-      }
+        }
+      }, lockOpts);
     } finally {
       this.isProcessing = false;
+      if (this.running && stoppedEarly && !this._immediateTimer) {
+        this._immediateTimer = setTimeout(async () => {
+          this._immediateTimer = null;
+          if (!this.running || this.isProcessing) return;
+          try {
+            await this.processDlqOnce(deliveryFn);
+          } catch {}
+        }, 0);
+        this._immediateTimer.unref?.();
+      }
     }
   }
 
@@ -346,7 +467,9 @@ class DlqRetryDaemon {
       if (this.isProcessing) return;
       try {
         await this.processDlqOnce();
-      } catch {}
+      } catch {
+        try { metrics.recordDlqIoError('poll_tick'); } catch {}
+      }
     }, intervalMs);
     this.timer.unref?.();
   }
@@ -356,6 +479,10 @@ class DlqRetryDaemon {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this._immediateTimer) {
+      clearTimeout(this._immediateTimer);
+      this._immediateTimer = null;
     }
   }
 }
