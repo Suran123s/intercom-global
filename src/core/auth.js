@@ -19,6 +19,24 @@ const BASE_SECURITY_HEADERS = Object.freeze({
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+const SCOPED_TOKEN_PREFIX = 'ic1';
+const VALID_TOKEN_SCOPES = new Set(['agent', 'observer', 'admin']);
+const BASE64URL_REGEX = /^[A-Za-z0-9_-]+$/;
+const DEFAULT_SCOPED_TOKEN_TTL_SECONDS = 3600; // 1 hour
+const MIN_SCOPED_TOKEN_TTL_SECONDS = 1;
+const MAX_SCOPED_TOKEN_TTL_SECONDS = 86400; // 24 hours
+
+function validateScopedAgentName(rawName) {
+  const { validateAgentName } = require('./mesh');
+  return validateAgentName(rawName);
+}
+
+function createAuthError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
 function generateBearerToken() {
   return crypto.randomBytes(32).toString('hex'); // 256-bit CSPRNG token
 }
@@ -75,10 +93,31 @@ function loadAuthToken(port = null, meshDir = getMeshDir()) {
 }
 
 /**
+ * Resolves the active bearer token for agent clients.
+ * Priority: INTERCOM_AGENT_TOKEN env var -> INTERCOM_API_TOKEN env var -> port-specific token file -> default daemon.token file.
+ */
+function loadAgentAuthToken(port = null, meshDir = getMeshDir()) {
+  const agentToken = process.env.INTERCOM_AGENT_TOKEN && process.env.INTERCOM_AGENT_TOKEN.trim();
+  if (agentToken) {
+    return agentToken;
+  }
+  return loadAuthToken(port, meshDir);
+}
+
+/**
  * Returns Authorization header object if a local bearer token is available.
  */
 function getAuthHeaders(port = null, meshDir = getMeshDir()) {
   const token = loadAuthToken(port, meshDir);
+  if (!token) return {};
+  return { Authorization: `Bearer ${token}` };
+}
+
+/**
+ * Returns Authorization header object preferring INTERCOM_AGENT_TOKEN ahead of INTERCOM_API_TOKEN/token files.
+ */
+function getAgentAuthHeaders(port = null, meshDir = getMeshDir()) {
+  const token = loadAgentAuthToken(port, meshDir);
   if (!token) return {};
   return { Authorization: `Bearer ${token}` };
 }
@@ -189,17 +228,228 @@ function verifyBearerToken(providedToken, expectedToken) {
 }
 
 /**
- * Verifies whether an incoming HTTP request carries a valid bearer token.
+ * Issues a stateless HMAC-SHA256 scoped token in `ic1.<payload>.<signature>` format
+ * signed with the daemon master token.
+ */
+function issueScopedToken(masterToken, options = {}) {
+  const secret = typeof masterToken === 'string' ? masterToken.trim() : '';
+  if (!secret) {
+    throw createAuthError('Master token is required to issue scoped tokens', 500);
+  }
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw createAuthError('Token options must be an object', 400);
+  }
+
+  const scope = typeof options.scope === 'string' ? options.scope.trim().toLowerCase() : '';
+  if (!VALID_TOKEN_SCOPES.has(scope)) {
+    throw createAuthError('Invalid token scope: must be one of "agent", "observer", or "admin"', 400);
+  }
+
+  const rawSub = options.agent !== undefined ? options.agent : options.sub;
+  let sub = null;
+  if (scope === 'agent') {
+    if (typeof rawSub !== 'string' || !rawSub.trim()) {
+      throw createAuthError('Field "agent" (or "sub") is required for agent-scoped tokens', 400);
+    }
+    try {
+      sub = validateScopedAgentName(rawSub);
+    } catch (err) {
+      throw createAuthError(err && err.message ? err.message : 'Invalid agent name', 400);
+    }
+  } else if (rawSub !== undefined && rawSub !== null && rawSub !== '') {
+    throw createAuthError(`Field "agent" (or "sub") must be null or omitted for "${scope}" scope`, 400);
+  }
+
+  const rawTtl = options.ttlSeconds !== undefined ? options.ttlSeconds : options.ttl;
+  let ttlSeconds = DEFAULT_SCOPED_TOKEN_TTL_SECONDS;
+  if (rawTtl !== undefined && rawTtl !== null && rawTtl !== '') {
+    const parsedTtl = Number(rawTtl);
+    if (
+      !Number.isFinite(parsedTtl) ||
+      !Number.isInteger(parsedTtl) ||
+      parsedTtl < MIN_SCOPED_TOKEN_TTL_SECONDS ||
+      parsedTtl > MAX_SCOPED_TOKEN_TTL_SECONDS
+    ) {
+      throw createAuthError(
+        `Field "ttlSeconds" must be an integer between ${MIN_SCOPED_TOKEN_TTL_SECONDS} and ${MAX_SCOPED_TOKEN_TTL_SECONDS}`,
+        400
+      );
+    }
+    ttlSeconds = parsedTtl;
+  }
+
+  const nowSeconds = Number.isInteger(options.nowSeconds)
+    ? options.nowSeconds
+    : Math.floor(Date.now() / 1000);
+  const iat = nowSeconds;
+  const exp = iat + ttlSeconds;
+
+  const claims = { sub, scope, iat, exp };
+  const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signingInput = `${SCOPED_TOKEN_PREFIX}.${payloadB64}`;
+  const signatureB64 = crypto
+    .createHmac('sha256', secret)
+    .update(signingInput, 'utf8')
+    .digest('base64url');
+
+  return {
+    token: `${signingInput}.${signatureB64}`,
+    scope,
+    agent: scope === 'agent' ? sub : null,
+    sub,
+    iat,
+    exp,
+    expiresAt: new Date(exp * 1000).toISOString()
+  };
+}
+
+/**
+ * Verifies a stateless `ic1.<payload>.<signature>` HMAC-SHA256 scoped token.
+ * Fails closed (returns null) on any signature, structural, claim, or expiry error.
+ */
+function verifyScopedToken(token, masterToken, options = {}) {
+  if (typeof token !== 'string' || typeof masterToken !== 'string') return null;
+  const secret = masterToken.trim();
+  if (!secret || !token) return null;
+
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [prefix, payloadB64, signatureB64] = parts;
+  if (prefix !== SCOPED_TOKEN_PREFIX) return null;
+  if (!payloadB64 || !signatureB64) return null;
+  if (!BASE64URL_REGEX.test(payloadB64) || !BASE64URL_REGEX.test(signatureB64)) return null;
+
+  let providedSig;
+  try {
+    providedSig = Buffer.from(signatureB64, 'base64url');
+  } catch {
+    return null;
+  }
+  if (providedSig.length !== 32 || providedSig.toString('base64url') !== signatureB64) {
+    return null;
+  }
+
+  const signingInput = `${prefix}.${payloadB64}`;
+  const expectedSig = crypto
+    .createHmac('sha256', secret)
+    .update(signingInput, 'utf8')
+    .digest();
+
+  if (expectedSig.length !== providedSig.length || !crypto.timingSafeEqual(providedSig, expectedSig)) {
+    return null;
+  }
+
+  let claims;
+  try {
+    const rawJson = Buffer.from(payloadB64, 'base64url').toString('utf8');
+    claims = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+
+  if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+    return null;
+  }
+
+  const { sub, scope, iat, exp } = claims;
+  if (typeof scope !== 'string' || !VALID_TOKEN_SCOPES.has(scope)) {
+    return null;
+  }
+  if (!Number.isInteger(iat) || !Number.isInteger(exp) || exp <= iat) {
+    return null;
+  }
+
+  const nowSeconds = Number.isInteger(options.nowSeconds)
+    ? options.nowSeconds
+    : Math.floor(Date.now() / 1000);
+  if (nowSeconds >= exp) {
+    return null;
+  }
+
+  if (scope === 'agent') {
+    if (typeof sub !== 'string' || !sub.trim()) return null;
+    try {
+      const cleanSub = validateScopedAgentName(sub);
+      if (cleanSub !== sub) return null;
+    } catch {
+      return null;
+    }
+  } else if (sub !== null) {
+    return null;
+  }
+
+  return {
+    role: scope,
+    scope,
+    agent: scope === 'agent' ? sub : null,
+    sub,
+    tokenType: 'scoped',
+    isMaster: false,
+    iat,
+    exp
+  };
+}
+
+/**
+ * Authenticates an incoming HTTP request using either the daemon master token
+ * (role: 'admin') or a valid unexpired HMAC-signed scoped token.
  * Fail-closed when no expected token is configured or available.
  */
-function isAuthorizedRequest(req, expectedToken = null) {
+function authenticateRequest(req, expectedToken = null, options = {}) {
   const target = (typeof expectedToken === 'string' && expectedToken.trim())
     ? expectedToken.trim()
     : loadAuthToken();
-  if (!target) return false;
+  if (!target) {
+    return { authorized: false, principal: null, reason: 'no_server_token' };
+  }
+
   const provided = extractBearerToken(req);
-  if (!provided) return false;
-  return verifyBearerToken(provided, target);
+  if (!provided) {
+    return { authorized: false, principal: null, reason: 'missing_token' };
+  }
+
+  if (verifyBearerToken(provided, target)) {
+    return {
+      authorized: true,
+      principal: {
+        role: 'admin',
+        scope: 'admin',
+        agent: null,
+        sub: null,
+        tokenType: 'master',
+        isMaster: true
+      }
+    };
+  }
+
+  if (provided.startsWith(`${SCOPED_TOKEN_PREFIX}.`)) {
+    const scopedPrincipal = verifyScopedToken(provided, target, options);
+    if (scopedPrincipal) {
+      return {
+        authorized: true,
+        principal: scopedPrincipal
+      };
+    }
+  }
+
+  return { authorized: false, principal: null, reason: 'invalid_token' };
+}
+
+/**
+ * Returns whether strict agent auth mode is enabled (rejecting raw master tokens
+ * on agent-only SSE or send calls).
+ */
+function isStrictAgentAuthEnabled(override = undefined) {
+  if (typeof override === 'boolean') return override;
+  return String(process.env.INTERCOM_STRICT_AGENT_AUTH || '').trim().toLowerCase() === 'true';
+}
+
+/**
+ * Verifies whether an incoming HTTP request carries a valid bearer token.
+ * Backward-compatible wrapper around authenticateRequest.
+ */
+function isAuthorizedRequest(req, expectedToken = null) {
+  return authenticateRequest(req, expectedToken).authorized;
 }
 
 /**
@@ -306,16 +556,27 @@ function sanitizeInterruptOptions(rawOptions) {
 
 module.exports = {
   BASE_SECURITY_HEADERS,
+  SCOPED_TOKEN_PREFIX,
+  VALID_TOKEN_SCOPES,
+  DEFAULT_SCOPED_TOKEN_TTL_SECONDS,
+  MIN_SCOPED_TOKEN_TTL_SECONDS,
+  MAX_SCOPED_TOKEN_TTL_SECONDS,
   generateBearerToken,
   getDefaultTokenPath,
   getPortTokenPath,
   loadAuthToken,
+  loadAgentAuthToken,
   getAuthHeaders,
+  getAgentAuthHeaders,
   initServerAuthToken,
   persistServerAuthToken,
   cleanupServerAuthToken,
   extractBearerToken,
   verifyBearerToken,
+  issueScopedToken,
+  verifyScopedToken,
+  authenticateRequest,
+  isStrictAgentAuthEnabled,
   isAuthorizedRequest,
   getSecurityHeaders,
   validateLoopbackHost,

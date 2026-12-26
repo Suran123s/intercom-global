@@ -25,7 +25,8 @@ const {
   persistServerAuthToken,
   cleanupServerAuthToken,
   getAuthHeaders,
-  isAuthorizedRequest,
+  authenticateRequest,
+  isStrictAgentAuthEnabled,
   getSecurityHeaders,
   sanitizeInterruptOptions
 } = require('./auth');
@@ -104,6 +105,7 @@ class IntercomDaemon {
       : {};
     this._compactFn = typeof options.compactMailboxes === 'function' ? options.compactMailboxes : compactMailboxes;
     this._explicitAuthToken = options.authToken || null;
+    this.strictAgentAuth = typeof options.strictAgentAuth === 'boolean' ? options.strictAgentAuth : undefined;
     this.authToken = null;
     this._ownedTokenFiles = [];
     this._writeMessage = typeof options.writeMessage === 'function' ? options.writeMessage : writeMessage;
@@ -355,6 +357,7 @@ class IntercomDaemon {
     return handleRequest(req, res, {
       AUTO_REPLY_ENABLED: false,
       authToken: this.authToken,
+      strictAgentAuth: this.strictAgentAuth,
       sseClients: new Set(),
       getHealth: () => ({
         status: 'ONLINE',
@@ -369,14 +372,14 @@ class IntercomDaemon {
         registeredAgents: await listActiveAgents(),
         mailboxes: await listActiveMailboxes()
       }),
-      handleSend: (body) => this.handleSend(body),
-      handleSseConnect: (rq, rs, parsedUrl) => {
+      handleSend: (body, principal) => this.handleSend(body, principal),
+      handleSseConnect: (rq, rs, parsedUrl, principal) => {
         const agentName = parsedUrl.searchParams ? parsedUrl.searchParams.get('agent') : null;
         const mode = parsedUrl.searchParams ? parsedUrl.searchParams.get('mode') : null;
         if (!agentName || mode === 'observer') {
-          return this.handleObserverSseConnect(rq, rs);
+          return this.handleObserverSseConnect(rq, rs, principal);
         }
-        return this.handleSseConnect(agentName, rq, rs);
+        return this.handleSseConnect(agentName, rq, rs, principal);
       },
       handleInterrupt: (body) => this.handleInterrupt(body),
       onShutdown: () => this.stop(),
@@ -427,12 +430,45 @@ class IntercomDaemon {
   /**
    * Handles message send with Fast-Path in-memory delivery and durable Safe-Path discrete persistence
    */
-  async handleSend(body = {}) {
+  async handleSend(body = {}, principal = null) {
     const startMs = performance.now();
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       const err = new Error('Request body must be a JSON object');
       err.statusCode = 400;
       throw err;
+    }
+
+    if (principal) {
+      if (principal.role === 'observer') {
+        const err = new Error('Forbidden: observer token is read-only');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (principal.role === 'admin' && principal.isMaster && isStrictAgentAuthEnabled(this.strictAgentAuth)) {
+        const err = new Error('Forbidden: strict agent auth requires a scoped agent token');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (principal.role === 'agent') {
+        for (const candidate of [body.sender, body.from]) {
+          if (candidate !== undefined && candidate !== null && String(candidate).trim() !== '') {
+            let cleanSender;
+            try {
+              cleanSender = validateAgentName(String(candidate));
+            } catch {
+              const err = new Error('Forbidden: sender does not match authenticated agent');
+              err.statusCode = 403;
+              throw err;
+            }
+            if (cleanSender !== principal.agent) {
+              const err = new Error('Forbidden: sender does not match authenticated agent');
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+        }
+        body = { ...body, sender: principal.agent, from: principal.agent };
+      }
     }
 
     let envelope;
@@ -560,7 +596,22 @@ class IntercomDaemon {
   /**
    * Handles observer SSE connection (no agent inbox draining; receives live mesh traffic)
    */
-  handleObserverSseConnect(req, res) {
+  handleObserverSseConnect(req, res, principal = null) {
+    let resolvedPrincipal = principal;
+    if (!resolvedPrincipal) {
+      const auth = authenticateRequest(req, this.authToken);
+      if (!auth.authorized) {
+        sendError(res, 'Unauthorized', 401);
+        return;
+      }
+      resolvedPrincipal = auth.principal;
+    }
+
+    if (resolvedPrincipal.role !== 'observer' && resolvedPrincipal.role !== 'admin') {
+      sendError(res, 'Forbidden: agent token cannot subscribe to observer stream', 403);
+      return;
+    }
+
     this._pruneDeadSseClients();
     if (this._getTotalSseClientCount() >= this.maxSseClients) {
       this._sendSseLimitExceeded(res, `Too Many Requests: global SSE connection limit (${this.maxSseClients}) reached`, 'global_limit');
@@ -611,10 +662,15 @@ class IntercomDaemon {
   /**
    * Handles SSE connection registration and inbox backlog draining
    */
-  async handleSseConnect(rawAgentName, req, res) {
-    if (!isAuthorizedRequest(req, this.authToken)) {
-      sendError(res, 'Unauthorized', 401);
-      return;
+  async handleSseConnect(rawAgentName, req, res, principal = null) {
+    let resolvedPrincipal = principal;
+    if (!resolvedPrincipal) {
+      const auth = authenticateRequest(req, this.authToken);
+      if (!auth.authorized) {
+        sendError(res, 'Unauthorized', 401);
+        return;
+      }
+      resolvedPrincipal = auth.principal;
     }
 
     let agentName;
@@ -622,6 +678,19 @@ class IntercomDaemon {
       agentName = validateAgentName(rawAgentName);
     } catch (e) {
       this.sendJson(res, 400, { error: e.message });
+      return;
+    }
+
+    if (resolvedPrincipal.role === 'observer') {
+      sendError(res, 'Forbidden: observer token cannot attach to per-agent SSE stream', 403);
+      return;
+    }
+    if (resolvedPrincipal.role === 'agent' && resolvedPrincipal.agent !== agentName) {
+      sendError(res, 'Forbidden: token is not authorized for requested agent', 403);
+      return;
+    }
+    if (resolvedPrincipal.role === 'admin' && resolvedPrincipal.isMaster && isStrictAgentAuthEnabled(this.strictAgentAuth)) {
+      sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
       return;
     }
 
