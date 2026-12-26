@@ -460,6 +460,11 @@ async function run(rawArgv = process.argv.slice(2)) {
             console.log(`[DAEMON] Daemon is already running on port ${port} (PID: ${status.details?.pid})`);
             return;
           }
+          if (status.conflict) {
+            console.error(`[DAEMON ERROR] Port conflict on 127.0.0.1:${port}: another non-Intercom server is occupying this port (${status.reason || 'unexpected HTTP response'}). Stop the conflicting process or choose another port with --port.`);
+            process.exitCode = 1;
+            return;
+          }
 
           // Launch detached daemon process
           const child = spawn(process.execPath, [__filename, '__daemon_run', `--port=${port}`], {
@@ -471,6 +476,7 @@ async function run(rawArgv = process.argv.slice(2)) {
 
           // Wait up to 3 seconds for health verification
           let started = false;
+          let conflictReason = null;
           for (let i = 0; i < 15; i++) {
             await new Promise(r => setTimeout(r, 200));
             const check = await getDaemonStatus(port);
@@ -479,8 +485,15 @@ async function run(rawArgv = process.argv.slice(2)) {
               started = true;
               break;
             }
+            if (check.conflict) {
+              conflictReason = check.reason || 'unexpected HTTP response';
+              break;
+            }
           }
-          if (!started) {
+          if (conflictReason) {
+            console.error(`[DAEMON ERROR] Port conflict on 127.0.0.1:${port}: another non-Intercom server is occupying this port (${conflictReason}). Stop the conflicting process or choose another port with --port.`);
+            process.exitCode = 1;
+          } else if (!started) {
             console.error('[DAEMON ERROR] Failed to verify daemon startup within 3s');
             process.exitCode = 1;
           }
@@ -512,6 +525,8 @@ async function run(rawArgv = process.argv.slice(2)) {
             console.log(`  PID    : ${status.details?.pid}`);
             console.log(`  Uptime : ${Math.floor(status.details?.uptime || 0)}s`);
             console.log(`  Version: ${status.details?.version}`);
+          } else if (status.conflict) {
+            console.log(`[DAEMON PORT CONFLICT] 127.0.0.1:${port} is occupied by a non-Intercom server (${status.reason || 'unexpected HTTP response'})`);
           } else {
             console.log(`[DAEMON OFFLINE] No daemon responding on 127.0.0.1:${port}`);
           }
@@ -617,6 +632,11 @@ async function run(rawArgv = process.argv.slice(2)) {
         console.log(`  Interrupted: ${result.interrupted}`);
         console.log(`  Method     : ${result.method}`);
         console.log(`  Details    :`, JSON.stringify(result.details, null, 2));
+        if (!result.interrupted) {
+          const cause = (result.details && (result.details.meshError || result.details.httpError)) || 'all interrupt tiers failed';
+          console.error(`[INTERRUPT ERROR] Failed to interrupt agent "${agent}": ${cause}`);
+          process.exitCode = 1;
+        }
         break;
       }
 
@@ -694,7 +714,9 @@ async function run(rawArgv = process.argv.slice(2)) {
           ? parsedPort
           : getPort();
         const daemonStatus = await getDaemonStatus(port);
-        let fallbackReason = 'daemon offline';
+        let fallbackReason = daemonStatus.conflict
+          ? `port conflict: ${daemonStatus.reason || 'non-Intercom server'}`
+          : 'daemon offline';
 
         if (daemonStatus.running) {
           const endpoint = flags.json
@@ -1583,6 +1605,8 @@ async function runDoctor() {
   if (status.running) {
     console.log(`  Local HTTP Daemon (:${port})    : ONLINE (PID ${status.details?.pid}, Uptime: ${Math.floor(status.details?.uptime || 0)}s)`);
     console.log(`  SSE Event Stream             : READY (http://127.0.0.1:${port}/api/intercom/events)`);
+  } else if (status.conflict) {
+    console.log(`  Local HTTP Daemon (:${port})    : PORT CONFLICT (Non-Intercom server on port ${port}: ${status.reason || 'unexpected HTTP response'})`);
   } else {
     console.log(`  Local HTTP Daemon (:${port})    : OFFLINE (Start via 'intercom daemon start')`);
   }
@@ -1612,6 +1636,7 @@ async function runDoctor() {
 
   let activeLocks = 0;
   let dlqCount = 0;
+  let dlqPoisonCount = 0;
   if (meshSecurityError) {
     console.log(`  Registry Active Agents       : SKIPPED (unsafe mesh directory rejected)`);
     console.log(`  Inbox Queues                 : SKIPPED (unsafe mesh directory rejected)`);
@@ -1627,18 +1652,21 @@ async function runDoctor() {
     const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
     console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
 
-    const locksDir = path.join(meshDir, 'locks');
-    if (fs.existsSync(locksDir)) {
-      const files = fs.readdirSync(locksDir);
-      activeLocks = files.filter(f => f.endsWith('.lock')).length;
-    }
-    console.log(`  CAS Locks                    : ${activeLocks === 0 ? 'CLEAN (0 active locks)' : `${activeLocks} active locks`}`);
+    const { metrics } = require('./core/metrics');
+    const fsGauges = await metrics.gatherFilesystemGauges(meshDir, {
+      includeMailboxCounts: false,
+      forceRefresh: true
+    });
+    activeLocks = fsGauges.activeLocks;
+    dlqCount = fsGauges.dlqCount;
+    dlqPoisonCount = fsGauges.dlqPoisonCount;
 
-    const dlqDir = path.join(meshDir, 'dlq');
-    if (fs.existsSync(dlqDir)) {
-      dlqCount = fs.readdirSync(dlqDir).filter(f => f.endsWith('.json')).length;
+    console.log(`  CAS Locks                    : ${activeLocks === 0 ? 'CLEAN (0 active locks)' : `${activeLocks} active locks`}`);
+    if (dlqCount === 0 && dlqPoisonCount === 0) {
+      console.log(`  Dead Letter Queue (DLQ)      : CLEAN (0 failed messages, 0 poison-pill quarantined)\n`);
+    } else {
+      console.log(`  Dead Letter Queue (DLQ)      : ${dlqCount} failed messages, ${dlqPoisonCount} poison-pill quarantined\n`);
     }
-    console.log(`  Dead Letter Queue (DLQ)      : ${dlqCount === 0 ? 'CLEAN (0 failed messages)' : `${dlqCount} failed messages`}\n`);
   }
 
   // 3. External Cloud & Harness Integrations
@@ -1663,15 +1691,20 @@ async function runDoctor() {
   } else if (!meshWritable) {
     issues.push('mesh directory not writable');
   }
-  if (!status.running) issues.push('HTTP daemon offline');
+  if (status.conflict) {
+    issues.push(`HTTP daemon port conflict on :${port} (${status.reason || 'non-Intercom server'})`);
+  } else if (!status.running) {
+    issues.push('HTTP daemon offline');
+  }
   if (activeLocks > 0) issues.push(`${activeLocks} active CAS lock(s)`);
   if (dlqCount > 0) issues.push(`${dlqCount} DLQ message(s)`);
+  if (dlqPoisonCount > 0) issues.push(`${dlqPoisonCount} quarantined poison-pill message(s)`);
 
   let resultLine;
   if (!meshWritable) {
     resultLine = `Result: UNHEALTHY - ${issues.join('; ')}`;
     process.exitCode = 1;
-  } else if (status.running && activeLocks === 0 && dlqCount === 0) {
+  } else if (status.running && activeLocks === 0 && dlqCount === 0 && dlqPoisonCount === 0) {
     resultLine = 'Result: HEALTHY - HTTP Daemon and Discrete File-Mesh operating normally.';
   } else {
     resultLine = `Result: DEGRADED - File-Mesh ready; notices: ${issues.join(', ')}.`;
