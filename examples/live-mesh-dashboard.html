@@ -90,7 +90,7 @@ input,textarea,select{background:#161b22;border:1px solid var(--border);color:va
 input:focus,textarea:focus,select:focus{border-color:var(--accent)}
 textarea{resize:vertical;min-height:56px}
 .btn{padding:7px 16px;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;border:none;transition:.15s;font-family:inherit}
-.btn-primary{background:#1f7a32;color:#ffffff}.btn-primary:hover{background:#2ea043}
+.btn-primary{background:#1f7a32;color:#ffffff}.btn-primary:hover{background:#196c2e}
 .btn-secondary{background:#21262d;color:#f0f6fc;border:1px solid var(--border)}.btn-secondary:hover{background:#30363d}
 .btn-danger{background:#b62324;color:#ffffff}.btn-danger:hover{background:#d1242f}
 .btn-sm{padding:4px 10px;font-size:12px}
@@ -136,6 +136,10 @@ textarea{resize:vertical;min-height:56px}
   .send-row{flex-direction:column;align-items:stretch;gap:4px}
   .send-label{width:auto;text-align:left}
   .send-row-top .send-label{margin-top:0}
+}
+@media (prefers-reduced-motion: reduce){
+  .msg-card,.toast,.spinner{animation:none}
+  .agent-item,.btn,.tab{transition:none}
 }
 </style>
 </head>

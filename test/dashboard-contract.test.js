@@ -124,6 +124,7 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
   elements.get('clear-btn').classList.add('hidden');
 
   const timers = [];
+  const intervals = [];
   const windowListeners = new Map();
 
   const sandbox = {
@@ -166,7 +167,15 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
       const t = timers.find((x) => x.id === id);
       if (t) t.cleared = true;
     },
-    setInterval: () => 0
+    setInterval: (fn, delay) => {
+      const id = intervals.length + 1;
+      intervals.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearInterval: (id) => {
+      const t = intervals.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    }
   };
 
   const js = fs.readFileSync(DASHBOARD_JS_PATH, 'utf8');
@@ -177,6 +186,7 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
     elements,
     storageMap,
     timers,
+    intervals,
     windowListeners
   };
 }
@@ -831,5 +841,321 @@ test('Dashboard Agents panel shows role="alert" on initial network/401 error wit
   assert.equal(authAgentList._replaceChildrenCount, emptyStateReplaceCount, 'Transient error after initial empty-state load must preserve rendered state');
   assert.equal(authAgentList.children[0].classList.contains('empty-state'), true);
 });
+
+function collectElements(root, predicate, out = []) {
+  if (!root || typeof root !== 'object') return out;
+  if (predicate(root)) out.push(root);
+  if (Array.isArray(root.children)) {
+    for (const child of root.children) {
+      collectElements(child, predicate, out);
+    }
+  }
+  return out;
+}
+
+function collectText(node) {
+  if (!node) return '';
+  if (node.nodeType === 3) return String(node.textContent || '');
+  let out = String(node.textContent || '');
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      out += ' ' + collectText(child);
+    }
+  }
+  return out.trim();
+}
+
+test('Dashboard WCAG 2.1 AA: renderAgents and renderHealth avoid aria-label on spans and provide sr-only status/unread text', () => {
+  const harness = createDashboardHarness();
+
+  // 1. renderAgents: online/offline sr-only status (even with unread > 0) and singular/plural unread sr-only text
+  harness.api.renderAgents([
+    { name: 'alpha', total: 0, unread: 0, online: true },
+    { name: 'beta', total: 1, unread: 1, online: false },
+    { name: 'gamma', total: 3, unread: 3, online: true }
+  ]);
+
+  const agentButtons = harness.elements.get('agent-list').children;
+  assert.equal(agentButtons.length, 3);
+
+  // alpha: online, 0 unread
+  const alphaDot = collectElements(agentButtons[0], (el) => el.classList && el.classList.contains('agent-dot'))[0];
+  assert.equal(alphaDot.getAttribute('aria-hidden'), 'true');
+  const alphaSr = collectElements(agentButtons[0], (el) => el.classList && el.classList.contains('sr-only')).map((el) => el.textContent);
+  assert.deepEqual(alphaSr, ['online']);
+
+  // beta: offline, 1 unread (singular)
+  const betaDot = collectElements(agentButtons[1], (el) => el.classList && el.classList.contains('agent-dot'))[0];
+  const betaBadge = collectElements(agentButtons[1], (el) => el.classList && el.classList.contains('unread-badge'))[0];
+  assert.equal(betaDot.getAttribute('aria-hidden'), 'true');
+  assert.equal(betaBadge.getAttribute('aria-hidden'), 'true');
+  assert.equal(betaBadge.getAttribute('aria-label'), null, 'Roleless .unread-badge span must not have aria-label');
+  const betaSr = collectElements(agentButtons[1], (el) => el.classList && el.classList.contains('sr-only')).map((el) => el.textContent);
+  assert.deepEqual(betaSr, ['offline', '1 unread message']);
+
+  // gamma: online, 3 unread (plural; unread styling must not hide online status)
+  const gammaDot = collectElements(agentButtons[2], (el) => el.classList && el.classList.contains('agent-dot'))[0];
+  const gammaBadge = collectElements(agentButtons[2], (el) => el.classList && el.classList.contains('unread-badge'))[0];
+  assert.equal(gammaDot.classList.contains('has-unread'), true);
+  assert.equal(gammaDot.getAttribute('aria-hidden'), 'true');
+  assert.equal(gammaBadge.getAttribute('aria-hidden'), 'true');
+  assert.equal(gammaBadge.getAttribute('aria-label'), null, 'Roleless .unread-badge span must not have aria-label');
+  const gammaSr = collectElements(agentButtons[2], (el) => el.classList && el.classList.contains('sr-only')).map((el) => el.textContent);
+  assert.deepEqual(gammaSr, ['online', '3 unread messages']);
+
+  // 2. renderHealth: .health-ok uses aria-hidden="true" + .sr-only text, zero aria-label on spans
+  harness.api.renderHealth({
+    services: {
+      intercomDaemon: { status: 'ONLINE' },
+      opencodeApi: { status: 'OFFLINE' }
+    }
+  });
+  const healthList = harness.elements.get('health-list');
+  const healthOkSpans = collectElements(healthList, (el) => el.classList && el.classList.contains('health-ok'));
+  assert.equal(healthOkSpans.length, 1);
+  assert.equal(healthOkSpans[0].getAttribute('aria-hidden'), 'true');
+  assert.equal(healthOkSpans[0].getAttribute('aria-label'), null, 'Roleless .health-ok span must not have aria-label');
+
+  const healthSr = collectElements(healthList, (el) => el.classList && el.classList.contains('sr-only')).map((el) => el.textContent);
+  assert.deepEqual(healthSr, ['Daemon :4150 online']);
+
+  const labeledSpans = collectElements(healthList, (el) => el.tagName === 'SPAN' && el.getAttribute('aria-label') !== null);
+  assert.equal(labeledSpans.length, 0, 'No roleless span in #health-list may carry aria-label');
+});
+
+test('Dashboard refreshes channels from refreshAll when Channels tab is active, on channel_message SSE, and after setAuthToken recovery', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-channels-refresh-');
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const authHeaders = { Authorization: `Bearer ${daemon.authToken}` };
+
+  await fetch(`${baseUrl}/api/intercom/channels/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: '#general', from: 'operator', message: 'Initial channel note' })
+  });
+
+  const requestedUrls = [];
+  const trackingFetch = async (url, opts = {}) => {
+    requestedUrls.push(String(url));
+    return fetch(url, opts);
+  };
+
+  const harness = createDashboardHarness({
+    baseUrl,
+    fetchImpl: trackingFetch,
+    initialToken: daemon.authToken
+  });
+
+  t.after(async () => {
+    harness.api.disconnectSSE();
+    await daemon.stop();
+  });
+
+  // 1. Default Inbox tab: refreshAll() skips /api/intercom/channels
+  requestedUrls.length = 0;
+  harness.api.refreshAll();
+  await waitForCondition(
+    () => requestedUrls.some((u) => u.includes('/api/intercom/doctor')),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/channels')),
+    false,
+    'refreshAll() must skip /api/intercom/channels while on the Inbox tab'
+  );
+
+  // 2. Channels tab active: refreshAll() fetches /api/intercom/channels
+  harness.api.switchTab('channels');
+  await waitForCondition(
+    () => collectText(harness.elements.get('channels-list')).includes('Initial channel note'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+
+  await fetch(`${baseUrl}/api/intercom/channels/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: '#general', from: 'operator', message: 'Manual refresh note' })
+  });
+
+  requestedUrls.length = 0;
+  harness.api.refreshAll();
+  await waitForCondition(
+    () => collectText(harness.elements.get('channels-list')).includes('Manual refresh note'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/channels')),
+    true,
+    'refreshAll() must fetch /api/intercom/channels when Channels tab is active'
+  );
+
+  // 3. Live SSE channel_message event refreshes channels even while Inbox tab is active
+  harness.api.switchTab('inbox');
+  harness.api.connectSSE();
+  await waitForCondition(
+    () => harness.elements.get('conn-badge').textContent.includes('Mesh Online'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+
+  requestedUrls.length = 0;
+  await fetch(`${baseUrl}/api/intercom/channels/send`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: '#general', from: 'operator', message: 'Live SSE channel msg' })
+  });
+
+  await waitForCondition(
+    () => collectText(harness.elements.get('channels-list')).includes('Live SSE channel msg'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/channels')),
+    true,
+    'channel_message SSE event must trigger channel refresh via refreshAll({ includeChannels: true })'
+  );
+
+  // 4. Post-401 recovery on Channels tab clears "Cannot load channels" after setAuthToken()
+  harness.api.clearAuthToken();
+  harness.api.switchTab('channels');
+  await waitForCondition(
+    () => collectText(harness.elements.get('channels-list')).includes('Cannot load channels'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+
+  harness.api.setAuthToken(daemon.authToken);
+  await waitForCondition(
+    () => collectText(harness.elements.get('channels-list')).includes('Live SSE channel msg'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+});
+
+test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peers without Fix buttons', async () => {
+  let mode = '401';
+  const requests = [];
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    requests.push(u);
+    if (mode === '401') {
+      return { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) };
+    }
+    if (mode === '503') {
+      return { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
+    }
+    if (mode === 'network') {
+      throw new TypeError('fetch failed');
+    }
+    if (u.includes('/api/intercom/events')) {
+      return { ok: false, status: 401 };
+    }
+    if (u.includes('/api/intercom/doctor')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ services: { intercomDaemon: { status: 'ONLINE' } } })
+      };
+    }
+    if (u.includes('/api/intercom/peers')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ connectedPeers: ['hermes'], registeredAgents: [], mailboxes: [] })
+      };
+    }
+    if (u.includes('/api/intercom/dlq')) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  const harness = createDashboardHarness({ fetchImpl: mockFetch });
+  // Trigger boot so the 10-second polling interval is registered
+  harness.sandbox._onDomReady();
+
+  assert.equal(harness.intervals.length, 1, 'boot() should register a 10-second refreshAll interval');
+  assert.equal(harness.intervals[0].delay, 10000);
+  const pollTick = harness.intervals[0].fn;
+
+  // Allow initial boot fetches to settle (all return 401)
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Verify auth-required badge & button highlight
+  assert.match(harness.elements.get('conn-badge').textContent, /Auth Required/);
+  assert.equal(harness.elements.get('btn-token-toggle').classList.contains('btn-auth-needed'), true);
+
+  // 1. 10-second interval ticks send ZERO requests while auth is required
+  requests.length = 0;
+  pollTick();
+  pollTick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests.length, 0, 'Interval ticks must send zero requests after HTTP 401');
+
+  // 2. #health-list shows auth-required notice with zero .health-offline and zero Fix buttons
+  await harness.api.loadHealth();
+  const healthList = harness.elements.get('health-list');
+  assert.match(collectText(healthList), /Authentication required/i);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 0);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 0);
+
+  // 3. #agent-list shows auth-required alert without "intercom daemon start"
+  await harness.api.loadPeersDirect();
+  const agentList = harness.elements.get('agent-list');
+  assert.match(collectText(agentList), /Authentication required/i);
+  assert.equal(collectText(agentList).includes('intercom daemon start'), false);
+
+  // 4. Recovery via setAuthToken replaces auth-required health notice with live rows and avoids false transition announcement
+  mode = '200';
+  harness.elements.get('sr-status').textContent = '';
+  // Note: mockFetch still returns 401 for /events, so test direct recovery via loadHealth first, then setAuthToken with healthy SSE
+  const healthyFetch = async (url) => {
+    const u = String(url);
+    requests.push(u);
+    if (u.includes('/api/intercom/events')) {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: () => new Promise(() => {}),
+            releaseLock: () => {}
+          })
+        }
+      };
+    }
+    return mockFetch(url);
+  };
+  harness.sandbox.fetch = healthyFetch;
+  harness.api.setAuthToken('valid-token');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-ok')).length, 1);
+  assert.equal(
+    harness.elements.get('sr-status').textContent.includes('Runtime health changed'),
+    false,
+    'Recovering from HTTP 401 must not emit a false Runtime health changed announcement'
+  );
+
+  // 5. clearAuthToken() pauses subsequent interval ticks
+  harness.api.clearAuthToken();
+  requests.length = 0;
+  pollTick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests.length, 0, 'Interval ticks must send zero requests after clearAuthToken()');
+
+  // 6. Non-401 health failures (network error and HTTP 503) still render offline rows with Fix buttons
+  harness.sandbox.fetch = mockFetch;
+  mode = '503';
+  await harness.api.loadHealth();
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 4);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 4);
+
+  mode = 'network';
+  await harness.api.loadHealth();
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 4);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 4);
+});
+
 
 

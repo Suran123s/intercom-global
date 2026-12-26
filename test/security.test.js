@@ -803,6 +803,32 @@ test('live-mesh-dashboard.html enforces CSP meta tag, external JS, zero inline o
   assert.match(html, /<input[^>]+id="token-input"[^>]+type="password"/);
   assert.match(html, /<button[^>]+id="btn-token-save"/);
   assert.match(html, /<button[^>]+id="btn-token-clear"/);
+
+  // WCAG 2.1 AA: prefers-reduced-motion disables animations and transitions
+  assert.match(html, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none[\s\S]*?\}/);
+
+  // WCAG 2.1 AA: .btn-primary:hover achieves >= 4.5:1 contrast with #ffffff text
+  const hoverMatch = html.match(/\.btn-primary:hover\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/);
+  assert.ok(hoverMatch, 'Expected hex background color on .btn-primary:hover');
+  const hexToRgb = (hex) => [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16)
+  ];
+  const relativeLuminance = ([r, g, b]) => {
+    const [rs, gs, bs] = [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+  };
+  const bgLum = relativeLuminance(hexToRgb(hoverMatch[1]));
+  const whiteLum = relativeLuminance([255, 255, 255]);
+  const contrastRatio = (Math.max(bgLum, whiteLum) + 0.05) / (Math.min(bgLum, whiteLum) + 0.05);
+  assert.ok(
+    contrastRatio >= 4.5,
+    `Expected .btn-primary:hover (${hoverMatch[1]}) contrast with #ffffff to be >= 4.5:1, got ${contrastRatio.toFixed(2)}:1`
+  );
 });
 
 test('live-mesh-dashboard.js avoids innerHTML interpolation, escapes single quotes in escHtml, and allowlists statuses', () => {
