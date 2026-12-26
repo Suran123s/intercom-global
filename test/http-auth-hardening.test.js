@@ -218,6 +218,45 @@ test('Bearer auth: standalone startMetricsServer enforces auth, Host validation,
   assert.strictEqual(authed.headers.get('cache-control'), 'no-store');
   const text = await authed.text();
   assert.ok(text.includes('# HELP intercom_messages_total'));
+
+  // Valid token + ?format=json -> 200 JSON snapshot matching router format
+  const jsonRes = await fetch(`http://127.0.0.1:${port}/metrics?format=json`, {
+    headers: { Authorization: `Bearer ${server.authToken}` }
+  });
+  assert.strictEqual(jsonRes.status, 200);
+  assert.match(jsonRes.headers.get('content-type') || '', /^application\/json/);
+  const snapshot = await jsonRes.json();
+  assert.strictEqual(snapshot.daemonRunning, true);
+  assert.strictEqual(snapshot.source, 'daemon');
+  assert.strictEqual(typeof snapshot.activeMailboxes, 'number');
+  assert.ok(snapshot.mailboxCounts && typeof snapshot.mailboxCounts === 'object');
+  assert.ok(Array.isArray(snapshot.counters));
+
+  // Render error logs structured error to stderr and returns HTTP 500
+  const { metrics } = require('../src/core/metrics');
+  const origFormat = metrics.formatPrometheusAsync;
+  const origStderrWrite = process.stderr.write;
+  const stderrChunks = [];
+  metrics.formatPrometheusAsync = async () => {
+    throw new Error('Synthetic metrics render failure');
+  };
+  process.stderr.write = function captureStderr(chunk) {
+    stderrChunks.push(String(chunk));
+    return true;
+  };
+  try {
+    const errRes = await fetch(`http://127.0.0.1:${port}/metrics`, {
+      headers: { Authorization: `Bearer ${server.authToken}` }
+    });
+    assert.strictEqual(errRes.status, 500);
+  } finally {
+    metrics.formatPrometheusAsync = origFormat;
+    process.stderr.write = origStderrWrite;
+  }
+  assert.ok(
+    stderrChunks.some((line) => line.includes('metrics_server_render_error') && line.includes('Synthetic metrics render failure')),
+    'Expected structured error log on stderr when startMetricsServer render fails'
+  );
 });
 
 test('Daemon lifecycle: stopDaemon in daemon.js and daemon-manager.js authenticate automatically', async (t) => {

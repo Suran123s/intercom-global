@@ -161,7 +161,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
       const body = scrape.body;
 
       // Traffic counters must be non-zero (canonical sorted label keys)
-      assert.match(body, /intercom_messages_total\{priority="HIGH",status="sent",type="task_dispatch"\} [1-9]\d*/);
+      assert.match(body, /intercom_messages_sent_total\{priority="HIGH",recipient="metrics-sse-agent",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_messages_total\{recipient="metrics-sse-agent",status="delivered_fast_path",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_messages_total\{recipient="metrics-safe-agent",status="delivered_safe_path",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_fast_queue_delivered_total\{mode="fast-path-sse"\} [1-9]\d*/);
@@ -391,5 +391,140 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
     assert.ok(boundedText.includes('intercom_channel_messages_total{channel="#chan-199"} 1'));
     assert.ok(boundedText.includes('intercom_channel_messages_total{channel="_other"} 5'));
     assert.ok(!boundedText.includes('channel="#chan-200"'));
+  });
+
+  test('GET /metrics?format=json caches filesystem scans by default and honors refresh=true/1', async () => {
+    fs.mkdirSync(path.join(iso.meshDir, 'inbox', 'json-cache-a'), { recursive: true });
+    fs.writeFileSync(path.join(iso.meshDir, 'inbox', 'json-cache-a', 'm1.json'), '{"id":"m1"}', 'utf8');
+    metrics.invalidateGaugeCache();
+
+    const origReaddir = fs.promises.readdir;
+    let inboxDirReads = 0;
+    const inboxBase = path.join(iso.meshDir, 'inbox');
+    fs.promises.readdir = async function wrappedReaddir(targetPath, ...args) {
+      if (targetPath === inboxBase) {
+        inboxDirReads++;
+      }
+      return origReaddir.call(this, targetPath, ...args);
+    };
+
+    try {
+      // 20 concurrent default JSON scrapes must coalesce into a single filesystem scan
+      const responses = await Promise.all(
+        Array.from({ length: 20 }, () => httpRequest(daemon.port, 'GET', '/metrics?format=json', null, daemon.authToken))
+      );
+      for (const res of responses) {
+        assert.equal(res.statusCode, 200);
+        const body = JSON.parse(res.body);
+        assert.equal(body.daemonRunning, true);
+        assert.equal(body.source, 'daemon');
+        assert.equal(body.activeMailboxes, 1);
+        assert.equal(body.mailboxCounts['json-cache-a'], 1);
+      }
+      assert.equal(inboxDirReads, 1, '20 concurrent GET /metrics?format=json requests must perform only 1 filesystem scan');
+
+      // Mutate disk immediately: default scrape serves cached counts within 1500 ms TTL
+      fs.mkdirSync(path.join(iso.meshDir, 'inbox', 'json-cache-b'), { recursive: true });
+      fs.writeFileSync(path.join(iso.meshDir, 'inbox', 'json-cache-b', 'm2.json'), '{"id":"m2"}', 'utf8');
+
+      const cachedRes = await httpRequest(daemon.port, 'GET', '/metrics?format=json', null, daemon.authToken);
+      assert.equal(cachedRes.statusCode, 200);
+      const cachedJson = JSON.parse(cachedRes.body);
+      assert.equal(cachedJson.activeMailboxes, 1);
+      assert.equal(inboxDirReads, 1, 'Subsequent default JSON scrape within TTL must hit _gaugeCache');
+
+      // Explicit refresh=true bypasses stale cache immediately and updates cache
+      const refreshedRes = await httpRequest(daemon.port, 'GET', '/metrics?format=json&refresh=true', null, daemon.authToken);
+      assert.equal(refreshedRes.statusCode, 200);
+      const refreshedJson = JSON.parse(refreshedRes.body);
+      assert.equal(refreshedJson.activeMailboxes, 2);
+      assert.equal(refreshedJson.mailboxCounts['json-cache-b'], 1);
+      assert.equal(inboxDirReads, 2);
+
+      // Subsequent default scrape observes the fresh snapshot populated by refresh=true without rescanning
+      const afterRefreshRes = await httpRequest(daemon.port, 'GET', '/api/intercom/metrics?format=json', null, daemon.authToken);
+      assert.equal(afterRefreshRes.statusCode, 200);
+      assert.equal(JSON.parse(afterRefreshRes.body).activeMailboxes, 2);
+      assert.equal(inboxDirReads, 2);
+
+      // refresh=1 also triggers an immediate refresh
+      fs.mkdirSync(path.join(iso.meshDir, 'inbox', 'json-cache-c'), { recursive: true });
+      const refreshOneRes = await httpRequest(daemon.port, 'GET', '/metrics?format=json&refresh=1', null, daemon.authToken);
+      assert.equal(refreshOneRes.statusCode, 200);
+      assert.equal(JSON.parse(refreshOneRes.body).activeMailboxes, 3);
+      assert.equal(inboxDirReads, 3);
+    } finally {
+      fs.promises.readdir = origReaddir;
+    }
+  });
+
+  test('Concurrent gatherFilesystemGauges with forceRefresh: true bypasses stale cache, coalesces into 1 scan, and refreshes cache', async () => {
+    const reg = new MetricsRegistry(iso.meshDir);
+    reg.gaugeCacheTtlMs = 1500;
+    fs.mkdirSync(path.join(iso.meshDir, 'inbox', 'coal-a'), { recursive: true });
+
+    // Prime stale cache entry
+    const initial = await reg.gatherFilesystemGauges(iso.meshDir, { includeMailboxCounts: true });
+    assert.equal(initial.activeMailboxes, 1);
+
+    // Mutate disk while cache is still valid
+    fs.mkdirSync(path.join(iso.meshDir, 'inbox', 'coal-b'), { recursive: true });
+
+    const origReaddir = fs.promises.readdir;
+    let inboxDirReads = 0;
+    const inboxBase = path.join(iso.meshDir, 'inbox');
+    fs.promises.readdir = async function wrappedReaddir(targetPath, ...args) {
+      if (targetPath === inboxBase) {
+        inboxDirReads++;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return origReaddir.call(this, targetPath, ...args);
+    };
+
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => reg.gatherFilesystemGauges(iso.meshDir, { includeMailboxCounts: true, forceRefresh: true }))
+      );
+      for (const snap of results) {
+        assert.equal(snap.activeMailboxes, 2, 'Forced refresh must bypass stale cache and see new mailbox');
+      }
+      assert.equal(inboxDirReads, 1, 'Concurrent forceRefresh calls must coalesce into a single fresh scan');
+
+      // Default caller immediately after forced refresh gets fresh cached data without another scan
+      const cachedAfter = await reg.gatherFilesystemGauges(iso.meshDir, { includeMailboxCounts: true });
+      assert.equal(cachedAfter.activeMailboxes, 2);
+      assert.equal(inboxDirReads, 1);
+    } finally {
+      fs.promises.readdir = origReaddir;
+    }
+  });
+
+  test('Message metrics separate intercom_messages_sent_total from intercom_messages_total, enforce allowlists, and omit mismatched placeholder', () => {
+    const reg = new MetricsRegistry(iso.meshDir);
+
+    // Empty registry emits # HELP/# TYPE for intercom_messages_total without mismatched {status="delivered"} 0 placeholder
+    const emptyText = reg.render();
+    assert.ok(emptyText.includes('# HELP intercom_messages_total'));
+    assert.ok(emptyText.includes('# TYPE intercom_messages_total counter'));
+    assert.ok(!emptyText.includes('intercom_messages_total{status="delivered"} 0'));
+    assert.ok(!emptyText.includes('intercom_messages_sent_total'));
+
+    // Record valid and out-of-allowlist sent and delivered events
+    reg.recordMessageSent('task_dispatch', 'HIGH', 'worker-alpha');
+    reg.recordMessageSent('custom_unbounded_type', 'SUPER_URGENT', 'worker-alpha');
+    reg.recordMessageDelivered('task_dispatch', 'worker-alpha', 'delivered_fast_path', 2.5, 'fast_path_sse');
+    reg.recordMessageDelivered('injected_type', 'worker-alpha', 'arbitrary_status', 1.0, 'unknown_transport');
+
+    const rendered = reg.render();
+    assert.ok(rendered.includes('# HELP intercom_messages_sent_total'));
+    assert.ok(rendered.includes('# TYPE intercom_messages_sent_total counter'));
+    assert.ok(rendered.includes('intercom_messages_sent_total{priority="HIGH",recipient="worker-alpha",type="task_dispatch"} 1'));
+    assert.ok(rendered.includes('intercom_messages_sent_total{priority="OTHER",recipient="worker-alpha",type="other"} 1'));
+    assert.ok(rendered.includes('intercom_messages_total{recipient="worker-alpha",status="delivered_fast_path",type="task_dispatch"} 1'));
+    assert.ok(rendered.includes('intercom_messages_total{recipient="worker-alpha",status="other",type="other"} 1'));
+    assert.ok(!rendered.includes('status="sent"'));
+    assert.ok(!rendered.includes('custom_unbounded_type'));
+    assert.ok(!rendered.includes('SUPER_URGENT'));
+    assert.ok(!rendered.includes('arbitrary_status'));
   });
 });

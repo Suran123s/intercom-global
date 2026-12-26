@@ -1011,7 +1011,7 @@ test('bin/intercom.js metrics queries live daemon in a separate process and fall
   // 1. Live daemon Prometheus text from a separate CLI process
   const liveText = await execFileAsync(process.execPath, [CLI_BIN, 'metrics'], { env: childEnv, timeout: 10000 });
   assert.strictEqual(liveText.stderr.trim(), '', 'Live Prometheus output should not emit fallback notice on stderr');
-  assert.match(liveText.stdout, /intercom_messages_total\{[^}]*status="sent"[^}]*\}\s+[1-9]\d*/);
+  assert.match(liveText.stdout, /intercom_messages_sent_total\{[^}]*recipient="cli-metrics-sse-peer"[^}]*\}\s+[1-9]\d*/);
   assert.match(liveText.stdout, /intercom_sse_clients_active\s+[1-9]\d*/);
   assert.match(liveText.stdout, /intercom_delivery_latency_ms_count\{[^}]*\}\s+[1-9]\d*/);
 
@@ -1025,7 +1025,7 @@ test('bin/intercom.js metrics queries live daemon in a separate process and fall
   assert.ok(liveJson.mailboxCounts['cli-metrics-sse-peer'] >= 1);
   assert.ok(
     Array.isArray(liveJson.counters) &&
-    liveJson.counters.some((c) => c.name === 'intercom_messages_total' && c.labels?.status === 'sent' && c.value >= 1),
+    liveJson.counters.some((c) => c.name === 'intercom_messages_sent_total' && c.labels?.recipient === 'cli-metrics-sse-peer' && c.value >= 1),
     'Expected live sent message counter in JSON snapshot'
   );
   assert.ok(
