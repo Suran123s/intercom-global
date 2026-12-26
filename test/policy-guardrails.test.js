@@ -491,7 +491,16 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--debug-port', '9229', 'script.js'],
     ['--debug-port=9229', 'script.js'],
     ['--debug_port', '9229', 'script.js'],
-    ['--debug_port=9229', 'script.js']
+    ['--debug_port=9229', 'script.js'],
+    // Boolean --build-snapshot must not swallow following forbidden flags
+    ['--build-snapshot', '--eval=console.log(1)', '/dev/null'],
+    ['--build-snapshot', '--eval', 'console.log(1)', '/dev/null'],
+    ['--build-snapshot', '--inspect=127.0.0.1:0', '/dev/null'],
+    ['--build_snapshot', '--eval=console.log(1)', '/dev/null'],
+    ['--build_snapshot', '--inspect=127.0.0.1:0', '/dev/null'],
+    // Stdin dash after double-dash must still be rejected
+    ['--', '-'],
+    ['--no-warnings', '--', '-']
   ];
 
   for (const badArgs of forbiddenFlagCases) {
@@ -524,6 +533,10 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--max-old-space-size', '4096', 'inspect', 'script.js'],
     ['--max_old_space_size', '4096', 'inspect', 'script.js'],
     ['--conditions', 'development', 'inspect', 'script.js'],
+    ['--watch-path', 'foo', 'inspect'],
+    ['--watch_path', 'foo', 'inspect'],
+    ['--test-name-pattern', 'foo', 'inspect', 'script.js'],
+    ['--build-snapshot-config', 'snapshot.json', 'inspect', 'script.js'],
     ['--', 'inspect', 'script.js']
   ];
 
@@ -557,6 +570,14 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--no-warnings'],
     ['--no-warnings', '--'],
     ['--max-old-space-size', '4096'],
+    ['--test-name-pattern', 'foo'],
+    ['--test_name_pattern', 'foo'],
+    ['--test-name-pattern'],
+    ['--watch-path', 'foo'],
+    ['--watch-path'],
+    ['--allow-fs-read', '.'],
+    ['--test-reporter', 'spec'],
+    ['--build-snapshot-config', 'snapshot.json'],
     [''],
     ['--', '']
   ];
@@ -588,6 +609,11 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
   assert.strictEqual(validateSpawnArgs(['script.js', 'inspect'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['--', 'script.js'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['--', 'script.js'], { command: 'node.exe' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--', 'script.js', '-'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--', 'script.js', '-'], { command: 'node.exe' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--build-snapshot', 'script.js'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--test-name-pattern', 'foo', 'script.js'], { command: 'node' }).ok, true);
+  assert.strictEqual(validateSpawnArgs(['--watch-path', 'foo', 'script.js'], { command: 'node.exe' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['my_script_entry.js', '--port=3000', '--version'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['-v'], { command: 'node' }).ok, true);
   assert.strictEqual(validateSpawnArgs(['--version'], { command: 'node.exe' }).ok, true);
