@@ -3085,9 +3085,9 @@ function clearMirroredAntigravityInboxSync(primaryInboxDir, options = {}) {
       if (!f.endsWith('.json') && !f.endsWith('.tmp')) continue;
       try {
         const candidatePath = resolveSafePath(workspaceInbox, f);
-        assertNoSymlinkPathSync(candidatePath, workspaceRoot);
         const st = fs.lstatSync(candidatePath);
         if (st.isSymbolicLink() || !st.isFile()) continue;
+        assertNoSymlinkPathSync(candidatePath, workspaceRoot);
         if (f.endsWith('.json') && !f.startsWith('.tmp')) {
           const fileId = extractEnvelopeIdFromFilename(f);
           if (fileId) clearedIds.add(fileId);
@@ -3148,9 +3148,9 @@ async function clearMirroredAntigravityInbox(primaryInboxDir, options = {}) {
       if (!f.endsWith('.json') && !f.endsWith('.tmp')) continue;
       try {
         const candidatePath = resolveSafePath(workspaceInbox, f);
-        await assertNoSymlinkPath(candidatePath, workspaceRoot);
         const st = await fs.promises.lstat(candidatePath);
         if (st.isSymbolicLink() || !st.isFile()) continue;
+        await assertNoSymlinkPath(candidatePath, workspaceRoot);
         if (f.endsWith('.tmp')) {
           if (isActiveTempFile(candidatePath)) continue;
           const ageMs = now - st.mtimeMs;
