@@ -34,6 +34,7 @@
 
   const BASE = resolveBaseUrl();
   let selectedAgent = null;
+  let activeTab = 'inbox';
   const activityLog = [];
 
   let sseController = null;
@@ -355,6 +356,51 @@
     }
   }
 
+  function abortPanelControllers(excludeController = null) {
+    if (peersController && peersController !== excludeController) {
+      try { peersController.abort(); } catch {}
+      peersController = null;
+    }
+    if (messagesController && messagesController !== excludeController) {
+      try { messagesController.abort(); } catch {}
+      messagesController = null;
+    }
+    if (healthController && healthController !== excludeController) {
+      try { healthController.abort(); } catch {}
+      healthController = null;
+    }
+    if (channelsController && channelsController !== excludeController) {
+      try { channelsController.abort(); } catch {}
+      channelsController = null;
+    }
+    if (dlqController && dlqController !== excludeController) {
+      try { dlqController.abort(); } catch {}
+      dlqController = null;
+    }
+  }
+
+  function renderPeersAuthRequiredIfEmpty() {
+    lastRenderSnapshots.agents = null;
+    const el = document.getElementById('agent-list');
+    if (el && (!hasLoadedPeers || el.children.length === 0)) {
+      el.replaceChildren(createErrorState('Authentication required — enter Bearer token to load agents'));
+    }
+  }
+
+  function enterAuthRequiredState(announcement = null, excludeController = null) {
+    const wasAuthRequired = sseAuthRequired;
+    sseAuthRequired = true;
+    clearSseReconnectTimer();
+    setConnBadge('badge-warn', '● Auth Required');
+    setTokenToggleAttention(true);
+    abortPanelControllers(excludeController);
+    renderHealthAuthRequired();
+    renderPeersAuthRequiredIfEmpty();
+    if (announcement && !wasAuthRequired) {
+      announceStatus(announcement);
+    }
+  }
+
   function disconnectSSE() {
     sseConnectionId += 1;
     clearSseReconnectTimer();
@@ -377,7 +423,7 @@
         const norm = normalizeEventPayload(data);
         addActivity(`${norm.from.toUpperCase()} → ${norm.target.toUpperCase()}: ${norm.message.slice(0, 50)}`);
       } catch {}
-      refreshAll();
+      refreshAll({ includeChannels: type === 'channel_message' });
     }
   }
 
@@ -417,11 +463,7 @@
 
       if (res.status === 401) {
         sseController = null;
-        sseAuthRequired = true;
-        clearSseReconnectTimer();
-        setConnBadge('badge-warn', '● Auth Required');
-        setTokenToggleAttention(true);
-        announceStatus('Authentication required. Enter daemon Bearer token.');
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
         return;
       }
 
@@ -510,6 +552,10 @@
     peersController = new AbortController();
     try {
       const res = await apiFetch(`${BASE}/api/intercom/peers`, { signal: peersController.signal });
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', peersController);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
       renderAgents(normalizePeers(payload));
@@ -561,14 +607,18 @@
       dot.setAttribute('aria-hidden', 'true');
 
       const label = createEl('span', 'agent-name', name.toUpperCase());
+      const statusSr = createEl('span', 'sr-only', peer.online ? 'online' : 'offline');
 
       btn.appendChild(dot);
       btn.appendChild(label);
+      btn.appendChild(statusSr);
 
       if (unread > 0) {
         const badge = createEl('span', 'unread-badge', String(unread));
-        badge.setAttribute('aria-label', `${unread} unread messages`);
+        badge.setAttribute('aria-hidden', 'true');
+        const unreadSr = createEl('span', 'sr-only', `${unread} unread message${unread === 1 ? '' : 's'}`);
         btn.appendChild(badge);
+        btn.appendChild(unreadSr);
       }
 
       frag.appendChild(btn);
@@ -713,6 +763,11 @@
 
     try {
       const res = await apiFetch(`${BASE}/api/intercom/doctor`, { signal: healthController.signal });
+      if (res.status === 401) {
+        hasLoadedHealth = true;
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', healthController);
+        return;
+      }
       if (res.ok) {
         const h = await res.json();
         hasLoadedHealth = true;
@@ -725,6 +780,15 @@
 
     hasLoadedHealth = true;
     renderHealth(null);
+  }
+
+  function renderHealthAuthRequired() {
+    const el = document.getElementById('health-list');
+    if (!el) return;
+    lastHealthStates = null;
+    if (lastRenderSnapshots.health === '__AUTH_REQUIRED__') return;
+    lastRenderSnapshots.health = '__AUTH_REQUIRED__';
+    el.replaceChildren(createEl('div', 'muted-note', 'Authentication required — enter Bearer token to inspect runtime health.'));
   }
 
   function renderHealth(h) {
@@ -774,8 +838,9 @@
 
       if (online) {
         const ok = createEl('span', 'health-ok', '●');
-        ok.setAttribute('aria-label', `${r.label} online`);
+        ok.setAttribute('aria-hidden', 'true');
         row.appendChild(ok);
+        row.appendChild(createEl('span', 'sr-only', `${r.label} online`));
       } else {
         const fixBtn = createEl('button', 'health-action', 'Fix');
         fixBtn.type = 'button';
@@ -1149,9 +1214,7 @@
     } catch {}
     const input = document.getElementById('token-input');
     if (input) input.value = '';
-    sseAuthRequired = true;
-    setConnBadge('badge-warn', '● Auth Required');
-    setTokenToggleAttention(true);
+    enterAuthRequiredState();
     announceStatus('Token cleared. Authentication required.');
     showToast('Token cleared');
   }
@@ -1194,6 +1257,7 @@
 
   function switchTab(name, focusTabButton = false) {
     if (!TAB_ORDER.includes(name)) return;
+    activeTab = name;
     document.querySelectorAll('[role="tab"]').forEach((tabBtn) => {
       const isActive = tabBtn.dataset.tab === name;
       tabBtn.classList.toggle('active', isActive);
@@ -1217,9 +1281,13 @@
     }
   }
 
-  function refreshAll() {
+  function refreshAll(options = {}) {
+    if (sseAuthRequired) return;
     loadPeersDirect();
     if (selectedAgent) loadMessages(selectedAgent);
+    if (activeTab === 'channels' || Boolean(options && options.includeChannels === true)) {
+      loadChannels();
+    }
     loadDLQ();
     loadHealth();
   }
@@ -1382,6 +1450,7 @@
     loadPeersDirect,
     loadMessages,
     loadChannels,
+    loadHealth,
     loadDLQ,
     renderHealth,
     renderAgents,
