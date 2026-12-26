@@ -24,6 +24,7 @@ const {
   DIR_MODE,
   SecurityError,
   ENVELOPE_FILENAME_REGEX,
+  isEnvelopeExpired,
   readAckTombstones,
   readAckTombstonesSync
 } = require('../core/mesh');
@@ -378,6 +379,19 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   };
 }
 
+const TERMINAL_ENVELOPE_STATUSES = new Set(['COMPLETED', 'ACKNOWLEDGED']);
+
+function isSuppressedAntigravityEnvelope(msg, now = Date.now()) {
+  if (!isPlainObject(msg)) return true;
+  if (msg.read === true) return true;
+  if (isPlainObject(msg.metadata) && msg.metadata.read === true) return true;
+  if (typeof msg.status === 'string' && TERMINAL_ENVELOPE_STATUSES.has(msg.status.trim().toUpperCase())) {
+    return true;
+  }
+  if (isEnvelopeExpired(msg, now)) return true;
+  return false;
+}
+
 /**
  * Reads all unread discrete messages from Antigravity's dual mailboxes
  * @param {object} [options]
@@ -386,6 +400,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
 function readAntigravityInboxSync(options = {}) {
   const targets = getDualMailboxTargets(options);
   const meshDir = path.resolve((options && options.meshDir) || getMeshDir());
+  const now = Date.now();
   const tombstones = readAckTombstonesSync('antigravity', {
     meshDir,
     ttlMs: options && options.tombstoneTtlMs
@@ -411,9 +426,13 @@ function readAntigravityInboxSync(options = {}) {
       const cached = agInboxDirCache.get(dir);
       if (cached && cached.mtimeMs === dirStat.mtimeMs) {
         for (const msg of cached.messages) {
-          if (tombstones.has(String(msg.id))) continue;
-          if (!seenIds.has(msg.id)) {
-            seenIds.add(msg.id);
+          const msgIdStr = String(msg.id);
+          if (tombstones.has(msgIdStr) || isSuppressedAntigravityEnvelope(msg, now)) {
+            seenIds.add(msgIdStr);
+            continue;
+          }
+          if (!seenIds.has(msgIdStr)) {
+            seenIds.add(msgIdStr);
             messages.push(msg);
           }
         }
@@ -448,12 +467,20 @@ function readAntigravityInboxSync(options = {}) {
           }
           if (isPlainObject(parsed) && parsed.id) {
             dirMessages.push(parsed);
+            const msgIdStr = String(parsed.id);
             const fileMsgId = extractMessageIdFromFilename(file);
-            if ((fileMsgId && tombstones.has(fileMsgId)) || tombstones.has(String(parsed.id))) {
+            if ((fileMsgId && tombstones.has(fileMsgId)) || tombstones.has(msgIdStr)) {
+              seenIds.add(msgIdStr);
+              if (fileMsgId) seenIds.add(fileMsgId);
               continue;
             }
-            if (!seenIds.has(parsed.id)) {
-              seenIds.add(parsed.id);
+            if (isSuppressedAntigravityEnvelope(parsed, now)) {
+              seenIds.add(msgIdStr);
+              if (fileMsgId) seenIds.add(fileMsgId);
+              continue;
+            }
+            if (!seenIds.has(msgIdStr)) {
+              seenIds.add(msgIdStr);
               messages.push(parsed);
             }
           }
@@ -499,6 +526,7 @@ async function syncDualMailboxes(options = {}) {
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
     prunedTombstoned: 0,
+    prunedExpired: 0,
     files: []
   };
 
@@ -512,6 +540,7 @@ async function syncDualMailboxes(options = {}) {
   const meshDir = path.resolve((options && options.meshDir) || getMeshDir());
 
   return await withLock('antigravity_dual_sync', async () => {
+    const now = Date.now();
     const tombstones = await readAckTombstones('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
     try {
@@ -592,6 +621,9 @@ async function syncDualMailboxes(options = {}) {
             report.prunedTombstoned++;
             continue;
           }
+          if (isPlainObject(parsed) && isEnvelopeExpired(parsed, now)) {
+            continue;
+          }
           await atomicWriteFile(dst, content, { baseDir: workspaceBaseDir });
           report.copiedToWorkspace++;
           report.syncedCount++;
@@ -647,6 +679,17 @@ async function syncDualMailboxes(options = {}) {
             continue;
           }
 
+          if (isEnvelopeExpired(parsed, now)) {
+            await retryNtfsOperation(async () => {
+              await assertNoSymlinkPath(src, workspaceBaseDir);
+              if (fs.existsSync(src)) {
+                await fs.promises.unlink(src);
+              }
+            });
+            report.prunedExpired++;
+            continue;
+          }
+
           await atomicWriteFile(dst, content, { baseDir: globalBaseDir });
           report.copiedToGlobal++;
           report.syncedCount++;
@@ -655,7 +698,7 @@ async function syncDualMailboxes(options = {}) {
       }
     }
 
-    if (report.syncedCount > 0 || report.prunedTombstoned > 0) {
+    if (report.syncedCount > 0 || report.prunedTombstoned > 0 || report.prunedExpired > 0) {
       agInboxDirCache.clear();
     }
 
@@ -673,6 +716,7 @@ function syncDualMailboxesSync(options = {}) {
     copiedToWorkspace: 0,
     copiedToGlobal: 0,
     prunedTombstoned: 0,
+    prunedExpired: 0,
     files: []
   };
 
@@ -683,6 +727,7 @@ function syncDualMailboxesSync(options = {}) {
   const meshDir = path.resolve((options && options.meshDir) || getMeshDir());
 
   return withLockSync('antigravity_dual_sync', () => {
+    const now = Date.now();
     const tombstones = readAckTombstonesSync('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
     try {
@@ -759,6 +804,9 @@ function syncDualMailboxesSync(options = {}) {
             report.prunedTombstoned++;
             continue;
           }
+          if (isPlainObject(parsed) && isEnvelopeExpired(parsed, now)) {
+            continue;
+          }
           atomicWriteFileSync(dst, content, { baseDir: workspaceBaseDir });
           report.copiedToWorkspace++;
           report.syncedCount++;
@@ -813,6 +861,17 @@ function syncDualMailboxesSync(options = {}) {
             continue;
           }
 
+          if (isEnvelopeExpired(parsed, now)) {
+            retryNtfsOperationSync(() => {
+              assertNoSymlinkPathSync(src, workspaceBaseDir);
+              if (fs.existsSync(src)) {
+                fs.unlinkSync(src);
+              }
+            });
+            report.prunedExpired++;
+            continue;
+          }
+
           atomicWriteFileSync(dst, content, { baseDir: globalBaseDir });
           report.copiedToGlobal++;
           report.syncedCount++;
@@ -821,7 +880,7 @@ function syncDualMailboxesSync(options = {}) {
       }
     }
 
-    if (report.syncedCount > 0 || report.prunedTombstoned > 0) {
+    if (report.syncedCount > 0 || report.prunedTombstoned > 0 || report.prunedExpired > 0) {
       agInboxDirCache.clear();
     }
 
