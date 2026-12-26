@@ -54,6 +54,7 @@ const TRANSIENT_PATTERNS = [
   /RATE_LIMITED/i,
   /429/i,
   /LockTimeoutError/i,
+  /LockLeaseLostError/i,
   /lock acquisition timed out/i,
   /target offline/i,
   /target unreachable/i,
@@ -577,6 +578,39 @@ async function getDlqMessageAsync(id) {
     }
   }
 
+  // Fallback for pre-existing legacy expired_<epochMs>_<id>.json files when direct file is missing
+  let dlqDirExists = false;
+  try {
+    const dirStat = await fs.promises.lstat(dlqDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected in DLQ path: "${dlqDir}"`);
+    }
+    dlqDirExists = dirStat.isDirectory();
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
+  if (dlqDirExists) {
+    try {
+      const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
+      for (const f of files) {
+        if (!f.startsWith('expired_') || !f.endsWith('.json')) continue;
+        const legacyExpiredPath = resolveSafePath(dlqDir, f);
+        try {
+          await assertNoSymlinkPath(legacyExpiredPath, dlqDir);
+          const raw = await retryNtfsOperation(() => safeReadFile(legacyExpiredPath, 'utf8', { baseDir: dlqDir }));
+          const parsed = JSON.parse(raw);
+          if (parsed && String(parsed.id) === String(id)) {
+            return parsed;
+          }
+        } catch (err) {
+          if (err instanceof SecurityError) throw err;
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+  }
+
   // Check monolithic fallback only if it exists
   const dlqFile = getDlqFile();
   const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
@@ -932,35 +966,38 @@ async function readArchivedMessageAsync(cleanAgent, targetId) {
 }
 
 function getMessageStatus(agentName, msgId) {
-  const cleanAgent = validateAgentName(agentName);
+  const validatedAgent = validateLegacyAgentName(agentName);
   if (msgId === undefined || msgId === null || String(msgId).trim() === '') return null;
   const targetId = validateAgentName(String(msgId));
+  const isDiscreteAgent = SAFE_IDENTIFIER_REGEX.test(validatedAgent);
 
-  const found = readInboxMessageSync(cleanAgent, targetId);
+  const found = readInboxMessageSync(validatedAgent, targetId);
   if (found) return found;
 
   const inDlq = getDlqMessage(targetId);
-  if (inDlq && matchesRecipient(inDlq, cleanAgent)) {
+  if (inDlq && matchesRecipient(inDlq, validatedAgent)) {
     return { ...inDlq, status: 'DLQ_FAILED' };
   }
 
   const poisonItem = getPoisonedDlqMessage(targetId);
-  if (poisonItem && matchesRecipient(poisonItem, cleanAgent)) {
+  if (poisonItem && matchesRecipient(poisonItem, validatedAgent)) {
     return { ...poisonItem, status: 'DLQ_POISONED' };
   }
 
-  const archived = readArchivedMessageSync(cleanAgent, targetId);
-  if (archived) return archived;
+  if (isDiscreteAgent) {
+    const archived = readArchivedMessageSync(validatedAgent, targetId);
+    if (archived) return archived;
 
-  const tombstones = readAckTombstonesSync(cleanAgent);
-  if (tombstones.has(targetId)) {
-    return {
-      id: targetId,
-      to: cleanAgent,
-      status: 'ACKNOWLEDGED',
-      read: true,
-      tombstoned: true
-    };
+    const tombstones = readAckTombstonesSync(validatedAgent);
+    if (tombstones.has(targetId)) {
+      return {
+        id: targetId,
+        to: validatedAgent,
+        status: 'ACKNOWLEDGED',
+        read: true,
+        tombstoned: true
+      };
+    }
   }
 
   return null;
@@ -972,14 +1009,15 @@ function getMessageStatus(agentName, msgId) {
  */
 async function updateMessageStatusAsync(agentName, msgId, status, result = null) {
   const validatedLegacy = validateLegacyAgentName(agentName);
+  const validatedStatus = validateMessageStatus(status);
   const applyUpdate = (m) => {
     const next = {
       ...m,
-      status,
+      status: validatedStatus,
       statusUpdatedAt: new Date().toISOString()
     };
     if (result !== null) next.result = result;
-    if (status === 'COMPLETED' || status === 'ACKNOWLEDGED') {
+    if (validatedStatus === 'COMPLETED' || validatedStatus === 'ACKNOWLEDGED') {
       next.read = true;
       if (next.metadata && typeof next.metadata === 'object') {
         next.metadata = { ...next.metadata, read: true };
@@ -1071,11 +1109,12 @@ async function getPoisonedDlqMessageAsync(msgId) {
  * recipient-scoped DLQ and poison-pill DLQ, archives, and active ack tombstones.
  */
 async function getMessageStatusAsync(agentName, msgId) {
-  const cleanAgent = validateAgentName(agentName);
+  const validatedAgent = validateLegacyAgentName(agentName);
   if (msgId === undefined || msgId === null || String(msgId).trim() === '') return null;
   const targetId = validateAgentName(String(msgId));
+  const isDiscreteAgent = SAFE_IDENTIFIER_REGEX.test(validatedAgent);
 
-  const found = await readInboxMessageAsync(cleanAgent, targetId);
+  const found = await readInboxMessageAsync(validatedAgent, targetId);
   if (found) {
     if (typeof found.toJSON === 'function') {
       const serialized = found.toJSON();
@@ -1089,27 +1128,29 @@ async function getMessageStatusAsync(agentName, msgId) {
   }
 
   const inDlq = await getDlqMessageAsync(targetId);
-  if (inDlq && matchesRecipient(inDlq, cleanAgent)) {
+  if (inDlq && matchesRecipient(inDlq, validatedAgent)) {
     return { ...inDlq, status: 'DLQ_FAILED' };
   }
 
   const poisonItem = await getPoisonedDlqMessageAsync(targetId);
-  if (poisonItem && matchesRecipient(poisonItem, cleanAgent)) {
+  if (poisonItem && matchesRecipient(poisonItem, validatedAgent)) {
     return { ...poisonItem, status: 'DLQ_POISONED' };
   }
 
-  const archived = await readArchivedMessageAsync(cleanAgent, targetId);
-  if (archived) return archived;
+  if (isDiscreteAgent) {
+    const archived = await readArchivedMessageAsync(validatedAgent, targetId);
+    if (archived) return archived;
 
-  const tombstones = await readAckTombstones(cleanAgent);
-  if (tombstones.has(targetId)) {
-    return {
-      id: targetId,
-      to: cleanAgent,
-      status: 'ACKNOWLEDGED',
-      read: true,
-      tombstoned: true
-    };
+    const tombstones = await readAckTombstones(validatedAgent);
+    if (tombstones.has(targetId)) {
+      return {
+        id: targetId,
+        to: validatedAgent,
+        status: 'ACKNOWLEDGED',
+        read: true,
+        tombstoned: true
+      };
+    }
   }
 
   return null;
