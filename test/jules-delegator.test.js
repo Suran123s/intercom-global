@@ -22,6 +22,7 @@ const {
   writeLedger,
   getLedgerPath,
   FileBoundaryExceededError,
+  PartialDispatchError,
   JULES_LIMITS
 } = require('../src/core/jules-delegator');
 const pkgExports = require('../src/index');
@@ -897,4 +898,211 @@ test('jules-delegator: CLI jules dispatch displays all session IDs for partition
   const output = logs.join('\n');
   assert.ok(output.includes('s_cli_part_1'), `Expected s_cli_part_1 in CLI output: ${output}`);
   assert.ok(output.includes('s_cli_part_2'), `Expected s_cli_part_2 in CLI output: ${output}`);
+});
+
+// --- Group 16: Partition-Aware Classification & Auto-Partition Without forceJules ---
+test('jules-delegator: classifyTask and dispatchTask support autoPartition for heavy multi-file tasks without forceJules', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-autopart-classify-');
+  assert.strictEqual(pkgExports.PartialDispatchError, PartialDispatchError);
+
+  const fiveFileHeavy = {
+    targetFiles: ['src/f1.js', 'src/f2.js', 'src/f3.js', 'src/f4.js', 'src/f5.js'],
+    summary: 'Heavy multi-file overhaul',
+    symptomContext: 'Complex multi-file refactor',
+    acceptanceCriteria: ['All chunks pass tests'],
+    testCommand: 'npm test',
+    boundaries: ['Only edit chunk files'],
+    locModifications: 180
+  };
+
+  const fiveFileLight = {
+    targetFiles: ['src/f1.js', 'src/f2.js', 'src/f3.js', 'src/f4.js', 'src/f5.js'],
+    summary: 'Minor multi-file rename',
+    locModifications: 20
+  };
+
+  // Without autoPartition, heavy multi-file still routes to LOCAL_WORKER
+  const cNoAuto = classifyTask(fiveFileHeavy);
+  assert.strictEqual(cNoAuto.route, 'LOCAL_WORKER');
+  assert.strictEqual(cNoAuto.needsPartitioning, true);
+  assert.strictEqual(cNoAuto.isHeavy, true);
+
+  // With autoPartition: true, heavy multi-file routes to JULES with needsPartitioning: true
+  const cHeavyAuto = classifyTask(fiveFileHeavy, { autoPartition: true });
+  assert.strictEqual(cHeavyAuto.route, 'JULES');
+  assert.strictEqual(cHeavyAuto.needsPartitioning, true);
+  assert.strictEqual(cHeavyAuto.isHeavy, true);
+
+  // With autoPartition: true, non-heavy multi-file still routes to LOCAL_WORKER
+  const cLightAuto = classifyTask(fiveFileLight, { autoPartition: true });
+  assert.strictEqual(cLightAuto.route, 'LOCAL_WORKER');
+  assert.strictEqual(cLightAuto.needsPartitioning, true);
+  assert.strictEqual(cLightAuto.isHeavy, false);
+
+  // dispatchTask on 5-file heavy task with { autoPartition: true, dryRun: true } and NO forceJules
+  const heavyRes = await dispatchTask(fiveFileHeavy, { autoPartition: true, dryRun: true });
+  assert.strictEqual(heavyRes.status, 'DISPATCHED');
+  assert.strictEqual(heavyRes.partitioned, true);
+  assert.strictEqual(heavyRes.sessions.length, 2);
+  assert.deepStrictEqual(heavyRes.sessions[0].files, ['src/f1.js', 'src/f2.js', 'src/f3.js']);
+  assert.deepStrictEqual(heavyRes.sessions[1].files, ['src/f4.js', 'src/f5.js']);
+
+  // dispatchTask on 5-file non-heavy task with { autoPartition: true } and NO forceJules -> LOCAL_WORKER fallback
+  const lightRes = await dispatchTask(fiveFileLight, { autoPartition: true, dryRun: true });
+  assert.strictEqual(lightRes.fallbackActivated, true);
+  assert.strictEqual(lightRes.type, 'TEAMWORK_WORKER');
+  assert.ok(lightRes.reason.includes('LOCAL_WORKER'));
+
+  // End-to-end CLI `intercom jules dispatch <spec> --auto-partition --dry-run` on 5-file heavy task
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  t.after(() => { console.log = origLog; });
+
+  await runCli(['jules', 'dispatch', JSON.stringify(fiveFileHeavy), '--auto-partition', '--dry-run']);
+  const cliOut = logs.join('\n');
+  assert.ok(cliOut.includes('[JULES DISPATCH SUCCESS] Partitioned into 2 sessions:'), `Unexpected CLI output:\n${cliOut}`);
+  assert.ok(cliOut.includes('src/f1.js, src/f2.js, src/f3.js'));
+  assert.ok(cliOut.includes('src/f4.js, src/f5.js'));
+});
+
+// --- Group 17: PartialDispatchError Metadata & CLI Error Formatting ---
+test('jules-delegator: mid-batch newSession failure throws PartialDispatchError and CLI reports committed sessions and remaining files', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-partial-err-');
+  const origCheckEnv = julesBridge.checkJulesEnvironment;
+  const origNewSession = julesBridge.newSession;
+  const origError = console.error;
+  const origExitCode = process.exitCode;
+
+  const rootCause = new Error('jules new timed out on chunk 2');
+  let callCount = 0;
+
+  julesBridge.checkJulesEnvironment = async () => ({
+    installed: true,
+    authenticated: true,
+    inGitRepo: true,
+    version: '1.0.0-test'
+  });
+  julesBridge.newSession = async (prompt, opts) => {
+    callCount += 1;
+    if (callCount === 2) {
+      throw rootCause;
+    }
+    return {
+      sessionId: `s_live_chunk_${callCount}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'owner/repo'
+    };
+  };
+
+  t.after(() => {
+    julesBridge.checkJulesEnvironment = origCheckEnv;
+    julesBridge.newSession = origNewSession;
+    console.error = origError;
+    process.exitCode = origExitCode;
+  });
+
+  const fiveFileHeavy = {
+    targetFiles: ['src/a.js', 'src/b.js', 'src/c.js', 'src/d.js', 'src/e.js'],
+    summary: 'Heavy partitioned refactor',
+    symptomContext: 'Second chunk fails remotely',
+    acceptanceCriteria: ['Report committed sessions on failure'],
+    testCommand: 'npm test',
+    boundaries: ['No stranded unknown sessions'],
+    locModifications: 200
+  };
+
+  let caughtErr;
+  try {
+    await dispatchTask(fiveFileHeavy, { autoPartition: true });
+    assert.fail('Expected dispatchTask to reject with PartialDispatchError');
+  } catch (err) {
+    caughtErr = err;
+  }
+
+  assert.ok(caughtErr instanceof PartialDispatchError);
+  assert.strictEqual(caughtErr.name, 'PartialDispatchError');
+  assert.strictEqual(caughtErr.sessions.length, 1);
+  assert.strictEqual(caughtErr.sessions[0].sessionId, 's_live_chunk_1');
+  assert.deepStrictEqual(caughtErr.dispatchedFiles, ['src/a.js', 'src/b.js', 'src/c.js']);
+  assert.deepStrictEqual(caughtErr.remainingFiles, ['src/d.js', 'src/e.js']);
+  assert.deepStrictEqual(caughtErr.failedChunkFiles, ['src/d.js', 'src/e.js']);
+  assert.strictEqual(caughtErr.failedChunkIndex, 1);
+  assert.deepStrictEqual(caughtErr.ledger, { activeSessions: 1, dailyCount: 1 });
+  assert.strictEqual(caughtErr.cause, rootCause);
+
+  // Verify chunk 0 failure rethrows the raw error (not PartialDispatchError)
+  const chunk0Err = new Error('chunk 0 failed immediately');
+  julesBridge.newSession = async () => { throw chunk0Err; };
+  await assert.rejects(
+    () => dispatchTask(fiveFileHeavy, { autoPartition: true }),
+    (err) => {
+      assert.strictEqual(err, chunk0Err);
+      assert.ok(!(err instanceof PartialDispatchError));
+      return true;
+    }
+  );
+
+  // Verify CLI catches PartialDispatchError, prints committed sessions + remaining files, and sets exitCode = 1
+  callCount = 0;
+  julesBridge.newSession = async (prompt, opts) => {
+    callCount += 1;
+    if (callCount === 2) {
+      throw new Error('bridge timeout on chunk 2');
+    }
+    return {
+      sessionId: `s_cli_committed_${callCount}`,
+      status: 'QUEUED',
+      prompt,
+      repo: opts.repo || 'owner/repo'
+    };
+  };
+
+  const errLogs = [];
+  console.error = (...args) => errLogs.push(args.join(' '));
+  process.exitCode = 0;
+
+  await runCli(['jules', 'dispatch', JSON.stringify(fiveFileHeavy), '--auto-partition']);
+  const errOut = errLogs.join('\n');
+  assert.strictEqual(process.exitCode, 1);
+  assert.ok(errOut.includes('bridge timeout on chunk 2'), `Expected failure reason in stderr:\n${errOut}`);
+  assert.ok(errOut.includes('s_cli_committed_1'), `Expected committed session ID in stderr:\n${errOut}`);
+  assert.ok(errOut.includes('src/a.js, src/b.js, src/c.js'), `Expected committed files in stderr:\n${errOut}`);
+  assert.ok(errOut.includes('src/d.js, src/e.js'), `Expected remaining files in stderr:\n${errOut}`);
+});
+
+// --- Group 18: syncRemote Retains Active Sessions Whose Titles/Repos Contain Terminal Words ---
+test('jules-delegator: checkQuota syncRemote retains active sessions when titles or repos contain done/completed/failed/cancelled', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-jules-sync-status-col-');
+  const origListSessions = julesBridge.listSessions;
+  t.after(() => { julesBridge.listSessions = origListSessions; });
+
+  const nowIso = new Date().toISOString();
+  writeLedger({
+    dailyDate: nowIso.slice(0, 10),
+    dailyCount: 2,
+    activeSessions: [
+      { id: 's_live_done_title', startedAt: nowIso, status: 'EXECUTING', files: ['src/a.js'] },
+      { id: 's_live_cancel_repo', startedAt: nowIso, status: 'PLANNING', files: ['src/b.js'] }
+    ]
+  });
+
+  const rawCliOutput = [
+    'ID                   REPO                     STATUS      TITLE',
+    '----------------------------------------------------------------------------',
+    's_live_done_title    owner/done-service       RUNNING     Fix completed cache',
+    's_live_cancel_repo   owner/cancelled-jobs     PLANNING    Handle failed task'
+  ].join('\n');
+
+  julesBridge.listSessions = async () => julesBridge.parseSessionListOutput(rawCliOutput);
+
+  const quota = await checkQuota({ syncRemote: true });
+  const ledger = readLedger();
+  const ids = ledger.activeSessions.map((s) => s.id).sort();
+
+  assert.strictEqual(quota.activeSessions, 2);
+  assert.deepStrictEqual(ids, ['s_live_cancel_repo', 's_live_done_title']);
+  assert.strictEqual(ledger.activeSessions.find((s) => s.id === 's_live_done_title').status, 'EXECUTING');
+  assert.strictEqual(ledger.activeSessions.find((s) => s.id === 's_live_cancel_repo').status, 'PLANNING');
 });

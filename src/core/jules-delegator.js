@@ -17,6 +17,24 @@ class FileBoundaryExceededError extends Error {
   }
 }
 
+class PartialDispatchError extends Error {
+  constructor(message, details = {}) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'PartialDispatchError';
+    this.sessions = Array.isArray(details.sessions) ? details.sessions : [];
+    this.dispatchedFiles = Array.isArray(details.dispatchedFiles)
+      ? details.dispatchedFiles
+      : this.sessions.flatMap((s) => (Array.isArray(s.files) ? s.files : []));
+    this.remainingFiles = Array.isArray(details.remainingFiles) ? details.remainingFiles : [];
+    this.failedChunkFiles = Array.isArray(details.failedChunkFiles) ? details.failedChunkFiles : [];
+    this.failedChunkIndex = Number.isInteger(details.failedChunkIndex) ? details.failedChunkIndex : 0;
+    this.ledger = details.ledger || null;
+    if (details.cause !== undefined) {
+      this.cause = details.cause;
+    }
+  }
+}
+
 const JULES_LIMITS = {
   MAX_FILES: 3,
   MAX_CONCURRENT_SESSIONS: 15,
@@ -177,10 +195,12 @@ function writeLedger(ledger) {
  * Classifies a coding task to determine optimal routing
  * Routes single-file heavy edits (>100 LOC modifications, complex AST rewrites, or extensive test suites) to Jules
  * @param {object} taskSpec
+ * @param {object} [options] { autoPartition?: boolean }
  * @returns {{ route: 'JULES'|'LOCAL_WORKER'|'IN_SITU_ANTIGRAVITY', reason: string, isHeavy: boolean, fileCount: number, needsPartitioning: boolean }}
  */
-function classifyTask(taskSpec = {}) {
+function classifyTask(taskSpec = {}, options = {}) {
   const limits = getJulesLimits();
+  const autoPartition = Boolean(options && options.autoPartition === true);
   const targetFiles = Array.isArray(taskSpec.targetFiles)
     ? taskSpec.targetFiles.filter(Boolean)
     : (taskSpec.file ? [taskSpec.file] : []);
@@ -210,6 +230,15 @@ function classifyTask(taskSpec = {}) {
   const needsPartitioning = fileCount > limits.MAX_FILES;
 
   if (needsPartitioning) {
+    if (autoPartition && isHeavy) {
+      return {
+        route: 'JULES',
+        reason: `Multi-file heavy edit (${fileCount} files > ${limits.MAX_FILES}) with autoPartition enabled. Partitioning into bounded 1-${limits.MAX_FILES} file Jules dispatches.`,
+        isHeavy: true,
+        fileCount,
+        needsPartitioning: true
+      };
+    }
     return {
       route: 'LOCAL_WORKER',
       reason: `Task touches ${fileCount} files, exceeding Jules 1-${limits.MAX_FILES} files boundary. Must be partitioned into single-file dispatches coordinated by local teamwork agents.`,
@@ -692,7 +721,7 @@ async function dispatchTask(taskSpec = {}, options = {}) {
   }
 
   // 1. Classify Task
-  const classification = classifyTask(spec);
+  const classification = classifyTask(spec, { autoPartition: options.autoPartition === true });
   if (classification.route !== 'JULES' && !options.forceJules) {
     return handleFallback(spec, `Task classification decided: ${classification.route} (${classification.reason})`);
   }
@@ -800,7 +829,7 @@ async function dispatchTask(taskSpec = {}, options = {}) {
       }
     } catch (err) {
       // Phase 2a: Roll back ONLY this chunk's pending reservation and dailyCount increment on error/timeout
-      await withLock('jules_ledger', async () => {
+      const rolledBackLedger = await withLock('jules_ledger', async () => {
         const ledger = readLedgerUnlocked();
         const before = ledger.activeSessions.length;
         ledger.activeSessions = ledger.activeSessions.filter(
@@ -811,7 +840,30 @@ async function dispatchTask(taskSpec = {}, options = {}) {
           ledger.dailyCount -= 1;
         }
         writeLedgerUnlocked(ledger);
+        return {
+          activeSessions: ledger.activeSessions.length,
+          dailyCount: ledger.dailyCount
+        };
       }, { meshDir: getLedgerLockMeshDir() });
+
+      if (dispatchedSessions.length > 0) {
+        const remainingFiles = fileChunks.slice(chunkIndex).flat();
+        const dispatchedFiles = dispatchedSessions.flatMap((s) => s.files);
+        const errMessage = err && err.message ? err.message : String(err);
+        throw new PartialDispatchError(
+          `Partial Jules dispatch failure on chunk ${chunkIndex + 1}/${fileChunks.length} (${dispatchedSessions.length} session(s) already committed): ${errMessage}`,
+          {
+            sessions: dispatchedSessions,
+            dispatchedFiles,
+            remainingFiles,
+            failedChunkFiles: chunkFiles,
+            failedChunkIndex: chunkIndex,
+            ledger: rolledBackLedger,
+            cause: err
+          }
+        );
+      }
+
       throw err;
     }
 
@@ -904,6 +956,7 @@ module.exports = {
   getJulesLimits,
   getLedgerPath,
   FileBoundaryExceededError,
+  PartialDispatchError,
   classifyTask,
   partitionFiles,
   validateFileBoundary,
