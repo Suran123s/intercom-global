@@ -9,8 +9,11 @@ const {
   retryNtfsOperation,
   withLock,
   atomicWriteFile,
+  assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   safeMkdirSync,
   safeReadFile,
+  safeUnlink,
   DIR_MODE,
   SecurityError
 } = require('./mesh');
@@ -96,6 +99,7 @@ function validateAgentCard(card) {
 function getRegistryFilePath(agentName, meshDir = getMeshDir()) {
   const clean = validateAgentName(agentName);
   const regDir = path.join(meshDir, 'registry');
+  assertNoSymlinkPathSync(regDir, meshDir);
   if (!fs.existsSync(regDir)) {
     safeMkdirSync(regDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
   }
@@ -157,18 +161,24 @@ async function unregisterAgent(agentName, purge = false) {
   const cleanName = validateAgentName(agentName);
   const meshDir = getMeshDir();
   const filePath = getRegistryFilePath(cleanName, meshDir);
+  await assertNoSymlinkPath(filePath, meshDir);
 
   if (!fs.existsSync(filePath)) return false;
 
   return await withLock(`registry_${cleanName}`, async () => {
+    await assertNoSymlinkPath(filePath, meshDir);
     if (!fs.existsSync(filePath)) return false;
 
     if (purge) {
-      await retryNtfsOperation(async () => {
-        if (fs.existsSync(filePath)) {
-          await fs.promises.unlink(filePath);
-        }
-      });
+      try {
+        await retryNtfsOperation(async () => {
+          await safeUnlink(filePath, { baseDir: meshDir });
+        });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        if (err && err.code === 'ENOENT') return false;
+        throw err;
+      }
       return true;
     }
 
