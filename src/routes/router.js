@@ -1,6 +1,6 @@
 // src/routes/router.js - Central HTTP Router and Endpoint Dispatcher
 const { getPort } = require('../config');
-const { readInboxAsync, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName } = require('../core/mesh');
+const { readInboxAsync, clearInbox, checkAndMarkReadAsync, sendChannelMessageAsync, readChannelAsync, listChannelsAsync, broadcastToAgents, listActiveMailboxes, validateAgentName, validateLegacyAgentName } = require('../core/mesh');
 const { metrics, logStructuredError } = require('../core/metrics');
 const { updateMessageStatusAsync, getMessageStatusAsync, getDlqAsync, clearDlqAsync, validateMessageStatus } = require('../core/dlq');
 const { spawnAgent } = require('../controllers/spawner');
@@ -809,7 +809,7 @@ async function handleTaskAck(req, res, ctx) {
     const body = await parseJsonBody(req);
     const { agent, messageId, status, result } = body;
     if (!agent || !messageId) throw new Error('Missing agent or messageId');
-    const cleanAgent = validateAgentName(agent);
+    const cleanAgent = validateLegacyAgentName(agent);
     enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: false });
     const targetStatus = (status === undefined || status === null || status === '') ? 'COMPLETED' : status;
     validateMessageStatus(targetStatus);
@@ -854,7 +854,7 @@ async function handleTaskStatus(req, res, ctx) {
     if (!agent || !messageId) {
       return sendError(res, 'Usage: /api/intercom/status/:agent/:messageId', 400);
     }
-    const cleanAgent = validateAgentName(agent);
+    const cleanAgent = validateLegacyAgentName(agent);
     enforceAgentTargetAccess(ctx.principal, cleanAgent, { allowObserverRead: true });
     const status = await getMessageStatusAsync(cleanAgent, messageId);
     if (!status) {

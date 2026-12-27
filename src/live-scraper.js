@@ -386,7 +386,7 @@ function looksLikeHtml(str) {
   return false;
 }
 
-const TAG_ATTRS_PATTERN = '(?:[^>"\']|"[^"]*"|\'[^\']*\')*';
+const TAG_ATTRS_PATTERN = '(?:[^<>"\']|"[^"]*"|\'[^\']*\')*';
 
 function stripExecutableAndChromeBlocks(text) {
   let out = text;
@@ -449,11 +449,11 @@ function purifyHtmlInternal(rawHtml) {
   text = stripExecutableAndChromeBlocks(text);
 
   // 4. Convert safe links: decode entities & strip invisible chars on href BEFORE enforcing http:/https: allowlist
-  text = text.replace(/<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
+  text = text.replace(/<a\b((?:[^<>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
     const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
     const label = inner
-      .replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, '')
-      .replace(/<[^>]+>/g, '')
+      .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')+>/g, '')
+      .replace(/<[^<>]+>/g, '')
       .trim();
     if (!hrefMatch) return label;
     const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
@@ -480,16 +480,16 @@ function purifyHtmlInternal(rawHtml) {
 
   // 5. Preserve structural markdown spacing for headings, lists, and paragraphs
   text = text
-    .replace(/<h([1-6])\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
-    .replace(/<li\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '\n- ')
+    .replace(/<h([1-6])\b(?:[^<>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
+    .replace(/<li\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, '\n- ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|section|article|blockquote|pre)\s*>/gi, '\n')
     .replace(/<\/(?:td|th)\s*>/gi, ' | ');
 
   // 6. Strip remaining HTML tags (quote-aware first, then fallback for malformed unclosed quotes)
   text = text
-    .replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, ' ')
-    .replace(/<[^>]+>/g, ' ');
+    .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')+>/g, ' ')
+    .replace(/<[^<>]+>/g, ' ');
 
   // 7. Decode entities and re-scrub decoded invisibles, comments & HTML tags (second pass)
   text = decodeHtmlEntities(text);
@@ -503,7 +503,7 @@ function purifyHtmlInternal(rawHtml) {
     }
     text = text
       .replace(/<!doctype\b[^>]*>/gi, ' ')
-      .replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, ' ')
+      .replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, ' ')
       .replace(DECODED_STANDARD_HTML_TAG_RE, ' ')
       .replace(DECODED_DANGEROUS_ATTR_TAG_RE, ' ');
     text = stripControlAndInvisible(text);

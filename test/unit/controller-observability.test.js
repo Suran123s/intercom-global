@@ -269,7 +269,7 @@ test('Interrupter logs structured errors and records metrics across PTY, JSON-RP
     status: 'timeout'
   });
   const httpOk = await hangInterrupter.sendHttpInterrupt('worker-c', 'timeout-test', { httpTimeoutMs: 60 });
-  assert.equal(httpOk, false);
+  assert.equal(httpOk.ok, false);
   assert.equal(
     getCounterValue('intercom_controller_interrupt_total', {
       tier: 'out_of_band_http_daemon',

@@ -948,7 +948,7 @@ test('wakeCloudAgent passes redirect:error to fetch when DEVIN_API_KEY is set', 
   process.env.INTERCOM_ALLOW_CLOUD_WAKE = '1';
   process.env.DEVIN_API_KEY = 'test-devin-key-redirect-check';
 
-  const res = wakeCloudAgent('devin', 'cloud redirect check');
+  const res = await wakeCloudAgent('devin', 'cloud redirect check');
   assert.strictEqual(res.delivered, true);
   assert.strictEqual(capturedCalls.length, 1);
   assert.strictEqual(capturedCalls[0].url, 'https://api.devin.ai/v1/sessions');

@@ -23,7 +23,8 @@ const {
   compactMailboxes,
   checkAndMarkReadAsync,
   withLock,
-  LockTimeoutError
+  LockTimeoutError,
+  SecurityError
 } = require('../src/core/mesh');
 const { updateMessageStatusAsync } = require('../src/core/dlq');
 const { MessageEnvelope } = require('../src/core/message');
@@ -142,11 +143,8 @@ test('syncDualMailboxes & syncDualMailboxesSync reject symlinked workspace files
     'utf8'
   );
 
-  // Async sync
-  const asyncReport = await syncDualMailboxes({ meshDir });
-  assert.strictEqual(asyncReport.copiedToGlobal, 1, 'Only the valid JSON object message should copy to global');
-  assert.strictEqual(asyncReport.prunedTombstoned, 0, 'Tombstoned workspace symlink must not be unlinked');
-  assert.strictEqual(fs.existsSync(path.join(globalDir, validMsgName)), true);
+  // Async sync must rethrow SecurityError rather than swallow/copy/unlink symlinked workspace files
+  await assert.rejects(() => syncDualMailboxes({ meshDir }), SecurityError);
   assert.strictEqual(fs.existsSync(path.join(globalDir, symlinkMsgName)), false, 'Symlinked file must not be copied');
   assert.strictEqual(fs.existsSync(path.join(globalDir, tombstonedSymlinkName)), false, 'Tombstoned symlink must not be copied');
   assert.strictEqual(fs.existsSync(path.join(globalDir, rawTextName)), false, 'Non-JSON file must not be copied');
@@ -155,20 +153,27 @@ test('syncDualMailboxes & syncDualMailboxesSync reject symlinked workspace files
   assert.strictEqual(fs.lstatSync(path.join(workspaceDir, tombstonedSymlinkName)).isSymbolicLink(), true, 'Tombstoned symlink itself must remain untouched');
   assert.strictEqual(fs.existsSync(tombstonedTarget), true, 'Outside target of tombstoned symlink must remain untouched');
 
-  // Remove valid message from global and verify syncDualMailboxesSync enforces the exact same guards
-  fs.unlinkSync(path.join(globalDir, validMsgName));
-  const syncReport = syncDualMailboxesSync({ meshDir });
-  assert.strictEqual(syncReport.copiedToGlobal, 1, 'Sync variant must copy only the valid JSON object');
-  assert.strictEqual(syncReport.prunedTombstoned, 0, 'Sync variant must not unlink tombstoned symlink');
+  // Sync variant must also rethrow SecurityError
+  assert.throws(() => syncDualMailboxesSync({ meshDir }), SecurityError);
   assert.strictEqual(fs.existsSync(path.join(globalDir, symlinkMsgName)), false);
   assert.strictEqual(fs.existsSync(path.join(globalDir, rawTextName)), false);
   assert.strictEqual(fs.existsSync(path.join(globalDir, arrayJsonName)), false);
   assert.strictEqual(fs.existsSync(path.join(globalDir, stringJsonName)), false);
   assert.strictEqual(fs.existsSync(tombstonedTarget), true);
 
-  // readAntigravityInboxSync must also ignore symlinked workspace message and non-JSON files
+  // readAntigravityInboxSync must also rethrow SecurityError on symlinked workspace message
+  assert.throws(() => readAntigravityInboxSync(), SecurityError);
+
+  // Once symlinks are removed, legitimate JSON object syncs and non-JSON payloads are still rejected
+  fs.unlinkSync(path.join(workspaceDir, symlinkMsgName));
+  fs.unlinkSync(path.join(workspaceDir, tombstonedSymlinkName));
+  const cleanAsyncReport = await syncDualMailboxes({ meshDir });
+  assert.strictEqual(cleanAsyncReport.copiedToGlobal, 1, 'Only the valid JSON object message should copy to global');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, validMsgName)), true);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, rawTextName)), false);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, arrayJsonName)), false);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, stringJsonName)), false);
   const inboxMsgs = readAntigravityInboxSync();
-  assert.strictEqual(inboxMsgs.some((m) => m.id === 'exfil-1'), false, 'Symlinked workspace message must not be read');
   assert.strictEqual(inboxMsgs.some((m) => m.id === 'valid-ws'), true, 'Valid workspace message should be read');
 });
 
@@ -217,16 +222,9 @@ test('syncDualMailboxes & syncDualMailboxesSync cleanly skip symlinked .agents a
       fs.symlinkSync(outsideTarget, path.join(workspaceRoot, '.agents', 'mesh'));
     }
 
-    // Both async and sync dual-mailbox sync must skip cleanly without throwing or writing outside workspace
-    const asyncReport = await syncDualMailboxes({ meshDir });
-    assert.strictEqual(asyncReport.syncedCount, 0, `Async sync must skip symlinked ${linkLevel}`);
-    assert.strictEqual(asyncReport.copiedToWorkspace, 0);
-    assert.strictEqual(asyncReport.copiedToGlobal, 0);
-
-    const syncReport = syncDualMailboxesSync({ meshDir });
-    assert.strictEqual(syncReport.syncedCount, 0, `Sync must skip symlinked ${linkLevel}`);
-    assert.strictEqual(syncReport.copiedToWorkspace, 0);
-    assert.strictEqual(syncReport.copiedToGlobal, 0);
+    // Both async and sync dual-mailbox sync must fail loudly with SecurityError without writing outside workspace
+    await assert.rejects(() => syncDualMailboxes({ meshDir }), SecurityError);
+    assert.throws(() => syncDualMailboxesSync({ meshDir }), SecurityError);
 
     // Outside message must not have been copied to globalDir
     assert.strictEqual(fs.existsSync(path.join(globalDir, '1700000000011_outside-msg.json')), false);
@@ -237,10 +235,8 @@ test('syncDualMailboxes & syncDualMailboxesSync cleanly skip symlinked .agents a
       : path.join(outsideTarget, 'inbox', 'antigravity', globalMsgName);
     assert.strictEqual(fs.existsSync(redirectedPath), false, `Global message must not redirect through ${linkLevel}`);
 
-    // readAntigravityInboxSync must skip symlinked workspace while still returning valid global message
-    const msgs = readAntigravityInboxSync();
-    assert.strictEqual(msgs.some((m) => m.id === 'global-safe'), true, 'Global message must still be readable');
-    assert.strictEqual(msgs.some((m) => m.id === 'outside-msg'), false, 'Outside symlinked workspace message must be rejected');
+    // readAntigravityInboxSync must also fail loudly with SecurityError on symlinked workspace ancestor
+    assert.throws(() => readAntigravityInboxSync(), SecurityError);
 
     process.chdir(prevCwd);
   }
@@ -749,7 +745,16 @@ test('syncDualMailboxes and syncDualMailboxesSync skip expired envelopes in both
   const symExpiredFile = `${pastEpoch + 3}_sym-expired.json`;
   fs.symlinkSync(outsideExpired, path.join(workspaceDir, symExpiredFile));
 
-  // Async sync
+  // Async sync must fail loudly with SecurityError on symlinked expired workspace file without unlinking outside target
+  await assert.rejects(() => syncDualMailboxes({ meshDir, workspaceRoot }), SecurityError);
+  assert.strictEqual(fs.lstatSync(path.join(workspaceDir, symExpiredFile)).isSymbolicLink(), true);
+  assert.strictEqual(fs.existsSync(outsideExpired), true);
+
+  // After removing the symlink, both async and sync skip expired envelopes and unlink orphaned expired workspace copies
+  fs.unlinkSync(path.join(workspaceDir, symExpiredFile));
+  if (!fs.existsSync(path.join(workspaceDir, wsExpiredAsyncFile))) {
+    fs.writeFileSync(path.join(workspaceDir, wsExpiredAsyncFile), JSON.stringify(wsExpiredAsync), 'utf8');
+  }
   const asyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
   assert.strictEqual(asyncReport.copiedToWorkspace, 0, 'expired global file must not copy to workspace');
   assert.strictEqual(asyncReport.copiedToGlobal, 0, 'expired workspace file must not copy to global');
@@ -758,8 +763,6 @@ test('syncDualMailboxes and syncDualMailboxesSync skip expired envelopes in both
   assert.strictEqual(fs.existsSync(path.join(workspaceDir, globalExpiredFile)), false);
   assert.strictEqual(fs.existsSync(path.join(workspaceDir, wsExpiredAsyncFile)), false);
   assert.strictEqual(fs.existsSync(path.join(globalDir, wsExpiredAsyncFile)), false);
-  assert.strictEqual(fs.lstatSync(path.join(workspaceDir, symExpiredFile)).isSymbolicLink(), true);
-  assert.strictEqual(fs.existsSync(outsideExpired), true);
 
   // Sync variant
   fs.writeFileSync(path.join(workspaceDir, wsExpiredSyncFile), JSON.stringify(wsExpiredSync), 'utf8');
