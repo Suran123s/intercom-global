@@ -90,3 +90,67 @@ test('startDaemon, daemonStatus, duplicate start, and stopDaemon lifecycle', asy
   assert.strictEqual(finalStatus.status, 'offline');
   assert.strictEqual(finalStatus.pid, null);
 });
+
+test('PID helpers reject path traversal and invalid TCP ports without touching external files', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-traversal-');
+  const outsideFile = path.join(root, 'outside.pid');
+  fs.writeFileSync(outsideFile, '999999', 'utf8');
+
+  const traversalPort = '/../../outside';
+  const invalidPorts = [traversalPort, '../outside', '0', 0, -1, 65536, '65536', 3.14, '4150abc', '', NaN];
+
+  for (const badPort of invalidPorts) {
+    assert.throws(() => readPid(badPort), /Invalid TCP port/);
+    assert.throws(() => daemonStatus(badPort), /Invalid TCP port/);
+    assert.throws(() => stopDaemon(badPort), /Invalid TCP port/);
+
+    const startRes = startDaemon(badPort);
+    assert.strictEqual(startRes.status, 'error');
+    assert.match(startRes.error, /Invalid TCP port/);
+  }
+
+  // External file must remain intact
+  assert.strictEqual(fs.existsSync(outsideFile), true);
+  assert.strictEqual(fs.readFileSync(outsideFile, 'utf8'), '999999');
+
+  // Crafted PID JSON with invalid port must fail closed
+  const defaultPidFile = path.join(meshDir, 'daemon.pid');
+  fs.writeFileSync(defaultPidFile, JSON.stringify({ pid: 123456, port: '/../../outside' }), 'utf8');
+  assert.strictEqual(readPid(), null);
+
+  fs.writeFileSync(defaultPidFile, JSON.stringify({ pid: 123456, port: 70000 }), 'utf8');
+  assert.strictEqual(readPid(), null);
+});
+
+test('PID helpers fail closed on symlinked daemon.pid and daemon.<port>.pid without signaling or deleting targets', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-symlink-');
+  const externalTarget = path.join(root, 'external-pid-target.txt');
+  fs.writeFileSync(externalTarget, String(process.pid), 'utf8');
+
+  const defaultPidLink = path.join(meshDir, 'daemon.pid');
+  const portPidLink = path.join(meshDir, 'daemon.4242.pid');
+
+  try {
+    fs.symlinkSync(externalTarget, defaultPidLink);
+    fs.symlinkSync(externalTarget, portPidLink);
+  } catch (err) {
+    if (process.platform === 'win32' && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      t.skip('Symlink creation requires elevated privileges on Windows');
+      return;
+    }
+    throw err;
+  }
+
+  assert.strictEqual(readPid(), null);
+  assert.strictEqual(readPid(4242), null);
+  assert.deepStrictEqual(daemonStatus(), { status: 'offline', pid: null });
+  assert.deepStrictEqual(daemonStatus(4242), { status: 'offline', pid: null });
+  assert.deepStrictEqual(stopDaemon(), { status: 'not_running' });
+  assert.deepStrictEqual(stopDaemon(4242), { status: 'not_running' });
+
+  // External target and symlinks must remain untouched (no unlink, no SIGTERM to process.pid)
+  assert.strictEqual(fs.existsSync(externalTarget), true);
+  assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), String(process.pid));
+  assert.strictEqual(fs.lstatSync(defaultPidLink).isSymbolicLink(), true);
+  assert.strictEqual(fs.lstatSync(portPidLink).isSymbolicLink(), true);
+});

@@ -868,8 +868,8 @@ class IntercomDaemon {
     } catch {}
   }
 
-  async checkExistingDaemon() {
-    const status = await getDaemonStatus(this.port, { host: this.host });
+  async checkExistingDaemon(timeoutMs = 250) {
+    const status = await getDaemonStatus(this.port, { host: this.host, timeoutMs });
     return status.running === true;
   }
 
@@ -986,7 +986,7 @@ async function stopDaemon(port = getPort()) {
  */
 async function getDaemonStatus(port = getPort(), options = {}) {
   const hostname = (options && options.host) || '127.0.0.1';
-  const timeout = Number.isFinite(options && options.timeoutMs)
+  const timeout = (options && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0)
     ? Math.min(1000, Math.max(50, options.timeoutMs))
     : 1000;
 
