@@ -873,18 +873,26 @@ def check_inbox(
                         legacy_unread = []
                         legacy_seen = set()
                         for m in data:
-                            if isinstance(m, dict) and not m.get("read", False):
-                                m_id = m.get("id") or m.get("messageId")
-                                if m_id and str(m_id) in tombstones:
-                                    m["read"] = True
-                                    modified = True
-                                    continue
-                                if not m_id or (m_id not in seen_ids and m_id not in legacy_seen):
-                                    legacy_unread.append(m)
-                                    if m_id:
-                                        legacy_seen.add(m_id)
+                            if not isinstance(m, dict):
+                                continue
+                            m_id = m.get("id")
+                            if m_id is None or m_id == "":
+                                m_id = m.get("messageId")
+                            m_id_str = str(m_id) if m_id is not None and str(m_id) != "" else None
+                            if _is_suppressed_envelope(m, now_ms):
+                                if m_id_str:
+                                    legacy_seen.add(m_id_str)
+                                continue
+                            if m_id_str and m_id_str in tombstones:
                                 m["read"] = True
                                 modified = True
+                                continue
+                            if not m_id_str or (m_id_str not in seen_ids and m_id_str not in legacy_seen):
+                                legacy_unread.append(m)
+                                if m_id_str:
+                                    legacy_seen.add(m_id_str)
+                            m["read"] = True
+                            modified = True
                         if modified:
                             tmp_fd, tmp_path = tempfile.mkstemp(
                                 prefix=f".{legacy_file.name}.",

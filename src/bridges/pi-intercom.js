@@ -8,6 +8,7 @@ const {
   writeMessage,
   writeMessageSync,
   readInboxAsync,
+  isSuppressedEnvelope,
   ackMessage,
   sanitizeName,
   validateLegacyAgentName,
@@ -690,9 +691,10 @@ class PiIntercomClient {
         try {
           const validatedTarget = validateLegacyAgentName(target);
           const isDiscreteTarget = SAFE_IDENTIFIER_REGEX.test(validatedTarget);
+          const now = Date.now();
           let messages = [];
           if (isDiscreteTarget) {
-            messages = await readInboxAsync(validatedTarget, { meshDir });
+            messages = await readInboxAsync(validatedTarget, { meshDir, deliverableOnly: true, now });
           } else {
             const legacyFile = getInboxFile(validatedTarget, meshDir);
             await assertNoSymlinkPath(legacyFile, meshDir);
@@ -709,7 +711,7 @@ class PiIntercomClient {
           const legacyAckIds = new Set();
 
           for (const m of messages) {
-            if (!m || m.read) continue;
+            if (isSuppressedEnvelope(m, now)) continue;
             const rawSender = m.sender || m.from;
             if (typeof rawSender !== 'string' || !rawSender.trim()) continue;
             const sender = rawSender.trim();

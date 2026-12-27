@@ -1,0 +1,526 @@
+// test/envelope-delivery-filtering.test.js - Regression tests for centralized envelope delivery filtering
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const childProcess = require('child_process');
+const { execFileSync } = childProcess;
+const { EventEmitter } = require('events');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+const {
+  writeMessage,
+  readInboxAsync,
+  readInboxSync,
+  readInbox,
+  waitForUnread,
+  isSuppressedEnvelope,
+  clearMeshCache,
+  getInboxFile,
+  getLegacyInboxLockKey,
+  acquireLockSync,
+  releaseLockSync
+} = require('../src/core/mesh');
+const { MessageEnvelope } = require('../src/core/message');
+const { PiIntercomClient } = require('../src/bridges/pi-intercom');
+const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+
+const PY_SDK_PATH = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+
+test('isSuppressedEnvelope rejects malformed, read, metadata.read, terminal status, and expired envelopes', () => {
+  const now = 1_700_000_000_000;
+
+  assert.strictEqual(isSuppressedEnvelope(null, now), true);
+  assert.strictEqual(isSuppressedEnvelope(undefined, now), true);
+  assert.strictEqual(isSuppressedEnvelope('not-an-object', now), true);
+  assert.strictEqual(isSuppressedEnvelope([], now), true);
+
+  assert.strictEqual(isSuppressedEnvelope({ id: '1', read: true }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '2', metadata: { read: true } }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '3', status: 'COMPLETED' }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '4', status: ' acknowledged ' }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '5', epochMs: now - 60_000, ttl: 1000 }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '6', expiresAt: now - 1 }, now), true);
+  assert.strictEqual(isSuppressedEnvelope({ id: '7', expiresAt: new Date(now - 5000).toISOString() }, now), true);
+
+  const liveEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'worker',
+    payload: { message: 'live' },
+    epochMs: now - 500,
+    ttl: 60_000
+  });
+  assert.strictEqual(isSuppressedEnvelope(liveEnv, now), false);
+
+  const expiredEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'worker',
+    payload: { message: 'expired' },
+    epochMs: now - 60_000,
+    ttl: 1000
+  });
+  assert.strictEqual(isSuppressedEnvelope(expiredEnv, now), true);
+
+  const completedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'worker',
+    payload: { message: 'done' },
+    status: 'COMPLETED'
+  });
+  assert.strictEqual(isSuppressedEnvelope(completedEnv, now), true);
+});
+
+test('readInboxAsync and readInboxSync support opt-in excludeExpired and deliverableOnly without limit starvation or cache mutation', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-filter-inbox-');
+  clearMeshCache();
+  const agent = 'filter-agent';
+  const now = Date.now();
+
+  const expired1 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-1' },
+    epochMs: now - 120_000,
+    ttl: 1000
+  });
+  const readMsg = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'already-read' },
+    epochMs: now - 90_000,
+    metadata: { read: true }
+  });
+  const completedMsg = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'completed' },
+    epochMs: now - 80_000,
+    status: 'COMPLETED'
+  });
+  const live1 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-1' },
+    epochMs: now - 10_000,
+    ttl: 300_000
+  });
+  const live2 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-2' },
+    epochMs: now - 5_000,
+    ttl: 300_000
+  });
+
+  for (const env of [expired1, readMsg, completedMsg, live1, live2]) {
+    await writeMessage(agent, env, { meshDir });
+  }
+
+  // Warm partial cache with raw limited read (limit: 2)
+  const rawLimited = await readInboxAsync(agent, { meshDir, limit: 2 });
+  assert.deepStrictEqual(rawLimited.map((m) => m.id), [expired1.id, readMsg.id]);
+
+  // excludeExpired with limit: 2 must bypass partial cache, skip expired, and fill limit
+  const noExpiredAsync = await readInboxAsync(agent, { meshDir, limit: 2, excludeExpired: true, now });
+  assert.deepStrictEqual(noExpiredAsync.map((m) => m.id), [readMsg.id, completedMsg.id]);
+
+  // deliverableOnly with limit: 2 must skip expired, read, and COMPLETED, and return both live messages
+  const deliverableAsync = await readInboxAsync(agent, { meshDir, limit: 2, deliverableOnly: true, now });
+  assert.deepStrictEqual(deliverableAsync.map((m) => m.id), [live1.id, live2.id]);
+
+  // Mutating returned envelopes must not mutate cached envelopes
+  deliverableAsync[0].read = true;
+  deliverableAsync[0].status = 'COMPLETED';
+
+  // Default raw reads must still return all 5 on-disk envelopes intact
+  const rawAllAsync = await readInboxAsync(agent, { meshDir });
+  assert.strictEqual(rawAllAsync.length, 5);
+  assert.strictEqual(rawAllAsync.find((m) => m.id === live1.id).read, false);
+
+  // Sync reader matches async behavior (default, excludeExpired, deliverableOnly)
+  clearMeshCache();
+  assert.strictEqual(readInboxSync(agent, { meshDir }).length, 5);
+  assert.strictEqual(readInbox(agent, { meshDir }).length, 5);
+  assert.deepStrictEqual(
+    readInboxSync(agent, { meshDir, limit: 2, excludeExpired: true, now }).map((m) => m.id),
+    [readMsg.id, completedMsg.id]
+  );
+  assert.deepStrictEqual(
+    readInboxSync(agent, { meshDir, limit: 2, deliverableOnly: true, now }).map((m) => m.id),
+    [live1.id, live2.id]
+  );
+});
+
+test('readInboxAsync and readInboxSync filter legacy fallback entries before limit slicing', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-filter-legacy-');
+  clearMeshCache();
+  const agent = 'legacy-merge-agent';
+  const now = Date.now();
+
+  const legacyFile = getInboxFile(agent, meshDir);
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    { id: 'leg-1-expired', from: 'supervisor', to: agent, message: 'old', epochMs: now - 60_000, ttl: 1000, read: false },
+    { id: 'leg-2-completed', from: 'supervisor', to: agent, message: 'done', epochMs: now - 50_000, status: 'COMPLETED', read: false },
+    { id: 'leg-3-live', from: 'supervisor', to: agent, message: 'active', epochMs: now - 10_000, ttl: 300_000, read: false }
+  ], null, 2));
+
+  // Hold the legacy migration lock so readInbox falls back to non-destructive legacy merge
+  const lockKey = getLegacyInboxLockKey(agent);
+  const lockHandle = acquireLockSync(lockKey, { meshDir, timeoutMs: 2000, ttlMs: 10_000 });
+  t.after(() => {
+    try { releaseLockSync(lockHandle); } catch {}
+  });
+
+  const rawAsync = await readInboxAsync(agent, { meshDir, migrationLockTimeoutMs: 50 });
+  assert.strictEqual(rawAsync.length, 3);
+
+  const noExpiredAsync = await readInboxAsync(agent, { meshDir, limit: 1, excludeExpired: true, now, migrationLockTimeoutMs: 50 });
+  assert.deepStrictEqual(noExpiredAsync.map((m) => m.id), ['leg-2-completed']);
+
+  const deliverableAsync = await readInboxAsync(agent, { meshDir, limit: 1, deliverableOnly: true, now, migrationLockTimeoutMs: 50 });
+  assert.deepStrictEqual(deliverableAsync.map((m) => m.id), ['leg-3-live']);
+
+  const deliverableSync = readInboxSync(agent, { meshDir, limit: 1, deliverableOnly: true, now, migrationLockTimeoutMs: 50 });
+  assert.deepStrictEqual(deliverableSync.map((m) => m.id), ['leg-3-live']);
+});
+
+test('waitForUnread ignores expired and terminal envelopes and wakes only on live envelopes', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-wait-filter-');
+  clearMeshCache();
+  const agent = 'wait-agent';
+  const now = Date.now();
+
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired' },
+    epochMs: now - 60_000,
+    ttl: 1000
+  }), { meshDir });
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'completed' },
+    status: 'COMPLETED'
+  }), { meshDir });
+
+  // Should time out with empty array rather than waking on suppressed envelopes
+  const timedOut = await waitForUnread(agent, 180);
+  assert.deepStrictEqual(timedOut, []);
+
+  // Should wake when a live envelope is written
+  const liveEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'wake-up' },
+    ttl: 60_000
+  });
+  const waiter = waitForUnread(agent, 3000);
+  setTimeout(() => {
+    writeMessage(agent, liveEnv, { meshDir }).catch(() => {});
+  }, 60);
+
+  const woken = await waiter;
+  assert.deepStrictEqual(woken.map((m) => m.id), [liveEnv.id]);
+});
+
+test('MCP receive_messages and intercom_read exclude expired TTL envelopes and fill limit with live messages', async (t) => {
+  const { meshDir, env } = withIsolatedMeshEnv(t, 'intercom-mcp-ttl-');
+  const agent = 'mcp-ttl-agent';
+  const now = Date.now();
+
+  const expiredEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-task' },
+    epochMs: now - 60_000,
+    ttl: 1000
+  });
+  const liveEnv1 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-task-1' },
+    epochMs: now - 2_000,
+    ttl: 300_000
+  });
+  const liveEnv2 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-task-2' },
+    epochMs: now - 1_000,
+    ttl: 300_000
+  });
+  await writeMessage(agent, expiredEnv, { meshDir });
+  await writeMessage(agent, liveEnv1, { meshDir });
+  await writeMessage(agent, liveEnv2, { meshDir });
+
+  const serverPath = path.resolve(__dirname, '..', 'bin', 'intercom-mcp.js');
+  const transport = new StdioClientTransport({
+    command: 'node',
+    args: [serverPath],
+    env: { ...env, INTERCOM_AGENT_ID: agent }
+  });
+  const client = new Client({ name: 'mcp-ttl-test', version: '1.0.0' }, { capabilities: {} });
+  await client.connect(transport);
+  t.after(async () => {
+    try { await client.close(); } catch {}
+  });
+
+  const recvRes = await client.callTool({
+    name: 'receive_messages',
+    arguments: { agent, limit: 2, ack: false }
+  });
+  assert.strictEqual(recvRes.isError, undefined);
+  const recvParsed = JSON.parse(recvRes.content[0].text);
+  assert.strictEqual(recvParsed.count, 2);
+  assert.deepStrictEqual(recvParsed.messages.map((m) => m.id), [liveEnv1.id, liveEnv2.id]);
+
+  const readRes = await client.callTool({
+    name: 'intercom_read',
+    arguments: { forAgent: agent }
+  });
+  assert.strictEqual(readRes.isError, undefined);
+  const readParsed = JSON.parse(readRes.content[0].text);
+  assert.deepStrictEqual(readParsed.map((m) => m.id), [liveEnv1.id, liveEnv2.id]);
+});
+
+test('startSessionBridge ignores expired, metadata.read, and COMPLETED envelopes in discrete and legacy mailboxes', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sbridge-filter-');
+  clearMeshCache();
+  const agent = 'sbridge-filter-agent';
+  const session = 'sess1';
+  const now = Date.now();
+
+  // Populate discrete mailbox with suppressed envelopes
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'should-not-inject-expired' },
+    epochMs: now - 60_000,
+    ttl: 1000
+  }), { meshDir });
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'should-not-inject-metaread' },
+    metadata: { read: true }
+  }), { meshDir });
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'should-not-inject-completed' },
+    status: 'COMPLETED'
+  }), { meshDir });
+
+  // Populate session-specific legacy mailbox with suppressed envelopes
+  const sessionLegacyFile = getInboxFile(`${agent}#${session}`, meshDir);
+  fs.writeFileSync(sessionLegacyFile, JSON.stringify([
+    { id: 'sb-sleg-expired', from: 'supervisor', to: `${agent}#${session}`, message: 'bad-1', epochMs: now - 60_000, ttl: 1000, read: false },
+    { id: 'sb-sleg-metaread', from: 'supervisor', to: `${agent}#${session}`, message: 'bad-2', metadata: { read: true }, read: false },
+    { id: 'sb-sleg-completed', from: 'supervisor', to: `${agent}#${session}`, message: 'bad-3', status: 'COMPLETED', read: false }
+  ], null, 2));
+
+  // Populate general legacy mailbox with suppressed envelopes
+  const generalLegacyFile = getInboxFile(agent, meshDir);
+  fs.writeFileSync(generalLegacyFile, JSON.stringify([
+    { id: 'sb-gleg-expired', from: 'supervisor', to: agent, message: 'bad-4', epochMs: now - 60_000, ttl: 1000, read: false },
+    { id: 'sb-gleg-metaread', from: 'supervisor', to: agent, message: 'bad-5', metadata: { read: true }, read: false },
+    { id: 'sb-gleg-completed', from: 'supervisor', to: agent, message: 'bad-6', status: 'COMPLETED', read: false }
+  ], null, 2));
+
+  const writtenChunks = [];
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = () => {
+    const fakeChild = new EventEmitter();
+    fakeChild.stdin = {
+      destroyed: false,
+      writable: true,
+      writableEnded: false,
+      write(chunk) {
+        writtenChunks.push(String(chunk));
+        return true;
+      },
+      on() {}
+    };
+    fakeChild.stdout = new EventEmitter();
+    fakeChild.stderr = new EventEmitter();
+    fakeChild.kill = () => {};
+    return fakeChild;
+  };
+
+  const prevLog = console.log;
+  console.log = () => {};
+  t.after(() => {
+    console.log = prevLog;
+    childProcess.spawn = originalSpawn;
+    process.stdin.pause();
+  });
+
+  delete require.cache[require.resolve('../src/bridges/session-bridge')];
+  const { startSessionBridge: startSessionBridgeStubbed } = require('../src/bridges/session-bridge');
+
+  const bridge = startSessionBridgeStubbed(agent, session, 'node', ['-v'], {
+    meshDir,
+    pollIntervalMs: 60000,
+    allowedCommands: ['node']
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.pollOnce();
+  assert.strictEqual(writtenChunks.length, 0, `Expected zero stdin writes for suppressed envelopes, got: ${JSON.stringify(writtenChunks)}`);
+
+  // Now deliver a live message and verify it IS written
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-bridge-task' },
+    ttl: 60_000
+  }), { meshDir });
+
+  await bridge.pollOnce();
+  assert.strictEqual(writtenChunks.length, 1);
+  assert.match(writtenChunks[0], /live-bridge-task/);
+});
+
+test('PiIntercomClient.syncOnce suppresses expired and terminal envelopes across discrete and legacy mailboxes', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-pi-filter-');
+  clearMeshCache();
+  const now = Date.now();
+
+  // Discrete target
+  const discretePeer = 'pi-discrete-peer';
+  await writeMessage(discretePeer, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: discretePeer,
+    payload: { message: 'expired-pi' },
+    epochMs: now - 60_000,
+    ttl: 1000
+  }), { meshDir });
+  await writeMessage(discretePeer, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: discretePeer,
+    payload: { message: 'completed-pi' },
+    status: 'COMPLETED'
+  }), { meshDir });
+  await writeMessage(discretePeer, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: discretePeer,
+    payload: { message: 'acked-pi' },
+    status: 'ACKNOWLEDGED'
+  }), { meshDir });
+  await writeMessage(discretePeer, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: discretePeer,
+    payload: { message: 'metaread-pi' },
+    metadata: { read: true }
+  }), { meshDir });
+
+  // Non-discrete legacy target (contains '#')
+  const legacyPeer = 'pi-worker#s1';
+  const legacyFile = getInboxFile(legacyPeer, meshDir);
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    { id: 'pi-leg-expired', from: 'supervisor', to: legacyPeer, message: 'expired-leg', epochMs: now - 60_000, ttl: 1000, read: false },
+    { id: 'pi-leg-completed', from: 'supervisor', to: legacyPeer, message: 'completed-leg', status: 'COMPLETED', read: false },
+    { id: 'pi-leg-metaread', from: 'supervisor', to: legacyPeer, message: 'metaread-leg', metadata: { read: true }, read: false }
+  ], null, 2));
+
+  const client = new PiIntercomClient({
+    name: 'antigravity',
+    allowedPeers: [discretePeer, legacyPeer],
+    meshDir,
+    logger: () => {}
+  });
+  client.connected = true;
+  client.manuallyDisconnected = false;
+
+  const forwarded = [];
+  client.sendMessage = (target, text) => {
+    forwarded.push({ target, text });
+    return `sent-${forwarded.length}`;
+  };
+
+  await client.syncOnce();
+  assert.strictEqual(forwarded.length, 0, `Expected zero forwarded messages for suppressed envelopes, got: ${JSON.stringify(forwarded)}`);
+
+  // Add one live message to each target and verify only live ones are forwarded
+  await writeMessage(discretePeer, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: discretePeer,
+    payload: { message: 'live-disc-pi' },
+    ttl: 60_000
+  }), { meshDir });
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    { id: 'pi-leg-live', from: 'supervisor', to: legacyPeer, message: 'live-leg-pi', epochMs: now - 1000, ttl: 60_000, read: false }
+  ], null, 2));
+
+  await client.syncOnce();
+  assert.strictEqual(forwarded.length, 2);
+  assert.ok(forwarded.some((f) => f.target === discretePeer && f.text.includes('live-disc-pi')));
+  assert.ok(forwarded.some((f) => f.target === legacyPeer && f.text.includes('live-leg-pi')));
+});
+
+test('Python antigravity-sdk.py check_inbox legacy fallback suppresses expired/terminal/metadata.read and deduplicates numeric IDs', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-py-legacy-');
+  const agent = 'antigravity';
+  const now = Date.now();
+
+  // Create a suppressed (read) discrete envelope with numeric-equivalent ID "1001"
+  const discreteDir = path.join(meshDir, 'inbox', agent);
+  fs.mkdirSync(discreteDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(discreteDir, `${now}_1001.json`),
+    JSON.stringify({
+      id: 1001,
+      sender: 'supervisor',
+      recipient: agent,
+      payload: { message: 'already-handled-in-discrete' },
+      read: true,
+      epochMs: now - 5000
+    }, null, 2)
+  );
+
+  // Create legacy file with:
+  // 1) numeric ID 1001 already seen in discrete inbox
+  // 2) expired TTL entry
+  // 3) COMPLETED entry
+  // 4) ACKNOWLEDGED entry
+  // 5) metadata.read = True entry
+  const legacyFile = path.join(meshDir, `${agent}.json`);
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    { id: 1001, from: 'supervisor', to: agent, message: 'dup-numeric-id', read: false, epochMs: now - 4000 },
+    { id: 1002, from: 'supervisor', to: agent, message: 'expired-entry', read: false, epochMs: now - 60_000, ttl: 1000 },
+    { id: 1003, from: 'supervisor', to: agent, message: 'completed-entry', read: false, status: 'COMPLETED' },
+    { id: 1004, from: 'supervisor', to: agent, message: 'acked-entry', read: false, status: 'ACKNOWLEDGED' },
+    { id: 1005, from: 'supervisor', to: agent, message: 'metaread-entry', read: false, metadata: { read: true } }
+  ], null, 2));
+
+  const runCheckInbox = () => {
+    const pyCode = [
+      'import importlib.util, json',
+      `spec = importlib.util.spec_from_file_location("ag_sdk", ${JSON.stringify(PY_SDK_PATH)})`,
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      `msgs = mod.check_inbox(${JSON.stringify(agent)})`,
+      'print(json.dumps(msgs))'
+    ].join('\n');
+    const out = execFileSync('python3', ['-B', '-c', pyCode], {
+      cwd: root,
+      env: { ...process.env, INTERCOM_MESH_DIR: meshDir, PYTHONDONTWRITEBYTECODE: '1' },
+      encoding: 'utf8'
+    });
+    return JSON.parse(out.trim());
+  };
+
+  const firstRun = runCheckInbox();
+  assert.strictEqual(firstRun.length, 0, `Expected zero messages from suppressed/duplicate legacy entries, got: ${JSON.stringify(firstRun)}`);
+
+  // Verify numeric vs string duplicate within legacy file itself delivers only once
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    { id: 2002, from: 'supervisor', to: agent, message: 'live-num-first', read: false, epochMs: now - 1000, ttl: 60_000 },
+    { id: '2002', from: 'supervisor', to: agent, message: 'live-str-dup', read: false, epochMs: now - 1000, ttl: 60_000 }
+  ], null, 2));
+
+  const secondRun = runCheckInbox();
+  assert.strictEqual(secondRun.length, 1);
+  assert.strictEqual(String(secondRun[0].id), '2002');
+});
