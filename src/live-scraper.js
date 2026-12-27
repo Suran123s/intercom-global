@@ -357,6 +357,8 @@ function looksLikeHtml(str) {
   return false;
 }
 
+const TAG_ATTRS_PATTERN = '(?:[^>"\']|"[^"]*"|\'[^\']*\')*';
+
 function stripExecutableAndChromeBlocks(text) {
   let out = text;
   const strippedBlockTags = [
@@ -364,15 +366,19 @@ function stripExecutableAndChromeBlocks(text) {
     'iframe', 'object', 'embed', 'canvas'
   ];
   for (const tag of strippedBlockTags) {
-    const blockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s[^>]*)?>`, 'gi');
+    const blockRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}>[\\s\\S]*?<\\/${tag}(?:\\s${TAG_ATTRS_PATTERN})?>`, 'gi');
     out = out.replace(blockRegex, ' ');
-    const selfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+    const fallbackBlockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s[^>]*)?>`, 'gi');
+    out = out.replace(fallbackBlockRegex, ' ');
+    const selfCloseRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}\\/?>`, 'gi');
     out = out.replace(selfCloseRegex, ' ');
+    const fallbackSelfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+    out = out.replace(fallbackSelfCloseRegex, ' ');
   }
 
   // Strip balanced layout chrome tags innermost-first (bounded passes, linear per match)
   for (const tag of ['nav', 'footer', 'header', 'aside', 'form']) {
-    const re = new RegExp(`<${tag}\\b[^>]*>(?:(?!<${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi');
+    const re = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}>(?:(?!<${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi');
     let prev;
     for (let pass = 0; pass < 6; pass++) {
       prev = out;
@@ -383,13 +389,15 @@ function stripExecutableAndChromeBlocks(text) {
 
   // Strip hidden/ad/tracking containers safely without nested attribute backtracking
   for (const tag of ['div', 'section', 'span', 'p', 'ul', 'li', 'article']) {
-    const re = new RegExp(`<${tag}\\b([^>]*)>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
+    const re = new RegExp(`<${tag}\\b(${TAG_ATTRS_PATTERN})>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
     let prev;
     for (let pass = 0; pass < 5; pass++) {
       prev = out;
       out = out.replace(re, (full, attrs) => (AD_CHROME_ATTR_RE.test(attrs) ? ' ' : full));
       if (out === prev) break;
     }
+    const fallbackRe = new RegExp(`<${tag}\\b([^>]*)>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
+    out = out.replace(fallbackRe, (full, attrs) => (AD_CHROME_ATTR_RE.test(attrs) ? ' ' : full));
   }
   return out;
 }
@@ -412,9 +420,12 @@ function purifyHtmlInternal(rawHtml) {
   text = stripExecutableAndChromeBlocks(text);
 
   // 4. Convert safe links: decode entities & strip invisible chars on href BEFORE enforcing http:/https: allowlist
-  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
+  text = text.replace(/<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
     const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
-    const label = inner.replace(/<[^>]+>/g, '').trim();
+    const label = inner
+      .replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, '')
+      .replace(/<[^>]+>/g, '')
+      .trim();
     if (!hrefMatch) return label;
     const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
     const decodedHref = stripControlAndInvisible(decodeHrefEntities(rawHref)).trim();
@@ -428,20 +439,28 @@ function purifyHtmlInternal(rawHtml) {
     if (parsedHref.protocol !== 'http:' && parsedHref.protocol !== 'https:') {
       return label;
     }
-    const cleanedHref = stripTrackingParamsFromText(compactHref);
-    return label ? `[${label}](${cleanedHref})` : cleanedHref;
+    const cleanedHref = stripTrackingParamsFromText(compactHref)
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29');
+    if (!label) return cleanedHref;
+    const escapedLabel = label
+      .replace(/&(?:#0*(?:91|92|93)|#x0*(?:5b|5c|5d));/gi, (m) => decodeHtmlEntities(m))
+      .replace(/([\\[\]])/g, '\\$1');
+    return `[${escapedLabel}](${cleanedHref})`;
   });
 
   // 5. Preserve structural markdown spacing for headings, lists, and paragraphs
   text = text
-    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
-    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<h([1-6])\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
+    .replace(/<li\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '\n- ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|section|article|blockquote|pre)\s*>/gi, '\n')
     .replace(/<\/(?:td|th)\s*>/gi, ' | ');
 
-  // 6. Strip remaining HTML tags
-  text = text.replace(/<[^>]+>/g, ' ');
+  // 6. Strip remaining HTML tags (quote-aware first, then fallback for malformed unclosed quotes)
+  text = text
+    .replace(/<(?:[^>"']|"[^"]*"|'[^']*')+>/g, ' ')
+    .replace(/<[^>]+>/g, ' ');
 
   // 7. Decode entities and re-scrub decoded invisibles, comments & hidden executable tags (second pass)
   text = decodeHtmlEntities(text);
@@ -451,7 +470,9 @@ function purifyHtmlInternal(rawHtml) {
   }
   if (/<(?:script|style|noscript|svg|iframe|object|embed|template|img|video|audio|meta|link|base)\b/i.test(text)) {
     text = stripExecutableAndChromeBlocks(text);
-    text = text.replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b[^>]*>/gi, ' ');
+    text = text
+      .replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, ' ')
+      .replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b[^>]*>/gi, ' ');
     text = stripControlAndInvisible(text);
   }
   text = stripTrackingParamsFromText(text);
@@ -539,19 +560,21 @@ function purifyContent(rawInput, options = {}) {
     : content;
 }
 
+function purifyStringValue(str) {
+  if (looksLikeHtml(str)) {
+    const res = purifyHtmlInternal(str);
+    return { value: res.content, strippedInjections: res.strippedInjections };
+  }
+  let text = stripControlAndInvisible(decodeHtmlEntities(str));
+  text = stripTrackingParamsFromText(text);
+  const inj = stripPromptInjections(text);
+  return { value: collapseWhitespace(inj.text), strippedInjections: inj.strippedCount };
+}
+
 function purifyJsonValue(value, seen = new WeakSet()) {
   let strippedInjections = 0;
   if (typeof value === 'string') {
-    if (looksLikeHtml(value)) {
-      const res = purifyHtmlInternal(value);
-      strippedInjections += res.strippedInjections;
-      return { value: res.content, strippedInjections };
-    }
-    let text = stripControlAndInvisible(decodeHtmlEntities(value));
-    text = stripTrackingParamsFromText(text);
-    const inj = stripPromptInjections(text);
-    strippedInjections += inj.strippedCount;
-    return { value: collapseWhitespace(inj.text), strippedInjections };
+    return purifyStringValue(value);
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) return { value: '[Circular]', strippedInjections: 0 };
@@ -569,7 +592,9 @@ function purifyJsonValue(value, seen = new WeakSet()) {
     seen.add(value);
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      const cleanKey = stripControlAndInvisible(String(k)).trim();
+      const keyRes = purifyStringValue(String(k));
+      strippedInjections += keyRes.strippedInjections;
+      const cleanKey = keyRes.value.trim();
       if (!cleanKey || cleanKey === '__proto__' || cleanKey === 'constructor' || cleanKey === 'prototype') {
         continue;
       }
