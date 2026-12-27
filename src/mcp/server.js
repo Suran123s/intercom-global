@@ -405,6 +405,18 @@ function createMcpToolHandler(options = {}) {
         const correlationId = args.correlationId;
         const parentId = args.parentId;
 
+        if (String(type).trim().toLowerCase() === 'interrupt' && recipient !== boundPrincipal) {
+          const acl = getAcl();
+          if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', recipient)) {
+            return deny(
+              name,
+              'interrupt',
+              recipient,
+              `caller "${boundPrincipal}" is not authorized to interrupt "${recipient}"`
+            );
+          }
+        }
+
         const envelope = MessageEnvelope.create({
           sender,
           recipient,

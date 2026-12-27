@@ -614,3 +614,194 @@ test('get_agent_status, list_agents filters, unknown tool, and top-level error b
   assert.strictEqual(catchRes.isError, true);
   assert.match(catchRes.content[0].text, /Error executing send_message:/);
 });
+
+test('send_message and intercom_send enforce interrupt ACL for cross-agent interrupts while preserving self-interrupts and normal messages', async (t) => {
+  const receivedFastPath = [];
+  const mockDaemon = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk.toString(); });
+    req.on('end', () => {
+      if (req.url === '/api/intercom/send' && req.method === 'POST') {
+        receivedFastPath.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+        return res.end(JSON.stringify({ status: 'DELIVERED_FAST_PATH' }));
+      }
+      res.writeHead(404, { 'Connection': 'close' });
+      res.end();
+    });
+  });
+
+  const port = await listenEphemeral(mockDaemon);
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mcp-send-interrupt-acl-', { port });
+  t.after(async () => {
+    await closeServer(mockDaemon);
+  });
+
+  const auditLogs = [];
+  const { handler: unauthorizedHandler } = createMcpToolHandler({
+    agentId: 'worker-1',
+    meshDir,
+    acl: { rules: [] },
+    auditLogger: (line) => auditLogs.push(line)
+  });
+
+  // 1. Unauthorized cross-agent send_message with type: "interrupt" is denied before Fast-Path and Safe-Path
+  const deniedSend = await unauthorizedHandler({
+    params: {
+      name: 'send_message',
+      arguments: {
+        recipient: 'supervisor',
+        message: 'unauthorized interrupt',
+        type: 'interrupt',
+        priority: 'CRITICAL'
+      }
+    }
+  });
+  assert.strictEqual(deniedSend.isError, true);
+  assert.match(deniedSend.content[0].text, /Authorization denied:.*not authorized to interrupt "supervisor"/i);
+
+  // 2. Unauthorized cross-agent send_message with non-canonical casing/whitespace is also denied
+  const deniedMixedCase = await unauthorizedHandler({
+    params: {
+      name: 'send_message',
+      arguments: {
+        recipient: 'supervisor',
+        message: 'uppercase interrupt',
+        type: ' InTeRrUpT ',
+        priority: 'CRITICAL'
+      }
+    }
+  });
+  assert.strictEqual(deniedMixedCase.isError, true);
+  assert.match(deniedMixedCase.content[0].text, /Authorization denied:.*not authorized to interrupt "supervisor"/i);
+
+  // 3. Unauthorized cross-agent intercom_send with type: "interrupt" (canonical and non-canonical) is denied
+  const deniedLegacy = await unauthorizedHandler({
+    params: {
+      name: 'intercom_send',
+      arguments: {
+        to: 'supervisor',
+        message: 'legacy unauthorized interrupt',
+        type: 'interrupt'
+      }
+    }
+  });
+  assert.strictEqual(deniedLegacy.isError, true);
+  assert.match(deniedLegacy.content[0].text, /Authorization denied:.*not authorized to interrupt "supervisor"/i);
+
+  const deniedLegacyMixed = await unauthorizedHandler({
+    params: {
+      name: 'intercom_send',
+      arguments: {
+        to: 'supervisor',
+        message: 'legacy mixed case interrupt',
+        type: 'INTERRUPT'
+      }
+    }
+  });
+  assert.strictEqual(deniedLegacyMixed.isError, true);
+  assert.match(deniedLegacyMixed.content[0].text, /Authorization denied:.*not authorized to interrupt "supervisor"/i);
+
+  // Verify no Fast-Path HTTP request was sent and supervisor inbox remains empty
+  assert.strictEqual(receivedFastPath.length, 0);
+  const supervisorInboxBefore = await readInbox('supervisor', { meshDir });
+  assert.strictEqual(supervisorInboxBefore.length, 0);
+
+  // Verify audit logs captured all 4 denials with action=interrupt
+  assert.strictEqual(auditLogs.length, 4);
+  assert.ok(auditLogs.every((l) =>
+    l.includes('[MCP AUDIT DENY]') &&
+    l.includes('caller=worker-1') &&
+    l.includes('action=interrupt') &&
+    l.includes('target=supervisor')
+  ));
+
+  // 4. Normal non-interrupt cross-agent message remains allowed without interrupt ACL
+  const normalSend = await unauthorizedHandler({
+    params: {
+      name: 'send_message',
+      arguments: {
+        recipient: 'supervisor',
+        message: 'regular status update',
+        type: 'task_dispatch'
+      }
+    }
+  });
+  assert.strictEqual(normalSend.isError, undefined);
+  assert.strictEqual(receivedFastPath.length, 1);
+  assert.strictEqual(receivedFastPath[0].type, 'task_dispatch');
+  assert.strictEqual(receivedFastPath[0].sender, 'worker-1');
+  assert.strictEqual(receivedFastPath[0].recipient, 'supervisor');
+
+  // Stop mock daemon to verify Safe-Path inbox writes for self-interrupts and authorized interrupts
+  await closeServer(mockDaemon);
+
+  // 5. Self-addressed interrupt succeeds without an ACL rule
+  const selfInterrupt = await unauthorizedHandler({
+    params: {
+      name: 'send_message',
+      arguments: {
+        recipient: 'worker-1',
+        message: 'self interrupt',
+        type: 'interrupt',
+        priority: 'CRITICAL'
+      }
+    }
+  });
+  assert.strictEqual(selfInterrupt.isError, undefined);
+  const selfParsed = JSON.parse(selfInterrupt.content[0].text);
+  assert.strictEqual(selfParsed.status, 'DELIVERED_SAFE_PATH');
+  assert.strictEqual(selfParsed.envelope.type, 'interrupt');
+  assert.strictEqual(selfParsed.envelope.sender, 'worker-1');
+  assert.strictEqual(selfParsed.envelope.recipient, 'worker-1');
+
+  const selfInbox = await readInbox('worker-1', { meshDir });
+  assert.strictEqual(selfInbox.length, 1);
+  assert.strictEqual(selfInbox[0].type, 'interrupt');
+
+  // 6. Authorized cross-agent send_message and intercom_send with type: "interrupt" succeed
+  const { handler: authorizedHandler } = createMcpToolHandler({
+    agentId: 'supervisor',
+    meshDir,
+    acl: {
+      rules: [
+        { caller: 'supervisor', actions: ['interrupt'], targets: ['worker-2'] }
+      ]
+    },
+    auditLogger: () => {}
+  });
+
+  const authSend = await authorizedHandler({
+    params: {
+      name: 'send_message',
+      arguments: {
+        recipient: 'worker-2',
+        message: 'authorized interrupt via send_message',
+        type: 'interrupt',
+        priority: 'CRITICAL'
+      }
+    }
+  });
+  assert.strictEqual(authSend.isError, undefined);
+  const authParsed = JSON.parse(authSend.content[0].text);
+  assert.strictEqual(authParsed.status, 'DELIVERED_SAFE_PATH');
+  assert.strictEqual(authParsed.envelope.type, 'interrupt');
+  assert.strictEqual(authParsed.envelope.sender, 'supervisor');
+
+  const authLegacy = await authorizedHandler({
+    params: {
+      name: 'intercom_send',
+      arguments: {
+        to: 'worker-2',
+        message: 'authorized interrupt via intercom_send',
+        type: 'interrupt'
+      }
+    }
+  });
+  assert.strictEqual(authLegacy.isError, undefined);
+  assert.match(authLegacy.content[0].text, /Delivered message to worker-2/);
+
+  const worker2Inbox = await readInbox('worker-2', { meshDir });
+  assert.strictEqual(worker2Inbox.length, 2);
+  assert.ok(worker2Inbox.every((m) => m.sender === 'supervisor' && m.type === 'interrupt'));
+});
