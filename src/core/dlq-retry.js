@@ -16,6 +16,7 @@ const {
   safeMkdirSync,
   safeReadFile,
   safeRename,
+  isEnvelopeExpired,
   DIR_MODE,
   SecurityError
 } = require('./mesh');
@@ -72,6 +73,16 @@ function buildRetryEnvelope(item) {
 
   if (typeof item.id === 'string' && UUID_REGEX.test(item.id)) {
     envelopeData.id = item.id;
+  }
+  const hasValidTimestamp = typeof item.timestamp === 'string' && Number.isFinite(Date.parse(item.timestamp));
+  const hasValidEpochMs = Number.isInteger(item.epochMs) && item.epochMs >= 0;
+  if (hasValidTimestamp) {
+    envelopeData.timestamp = item.timestamp;
+  } else if (hasValidEpochMs) {
+    envelopeData.timestamp = new Date(item.epochMs).toISOString();
+  }
+  if (hasValidEpochMs) {
+    envelopeData.epochMs = item.epochMs;
   }
   if (item.correlationId !== undefined) envelopeData.correlationId = item.correlationId;
   if (item.parentId !== undefined) envelopeData.parentId = item.parentId;
@@ -323,13 +334,52 @@ class DlqRetryDaemon {
             continue;
           }
 
-          // 2. Not yet ready for retry or actively claimed by another worker
-          if ((item.nextRetryAt && item.nextRetryAt > now) || (item.claimedUntil && item.claimedUntil > now)) {
+          // 2. Actively claimed by another worker
+          if (item.claimedUntil && item.claimedUntil > now) {
             this.stats.skippedPending++;
             continue;
           }
 
-          // 3. Exceeded max retries -> move to poison
+          // 3. TTL / expiresAt exceeded -> poison immediately with EXPIRED_TTL
+          if (isEnvelopeExpired(item, now)) {
+            const expiredRecord = {
+              ...item,
+              deadLetterReason: 'EXPIRED_TTL',
+              failureReason: 'EXPIRED_TTL',
+              lastError: 'EXPIRED_TTL',
+              isTransient: false
+            };
+            delete expiredRecord.claimToken;
+            delete expiredRecord.claimedUntil;
+            try {
+              await atomicWriteFile(filePath, JSON.stringify(expiredRecord, null, 2), {
+                baseDir: this.dlqDir,
+                fsync: true
+              });
+              await this._moveToPoison(filePath, file);
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned('EXPIRED_TTL'); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to poison expired DLQ file ${file}`
+              });
+              continue;
+            }
+            continue;
+          }
+
+          // 4. Not yet ready for retry
+          if (item.nextRetryAt && item.nextRetryAt > now) {
+            this.stats.skippedPending++;
+            continue;
+          }
+
+          // 5. Exceeded max retries -> move to poison
           if (retryCount >= this.maxRetries) {
             try {
               await this._moveToPoison(filePath, file);
@@ -386,26 +436,32 @@ class DlqRetryDaemon {
       for (const entry of claimed) {
         const { item } = entry;
         let delivered = false;
+        let expired = false;
         let deliveryError = null;
         const retryStartMs = performance.now();
 
-        try {
-          if (deliveryFn) {
-            await deliveryFn(item.recipient || item.to, item.payload || item);
-          } else {
-            const { writeMessage } = require('./mesh');
-            const recipient = item.recipient || item.to;
-            const envelopeData = buildRetryEnvelope(item);
-            await writeMessage(recipient, envelopeData, { meshDir: this.meshDir });
+        if (isEnvelopeExpired(item, Date.now())) {
+          expired = true;
+        } else {
+          try {
+            if (deliveryFn) {
+              await deliveryFn(item.recipient || item.to, item.payload || item);
+            } else {
+              const { writeMessage } = require('./mesh');
+              const recipient = item.recipient || item.to;
+              const envelopeData = buildRetryEnvelope(item);
+              await writeMessage(recipient, envelopeData, { meshDir: this.meshDir });
+            }
+            delivered = true;
+          } catch (err) {
+            deliveryError = err;
           }
-          delivered = true;
-        } catch (err) {
-          deliveryError = err;
         }
 
         outcomes.push({
           entry,
           delivered,
+          expired,
           deliveryError,
           durationMs: Math.max(0.01, performance.now() - retryStartMs)
         });
@@ -424,7 +480,7 @@ class DlqRetryDaemon {
             lastRenewAt = Date.now();
           }
 
-          const { entry, delivered, deliveryError, durationMs } = outcome;
+          const { entry, delivered, expired, deliveryError, durationMs } = outcome;
           const { file, filePath, item, retryCount, claimToken } = entry;
 
           // Verify the file still exists and belongs to our claim before mutating
@@ -441,6 +497,38 @@ class DlqRetryDaemon {
           }
 
           if (current.claimToken !== claimToken) {
+            continue;
+          }
+
+          if (expired) {
+            const expiredRecord = {
+              ...current,
+              deadLetterReason: 'EXPIRED_TTL',
+              failureReason: 'EXPIRED_TTL',
+              lastError: 'EXPIRED_TTL',
+              isTransient: false
+            };
+            delete expiredRecord.claimToken;
+            delete expiredRecord.claimedUntil;
+            try {
+              await atomicWriteFile(filePath, JSON.stringify(expiredRecord, null, 2), {
+                baseDir: this.dlqDir,
+                fsync: true
+              });
+              await this._moveToPoison(filePath, file);
+              this.stats.poisoned++;
+              try { metrics.recordDlqPoisoned('EXPIRED_TTL'); } catch {}
+            } catch (moveErr) {
+              if (moveErr instanceof SecurityError) throw moveErr;
+              try { metrics.recordDlqIoError('move_to_poison'); } catch {}
+              logStructuredError({
+                event: 'dlq_move_to_poison_error',
+                subsystem: 'dlq_retry',
+                err: moveErr,
+                message: `Failed to poison expired DLQ file ${file}`
+              });
+              continue;
+            }
             continue;
           }
 
@@ -576,6 +664,7 @@ async function processDlqRetries(options = {}) {
 
 module.exports = {
   DlqRetryDaemon,
+  buildRetryEnvelope,
   isTransientError,
   isTransientFailure,
   computeBackoffDelay,
