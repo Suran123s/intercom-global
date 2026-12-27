@@ -1133,6 +1133,12 @@ function syncComposerFocusForNav(navIndex) {
   }
 }
 
+function closeTargetDropdown() {
+  targetDropdownOpen = false;
+  composerFocused = activeNav <= 2;
+  composerFocusZone = composerFocused ? "input" : "none";
+}
+
 function isTextOrComposerActive() {
   return Boolean(
     composerFocused ||
@@ -3096,7 +3102,7 @@ async function loadListsImpl() {
         if (combinedTotal <= cached.messages.length) {
           unreadCount = Math.max(0, cached.messages.length - readInCache);
         } else {
-          unreadCount = Math.max(0, unreadCount - readInCache);
+          unreadCount = Math.min(unreadCount, Math.max(0, combinedTotal - readInCache));
         }
       }
       agentMetaMap.set(p.name, { total: (p.total || 0) + incTotal, unread: unreadCount, online: Boolean(p.online) });
@@ -3780,8 +3786,7 @@ async function executeHitAction(hit) {
         composerFocusZone = "target";
         slashMenuDismissed = true;
       } else {
-        composerFocused = activeNav <= 2;
-        composerFocusZone = composerFocused ? "input" : "none";
+        closeTargetDropdown();
       }
       await refresh();
       break;
@@ -3805,9 +3810,7 @@ async function executeHitAction(hit) {
           await loadThreadMessages(true, p.name);
         }
       }
-      targetDropdownOpen = false;
-      composerFocused = activeNav <= 2;
-      composerFocusZone = composerFocused ? "input" : "none";
+      closeTargetDropdown();
       await refresh();
       break;
 
@@ -3868,7 +3871,7 @@ async function executeHitAction(hit) {
       break;
 
     case "btn_refresh":
-      targetDropdownOpen = false;
+      if (targetDropdownOpen) closeTargetDropdown();
       await refreshMeshInfo();
       await refresh();
       break;
@@ -3900,7 +3903,7 @@ function handleHit(row, col) {
   const hit = hitTest(row, col);
   const overlayOpen = targetDropdownOpen || isSlashMenuVisible();
   if (overlayOpen && (!hit || (hit.z || 0) < 10)) {
-    if (targetDropdownOpen) targetDropdownOpen = false;
+    if (targetDropdownOpen) closeTargetDropdown();
     if (isSlashMenuVisible()) slashMenuDismissed = true;
     refresh().catch((err) => reportUiError("refresh", err));
     return;
@@ -3968,9 +3971,7 @@ async function handleKey(str, key = {}) {
   if (targetDropdownOpen) {
     const items = getTargetDropdownItems();
     if (key.name === "escape") {
-      targetDropdownOpen = false;
-      composerFocused = activeNav <= 2;
-      composerFocusZone = composerFocused ? "input" : "none";
+      closeTargetDropdown();
       await refresh();
       return { handled: true, action: "close_target_dropdown" };
     }

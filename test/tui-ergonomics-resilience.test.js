@@ -604,5 +604,103 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       assert.equal(tui.getState().rightSidebarOpen, true);
       assert.equal(tui.getState().targetDropdownOpen, true);
     });
+
+    it("restores composer focus on outside-click dismissal of target dropdown in composer views (activeNav <= 2)", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerFocused: true,
+        composerFocusZone: "input",
+        composerBuffer: "draft",
+        rightSidebarOpen: false,
+        targetDropdownOpen: false
+      });
+
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, true);
+      assert.equal(tui.getState().composerFocused, false);
+      assert.equal(tui.getState().composerFocusZone, "target");
+
+      tui.renderFrame(100, 30);
+      const menuHit = tui.getHitboxes().find((h) => h.action === "toggle_sidebar");
+      assert.ok(menuHit, "Menu hitbox must be present for outside click");
+
+      // Dismiss dropdown via outside click
+      tui.handleHit(menuHit.row, menuHit.startCol + 1);
+      const dismissed = tui.getState();
+      assert.equal(dismissed.targetDropdownOpen, false, "Outside click must close target dropdown");
+      assert.equal(dismissed.composerFocused, true, "Outside click on composer view must restore composerFocused");
+      assert.equal(dismissed.composerFocusZone, "input", "Outside click on composer view must restore composerFocusZone to input");
+      assert.equal(dismissed.rightSidebarOpen, false, "Outside click must not leak to toggle_sidebar");
+
+      // Typing printable characters must append to composerBuffer again
+      const keyRes = await tui.handleKey("!", { name: "!" });
+      assert.equal(keyRes.handled, true);
+      assert.equal(tui.getState().composerBuffer, "draft!");
+
+      // Pressing Enter must NOT re-open the target dropdown
+      await tui.handleKey("\r", { name: "return" });
+      assert.equal(tui.getState().targetDropdownOpen, false, "Enter must not re-open target dropdown after outside-click dismissal");
+    });
+
+    it("resets focus to none on outside-click dismissal in non-composer views (activeNav > 2) and restores global hotkeys", async () => {
+      tui.setState({
+        activeNav: 4, // Info view (non-composer)
+        composerFocused: false,
+        composerFocusZone: "none",
+        composerBuffer: "",
+        zenMode: false,
+        rightSidebarOpen: false,
+        targetDropdownOpen: false
+      });
+
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, true);
+      assert.equal(tui.getState().composerFocused, false);
+      assert.equal(tui.getState().composerFocusZone, "target");
+
+      tui.renderFrame(100, 30);
+      // Click outside any overlay hitbox (row 1, col 2 is outside target dropdown)
+      tui.handleHit(1, 2);
+      const dismissed = tui.getState();
+      assert.equal(dismissed.targetDropdownOpen, false, "Outside click must close target dropdown on non-composer view");
+      assert.equal(dismissed.composerFocused, false, "Non-composer view must keep composerFocused false");
+      assert.equal(dismissed.composerFocusZone, "none", "Non-composer view must reset composerFocusZone to none");
+
+      // Global hotkey 'z' must work immediately after dismissal
+      const zenRes = await tui.handleKey("z", { name: "z" });
+      assert.equal(zenRes.handled, true);
+      assert.equal(zenRes.action, "toggle_zen");
+      assert.equal(tui.getState().zenMode, true);
+    });
+
+    it("restores focus when btn_refresh closes an open target dropdown without altering focus when already closed", async () => {
+      // 1. Triggering btn_refresh while targetDropdownOpen is true restores composer focus
+      tui.setState({
+        activeNav: 0,
+        composerFocused: true,
+        composerFocusZone: "input",
+        targetDropdownOpen: false
+      });
+      await tui.executeHitAction({ action: "toggle_target_dropdown", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, true);
+      assert.equal(tui.getState().composerFocusZone, "target");
+
+      await tui.executeHitAction({ action: "btn_refresh", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, false);
+      assert.equal(tui.getState().composerFocused, true);
+      assert.equal(tui.getState().composerFocusZone, "input");
+
+      // 2. Triggering btn_refresh from Info view when targetDropdownOpen is already false leaves focus unchanged
+      tui.setState({
+        activeNav: 4,
+        composerFocused: false,
+        composerFocusZone: "none",
+        targetDropdownOpen: false
+      });
+      await tui.executeHitAction({ action: "btn_refresh", payload: {} });
+      assert.equal(tui.getState().targetDropdownOpen, false);
+      assert.equal(tui.getState().composerFocused, false);
+      assert.equal(tui.getState().composerFocusZone, "none");
+    });
   });
 });
