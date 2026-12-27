@@ -7,6 +7,8 @@ const piIntercom = require('../bridges/pi-intercom');
 const { spawnAgent } = require('./spawner');
 const {
   validateEndpointUrl,
+  isRedirectBlockedError,
+  fetchValidatedEndpoint,
   authorizeCloudWake,
   SlidingWindowRateLimiter
 } = require('../core/policy');
@@ -161,22 +163,34 @@ function wakeOpenCodeAgent(targetName, message, callback) {
       return;
     }
     const baseUrl = urlCheck.url;
+    const policyOpts = {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'OPENCODE_URL'
+    };
 
-    fetch(`${baseUrl}/session`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(1500)
+    fetchValidatedEndpoint(`${baseUrl}/session`, {
+      ...policyOpts,
+      fetchOptions: { method: 'GET' },
+      timeoutMs: 1500
     })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      .then(async (res) => {
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch {}
+          throw new Error(`HTTP ${res.status}`);
+        }
         return res.json();
       })
       .then(async (sessions) => {
         const activeSession = Array.isArray(sessions) && sessions.length > 0 ? sessions[0].id || sessions[0] : 'default';
-        const promptRes = await fetch(`${baseUrl}/session/${encodeURIComponent(String(activeSession))}/prompt_async`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: `[Intercom AutoWake]: ${message}` }),
-          signal: AbortSignal.timeout(1500)
+        const promptRes = await fetchValidatedEndpoint(`${baseUrl}/session/${encodeURIComponent(String(activeSession))}/prompt_async`, {
+          ...policyOpts,
+          fetchOptions: {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: `[Intercom AutoWake]: ${message}` })
+          },
+          timeoutMs: 1500
         });
         if (!promptRes.ok) {
           try { await promptRes.body?.cancel(); } catch {}
@@ -189,7 +203,13 @@ function wakeOpenCodeAgent(targetName, message, callback) {
         console.log(`⚡ [AUTOWAKE OPENCODE] Triggered prompt in active OpenCode session (${sess}).`);
         if (callback) callback({ delivered: true, method: 'opencode-rest', url: baseUrl, session: sess });
       })
-      .catch(() => {
+      .catch((err) => {
+        if (isRedirectBlockedError(err)) {
+          const reason = err.message;
+          console.error(`[AUTOWAKE OPENCODE BLOCKED] ${reason}`);
+          if (callback) callback({ delivered: false, method: 'opencode-rest', reason });
+          return;
+        }
         const reason = `OpenCode API server offline at ${baseUrl} (Start with 'opencode serve')`;
         console.log(`ℹ️ [AUTOWAKE OPENCODE NOTICE] ${reason}`);
         if (callback) callback({ delivered: false, method: 'opencode-rest', reason });
@@ -217,15 +237,20 @@ function wakeHermesAgent(targetName, message, callback) {
     }
     const baseUrl = urlCheck.url;
 
-    fetch(`${baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'hermes',
-        messages: [{ role: 'user', content: `[Intercom AutoWake]: ${message}` }],
-        stream: false
-      }),
-      signal: AbortSignal.timeout(1500)
+    fetchValidatedEndpoint(`${baseUrl}/v1/chat/completions`, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'HERMES_URL',
+      fetchOptions: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'hermes',
+          messages: [{ role: 'user', content: `[Intercom AutoWake]: ${message}` }],
+          stream: false
+        })
+      },
+      timeoutMs: 1500
     })
       .then(async (res) => {
         if (!res.ok) {
@@ -236,7 +261,13 @@ function wakeHermesAgent(targetName, message, callback) {
         console.log(`⚡ [AUTOWAKE HERMES] Dispatched prompt to Hermes Gateway API (${baseUrl}).`);
         if (callback) callback({ delivered: true, method: 'hermes-gateway', url: baseUrl });
       })
-      .catch(() => {
+      .catch((err) => {
+        if (isRedirectBlockedError(err)) {
+          const reason = err.message;
+          console.error(`[AUTOWAKE HERMES BLOCKED] ${reason}`);
+          if (callback) callback({ delivered: false, method: 'hermes-gateway', reason });
+          return;
+        }
         const reason = `Hermes Gateway offline at ${baseUrl} (Start with 'hermes gateway')`;
         console.log(`ℹ️ [AUTOWAKE HERMES NOTICE] ${reason}`);
         if (callback) callback({ delivered: false, method: 'hermes-gateway', reason });
@@ -274,14 +305,22 @@ function wakeCloudAgent(targetName, message, options = {}) {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ prompt: message }),
+        redirect: 'error',
         signal: AbortSignal.timeout(3000)
       })
-        .then((res) => {
+        .then(async (res) => {
           if (!res.ok) {
+            try { await res.body?.cancel(); } catch {}
             console.error(`Devin wake error: HTTP ${res.status}`);
           }
         })
-        .catch(err => console.error('Devin wake error:', err.message));
+        .catch((err) => {
+          if (isRedirectBlockedError(err)) {
+            console.error('Devin wake error: HTTP redirects are not permitted');
+          } else {
+            console.error('Devin wake error:', err.message);
+          }
+        });
       return { delivered: true, method: 'devin-cloud' };
     } else {
       const reason = 'Devin API key not set (DEVIN_API_KEY missing)';
@@ -357,14 +396,34 @@ function wakeAgent(to, message, callback, options = {}) {
   }
 }
 
-async function diagnoseMesh() {
+function resolveDoctorPort(rawPort) {
+  if (typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) {
+    return rawPort;
+  }
+  if (typeof rawPort === 'string' && /^\d+$/.test(rawPort.trim())) {
+    const parsed = Number(rawPort.trim());
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  return getPort();
+}
+
+async function diagnoseMesh(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const status = {
     timestamp: new Date().toISOString(),
     services: {}
   };
 
   const piTarget = getBrokerConnectTarget();
-  const port = getPort();
+  const port = resolveDoctorPort(opts.port);
+  const explicitAuthToken = typeof opts.authToken === 'string' && opts.authToken.trim()
+    ? opts.authToken.trim()
+    : null;
+  const daemonHeaders = explicitAuthToken
+    ? { Authorization: `Bearer ${explicitAuthToken}` }
+    : getAuthHeaders(port);
 
   // 1. Pi Broker
   status.services.piBroker = await new Promise((resolve) => {
@@ -403,9 +462,17 @@ async function diagnoseMesh() {
     status.services.opencodeApi = { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
   } else {
     const opencodeUrl = opencodeUrlCheck.url;
-    status.services.opencodeApi = await fetch(`${opencodeUrl}/session`, { signal: AbortSignal.timeout(1000) })
-      .then(async res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    status.services.opencodeApi = await fetchValidatedEndpoint(`${opencodeUrl}/session`, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'OPENCODE_URL',
+      timeoutMs: 1000
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch {}
+          throw new Error(`HTTP ${res.status}`);
+        }
         const sessions = await res.json();
         return { status: 'ONLINE', url: opencodeUrl, activeSessions: Array.isArray(sessions) ? sessions.length : 0 };
       })
@@ -424,25 +491,40 @@ async function diagnoseMesh() {
     status.services.hermesGateway = { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
   } else {
     const hermesUrl = hermesUrlCheck.url;
-    status.services.hermesGateway = await fetch(`${hermesUrl}/v1/models`, { signal: AbortSignal.timeout(1000) })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    status.services.hermesGateway = await fetchValidatedEndpoint(`${hermesUrl}/v1/models`, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'HERMES_URL',
+      timeoutMs: 1000
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch {}
+          throw new Error(`HTTP ${res.status}`);
+        }
+        try { await res.body?.cancel(); } catch {}
         return { status: 'ONLINE', url: hermesUrl };
       })
       .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
   }
 
   // 4. Global Intercom Daemon
-  status.services.intercomDaemon = await fetch(`http://127.0.0.1:${port}/.well-known/agent.json`, {
-    headers: getAuthHeaders(port),
-    signal: AbortSignal.timeout(1000)
+  const daemonUrl = `http://127.0.0.1:${port}`;
+  status.services.intercomDaemon = await fetchValidatedEndpoint(`${daemonUrl}/.well-known/agent.json`, {
+    allowedProtocols: ['http:'],
+    context: 'intercom daemon probe',
+    fetchOptions: { headers: daemonHeaders },
+    timeoutMs: 1000
   })
-    .then(async res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    .then(async (res) => {
+      if (!res.ok) {
+        try { await res.body?.cancel(); } catch {}
+        throw new Error(`HTTP ${res.status}`);
+      }
       const card = await res.json();
-      return { status: 'ONLINE', url: `http://127.0.0.1:${port}`, agentCard: card.name };
+      return { status: 'ONLINE', port, url: daemonUrl, agentCard: card.name };
     })
-    .catch(err => ({ status: 'OFFLINE', url: `http://127.0.0.1:${port}`, reason: err.message, remediation: "Start daemon with 'intercom server'" }));
+    .catch(err => ({ status: 'OFFLINE', port, url: daemonUrl, reason: err.message, remediation: "Start daemon with 'intercom server'" }));
 
   // 5. Active Mailboxes
   status.mailboxes = await listActiveMailboxes();

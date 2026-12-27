@@ -12,6 +12,7 @@ const {
   createSafeProfileMap,
   getSafeProfile,
   validateEndpointUrl,
+  fetchValidatedEndpoint,
   assertSafeConfigFile
 } = require('../core/policy');
 
@@ -62,15 +63,17 @@ function getProfiles() {
 }
 
 async function isEndpointReady(url, timeoutMs = 1000) {
-  const urlCheck = validateEndpointUrl(url, {
-    allowedProtocols: ['http:'],
-    context: 'spawner checkEndpoint'
-  });
-  if (!urlCheck.ok) {
-    return false;
-  }
   try {
-    const res = await fetch(urlCheck.url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchValidatedEndpoint(url, {
+      allowedProtocols: ['http:'],
+      context: 'spawner checkEndpoint',
+      timeoutMs
+    });
+    if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel(); } catch {}
+      return false;
+    }
+    try { await res.body?.cancel(); } catch {}
     return res.ok || res.status < 500;
   } catch {
     return false;

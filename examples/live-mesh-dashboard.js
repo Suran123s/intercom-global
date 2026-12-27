@@ -727,15 +727,61 @@
     renderHealth(null);
   }
 
+  function parseValidPort(val) {
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 1 && val <= 65535) {
+      return val;
+    }
+    if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+      const num = Number(val.trim());
+      if (Number.isInteger(num) && num >= 1 && num <= 65535) {
+        return num;
+      }
+    }
+    return null;
+  }
+
+  function extractPortFromUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+    const trimmed = rawUrl.trim();
+    if (typeof URL === 'function') {
+      try {
+        const parsed = new URL(trimmed);
+        const explicit = parseValidPort(parsed.port);
+        if (explicit !== null) return explicit;
+        if (parsed.protocol === 'https:') return 443;
+        if (parsed.protocol === 'http:') return 80;
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    const match = trimmed.match(/^https?:\/\/(?:\[[^\]]+\]|[^/:?#]+):(\d+)(?:[/?#]|$)/i);
+    if (match) {
+      return parseValidPort(match[1]);
+    }
+    return null;
+  }
+
+  function resolveDaemonPort(daemonSvc) {
+    const direct = daemonSvc ? parseValidPort(daemonSvc.port) : null;
+    if (direct !== null) return direct;
+    const fromUrl = daemonSvc ? extractPortFromUrl(daemonSvc.url) : null;
+    if (fromUrl !== null) return fromUrl;
+    const fromBase = extractPortFromUrl(BASE);
+    if (fromBase !== null) return fromBase;
+    return 4150;
+  }
+
   function renderHealth(h) {
     const el = document.getElementById('health-list');
     if (!el) return;
     const svcs = h && h.services ? h.services : {};
+    const daemonPort = resolveDaemonPort(svcs.intercomDaemon);
     const rows = [
       { key: 'piBroker', label: 'Pi Broker', hint: 'pi-intercom extension' },
       { key: 'opencodeApi', label: 'OpenCode :4096', hint: 'opencode serve --port 4096' },
       { key: 'hermesGateway', label: 'Hermes :8000', hint: 'hermes gateway' },
-      { key: 'intercomDaemon', label: 'Daemon :4150', hint: 'intercom daemon start' }
+      { key: 'intercomDaemon', label: `Daemon :${daemonPort}`, hint: 'intercom daemon start' }
     ];
 
     const states = rows.map((r) => {
@@ -746,7 +792,7 @@
       };
     });
 
-    const snapshotKey = JSON.stringify(states.map((r) => [r.key, r.online]));
+    const snapshotKey = JSON.stringify(states.map((r) => [r.key, r.label, r.online]));
     if (lastRenderSnapshots.health === snapshotKey) return;
 
     if (lastHealthStates) {

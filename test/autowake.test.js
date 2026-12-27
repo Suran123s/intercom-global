@@ -418,9 +418,15 @@ test('diagnoseMesh probes online services, non-2xx responses, and Pi broker time
   assert.strictEqual(onlineReport.services.opencodeApi.activeSessions, 2);
   assert.strictEqual(onlineReport.services.hermesGateway.status, 'ONLINE');
   assert.strictEqual(onlineReport.services.intercomDaemon.status, 'ONLINE');
+  assert.strictEqual(onlineReport.services.intercomDaemon.port, daemonPort);
   assert.strictEqual(onlineReport.services.intercomDaemon.agentCard, 'Intercom Test Daemon');
 
-  // 2. Non-2xx HTTP responses report OFFLINE with HTTP status reason
+  // 1b. Invalid port override falls back to getPort()
+  const invalidPortReport = await diagnoseMesh({ port: 99999 });
+  assert.strictEqual(invalidPortReport.services.intercomDaemon.status, 'ONLINE');
+  assert.strictEqual(invalidPortReport.services.intercomDaemon.port, daemonPort);
+
+  // 2. Non-2xx HTTP responses report OFFLINE with HTTP status reason and port
   returnError = true;
   const errorReport = await diagnoseMesh();
   assert.strictEqual(errorReport.services.opencodeApi.status, 'OFFLINE');
@@ -428,6 +434,7 @@ test('diagnoseMesh probes online services, non-2xx responses, and Pi broker time
   assert.strictEqual(errorReport.services.hermesGateway.status, 'OFFLINE');
   assert.match(errorReport.services.hermesGateway.reason, /HTTP 502/);
   assert.strictEqual(errorReport.services.intercomDaemon.status, 'OFFLINE');
+  assert.strictEqual(errorReport.services.intercomDaemon.port, daemonPort);
   assert.match(errorReport.services.intercomDaemon.reason, /HTTP 500/);
 
   // 3. Pi Broker TIMEOUT path via mocked hanging socket
