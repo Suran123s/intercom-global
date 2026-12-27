@@ -21,7 +21,9 @@ const {
   clearInbox,
   clearInboxSync,
   compactMailboxes,
-  checkAndMarkReadAsync
+  checkAndMarkReadAsync,
+  withLock,
+  LockTimeoutError
 } = require('../src/core/mesh');
 const { updateMessageStatusAsync } = require('../src/core/dlq');
 const { MessageEnvelope } = require('../src/core/message');
@@ -895,3 +897,82 @@ test('readAntigravityInboxSync (fresh & cached) and Python check_inbox filter re
   const pyIds = JSON.parse(pyOut.trim());
   assert.deepStrictEqual(pyIds, [freshUnreadEnv.id], 'Python check_inbox must return only the single unread active envelope');
 });
+
+test('Lock contention in ackMessage, clearInbox, and clearInboxSync leaves no orphaned tombstones and preserves unread envelopes', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-lock-tombstone-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+
+  const env = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    type: 'task_dispatch',
+    payload: { message: 'must survive lock contention' }
+  });
+  const written = await writeMessage('antigravity', env, { meshDir, mirrorAntigravityWorkspace: true });
+  const fileName = path.basename(written.path);
+
+  assert.strictEqual(fs.existsSync(path.join(globalDir, fileName)), true);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileName)), true);
+
+  // Hold the antigravity mailbox lock while ackMessage, clearInbox, and clearInboxSync time out
+  await withLock('antigravity', async () => {
+    await assert.rejects(
+      () => ackMessage('antigravity', env.id, { meshDir, timeoutMs: 80 }),
+      LockTimeoutError,
+      'ackMessage must fail with LockTimeoutError when mailbox lock is held'
+    );
+    assert.strictEqual(
+      isMessageTombstonedSync('antigravity', env.id, { meshDir }),
+      false,
+      'ackMessage LockTimeoutError must not leave an orphaned tombstone'
+    );
+
+    await assert.rejects(
+      () => clearInbox('antigravity', { meshDir, timeoutMs: 80 }),
+      LockTimeoutError,
+      'clearInbox must fail with LockTimeoutError when mailbox lock is held'
+    );
+    assert.strictEqual(
+      isMessageTombstonedSync('antigravity', env.id, { meshDir }),
+      false,
+      'clearInbox LockTimeoutError must not leave an orphaned tombstone'
+    );
+
+    assert.throws(
+      () => clearInboxSync('antigravity', { meshDir, timeoutMs: 80 }),
+      LockTimeoutError,
+      'clearInboxSync must throw LockTimeoutError when mailbox lock is held'
+    );
+    assert.strictEqual(
+      isMessageTombstonedSync('antigravity', env.id, { meshDir }),
+      false,
+      'clearInboxSync LockTimeoutError must not leave an orphaned tombstone'
+    );
+  }, { meshDir, ttlMs: 5000 });
+
+  // After lock release, dual-mailbox reconciliation must preserve the unread envelope
+  const asyncSyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(asyncSyncReport.prunedTombstoned, 0, 'syncDualMailboxes must not prune unread envelope');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, fileName)), true, 'global envelope must remain intact');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileName)), true, 'workspace mirror must remain intact');
+
+  const syncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.prunedTombstoned, 0, 'syncDualMailboxesSync must not prune unread envelope');
+  assert.strictEqual(fs.existsSync(path.join(globalDir, fileName)), true, 'global envelope must remain intact after sync');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, fileName)), true, 'workspace mirror must remain intact after sync');
+
+  const unreadMsgs = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.strictEqual(
+    unreadMsgs.some((m) => m.id === env.id),
+    true,
+    'readAntigravityInboxSync must still return the unread envelope'
+  );
+});
+
