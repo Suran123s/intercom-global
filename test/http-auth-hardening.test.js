@@ -412,3 +412,155 @@ test('Bearer auth: token file helpers reject planted symlinks and enforce 0o700 
   }
   cleanupServerAuthToken(res.token, res.ownedFiles);
 });
+
+test('Bearer auth: initServerAuthToken with persist: false generates token in memory without writing files', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-auth-no-persist-');
+  const prevToken = process.env.INTERCOM_API_TOKEN;
+  delete process.env.INTERCOM_API_TOKEN;
+  t.after(() => {
+    if (prevToken !== undefined) process.env.INTERCOM_API_TOKEN = prevToken;
+    else delete process.env.INTERCOM_API_TOKEN;
+  });
+
+  const res = initServerAuthToken({ meshDir, port: 49125, persist: false });
+  assert.match(res.token, /^[0-9a-f]{64}$/, 'Generated token must be 256-bit hex');
+  assert.deepStrictEqual(res.ownedFiles, [], 'persist: false must not own any token files');
+  assert.strictEqual(fs.existsSync(getDefaultTokenPath(meshDir)), false, 'daemon.token must not be written');
+  assert.strictEqual(fs.existsSync(getPortTokenPath(49125, meshDir)), false, 'daemon.<port>.token must not be written');
+});
+
+test('Bearer auth: duplicate IntercomDaemon start on occupied port preserves active daemon token files and auth', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-auth-dup-daemon-');
+  const prevToken = process.env.INTERCOM_API_TOKEN;
+  delete process.env.INTERCOM_API_TOKEN;
+  t.after(() => {
+    if (prevToken !== undefined) process.env.INTERCOM_API_TOKEN = prevToken;
+    else delete process.env.INTERCOM_API_TOKEN;
+  });
+
+  const daemon1 = new IntercomDaemon({ port: 0 });
+  await daemon1.start();
+  const port = daemon1.port;
+  const defaultTokenPath = getDefaultTokenPath(meshDir);
+  const portTokenPath = getPortTokenPath(port, meshDir);
+
+  try {
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), daemon1.authToken);
+    assert.strictEqual(fs.readFileSync(portTokenPath, 'utf8').trim(), daemon1.authToken);
+
+    const daemon2 = new IntercomDaemon({ port });
+    await assert.rejects(
+      () => daemon2.start(),
+      (err) => err && err.code === 'EADDRINUSE_HEALTHY',
+      'Duplicate daemon start on occupied port must fail with EADDRINUSE_HEALTHY'
+    );
+
+    assert.strictEqual(fs.existsSync(defaultTokenPath), true, 'daemon.token must remain after failed duplicate start');
+    assert.strictEqual(fs.existsSync(portTokenPath), true, 'daemon.<port>.token must remain after failed duplicate start');
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), daemon1.authToken, 'daemon.token must preserve first daemon token');
+    assert.strictEqual(fs.readFileSync(portTokenPath, 'utf8').trim(), daemon1.authToken, 'daemon.<port>.token must preserve first daemon token');
+    assert.strictEqual(loadAuthToken(null, meshDir), daemon1.authToken);
+    assert.strictEqual(loadAuthToken(port, meshDir), daemon1.authToken);
+
+    // Explicit options.authToken on another IntercomDaemon must not overwrite or remove shared token files
+    const explicitDaemon = new IntercomDaemon({ port: 0, authToken: 'explicit-daemon-token-456' });
+    await explicitDaemon.start();
+    const explicitPort = explicitDaemon.port;
+    try {
+      assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), daemon1.authToken);
+      assert.strictEqual(fs.existsSync(getPortTokenPath(explicitPort, meshDir)), false);
+    } finally {
+      await explicitDaemon.stop();
+    }
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), daemon1.authToken);
+
+    // Authorized requests using persisted tokens against the first daemon must still succeed
+    const resDefault = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+      headers: { Authorization: `Bearer ${loadAuthToken(null, meshDir)}` }
+    });
+    assert.strictEqual(resDefault.status, 200, 'Default daemon.token must still authenticate against first daemon');
+
+    const resPort = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+      headers: { Authorization: `Bearer ${loadAuthToken(port, meshDir)}` }
+    });
+    assert.strictEqual(resPort.status, 200, 'Port daemon.<port>.token must still authenticate against first daemon');
+  } finally {
+    await daemon1.stop();
+  }
+
+  assert.strictEqual(fs.existsSync(defaultTokenPath), false, 'daemon.token must be cleaned up when first daemon stops');
+  assert.strictEqual(fs.existsSync(portTokenPath), false, 'daemon.<port>.token must be cleaned up when first daemon stops');
+});
+
+test('Bearer auth: duplicate createServer on occupied port and unstarted close preserve active token files and auth', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-auth-dup-server-');
+  const prevToken = process.env.INTERCOM_API_TOKEN;
+  delete process.env.INTERCOM_API_TOKEN;
+  t.after(() => {
+    if (prevToken !== undefined) process.env.INTERCOM_API_TOKEN = prevToken;
+    else delete process.env.INTERCOM_API_TOKEN;
+  });
+
+  const server1 = createServer();
+  assert.match(server1.authToken, /^[0-9a-f]{64}$/, 'server.authToken must be assigned synchronously');
+  const defaultTokenPath = getDefaultTokenPath(meshDir);
+  assert.strictEqual(fs.existsSync(defaultTokenPath), false, 'createServer must not write daemon.token before listen');
+
+  const port = await listenEphemeral(server1);
+  const portTokenPath = getPortTokenPath(port, meshDir);
+
+  try {
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken);
+    assert.strictEqual(fs.readFileSync(portTokenPath, 'utf8').trim(), server1.authToken);
+
+    // 1. Duplicate createServer failing to bind the occupied port must preserve token files
+    const server2 = createServer();
+    assert.match(server2.authToken, /^[0-9a-f]{64}$/, 'Duplicate createServer must still assign server.authToken synchronously');
+    assert.notStrictEqual(server2.authToken, server1.authToken);
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken, 'Creating server2 must not overwrite daemon.token');
+
+    await new Promise((resolve, reject) => {
+      server2.once('error', (err) => {
+        try {
+          assert.strictEqual(err.code, 'EADDRINUSE');
+          resolve();
+        } catch (assertErr) {
+          reject(assertErr);
+        }
+      });
+      server2.once('listening', () => reject(new Error('Expected EADDRINUSE on occupied port')));
+      server2.listen(port, '127.0.0.1');
+    });
+
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken);
+    assert.strictEqual(fs.readFileSync(portTokenPath, 'utf8').trim(), server1.authToken);
+
+    // 2. Creating and closing a server without calling listen() must be a no-op for token files
+    const unstartedServer = createServer();
+    unstartedServer.emit('close');
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken);
+    assert.strictEqual(fs.readFileSync(portTokenPath, 'utf8').trim(), server1.authToken);
+
+    // 3. Explicit options.authToken on createServer must not overwrite or remove shared token files
+    const explicitServer = createServer({ authToken: 'explicit-custom-token-123' });
+    const explicitPort = await listenEphemeral(explicitServer);
+    try {
+      assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken);
+      assert.strictEqual(fs.existsSync(getPortTokenPath(explicitPort, meshDir)), false);
+    } finally {
+      await closeServer(explicitServer);
+    }
+    assert.strictEqual(fs.readFileSync(defaultTokenPath, 'utf8').trim(), server1.authToken);
+
+    // 4. First server must still accept requests authenticated with persisted tokens
+    const res = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+      headers: { Authorization: `Bearer ${loadAuthToken(port, meshDir)}` }
+    });
+    assert.strictEqual(res.status, 200, 'First server must still authenticate using persisted token');
+  } finally {
+    await closeServer(server1);
+  }
+
+  assert.strictEqual(fs.existsSync(defaultTokenPath), false, 'daemon.token must be removed when first server closes');
+  assert.strictEqual(fs.existsSync(portTokenPath), false, 'daemon.<port>.token must be removed when first server closes');
+});

@@ -137,7 +137,8 @@ class IntercomDaemon {
       return this.server;
     }
 
-    const authInit = initServerAuthToken({ token: this._explicitAuthToken });
+    const hasExplicitToken = typeof this._explicitAuthToken === 'string' && Boolean(this._explicitAuthToken.trim());
+    const authInit = initServerAuthToken({ token: this._explicitAuthToken, persist: false });
     this.authToken = authInit.token;
     this._ownedTokenFiles = [...authInit.ownedFiles];
 
@@ -171,10 +172,12 @@ class IntercomDaemon {
         if (addr && typeof addr === 'object' && addr.port) {
           this.port = addr.port;
         }
-        const portFiles = persistServerAuthToken(this.authToken, this.port);
-        for (const f of portFiles) {
-          if (!this._ownedTokenFiles.includes(f)) {
-            this._ownedTokenFiles.push(f);
+        if (!hasExplicitToken) {
+          const portFiles = persistServerAuthToken(this.authToken, this.port);
+          for (const f of portFiles) {
+            if (!this._ownedTokenFiles.includes(f)) {
+              this._ownedTokenFiles.push(f);
+            }
           }
         }
         this.writePidFile();
