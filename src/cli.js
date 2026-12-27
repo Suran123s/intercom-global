@@ -30,6 +30,16 @@ const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
 const { getAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
+const { logStructuredError } = require('./core/metrics');
+const {
+  normalizePort,
+  getDaemonLogPath,
+  getDaemonLogRotateIntervalMs,
+  rotateDaemonLogIfNeededSync,
+  openDaemonLogFdSync,
+  closeFdSafe,
+  readDaemonLogTailSync
+} = require('./core/daemon-log');
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run', 'dryRun',
@@ -206,11 +216,54 @@ async function run(rawArgv = process.argv.slice(2)) {
 
   // Hidden internal daemon runner for background spawn
   if (command === '__daemon_run') {
-    const port = flags.port ? parseInt(flags.port, 10) : (PORT || 4150);
+    const port = flags.port !== undefined ? normalizePort(flags.port) : normalizePort(getPort());
+    const meshDir = getMeshDir();
+    const logPath = getDaemonLogPath(port, meshDir);
+
+    let fatalHandled = false;
+    const handleFatalDaemonError = (event, err) => {
+      if (fatalHandled) return;
+      fatalHandled = true;
+      logStructuredError({
+        event,
+        subsystem: 'daemon_process',
+        err
+      });
+      const exitNow = () => process.exit(1);
+      try {
+        process.stderr.write('', exitNow);
+      } catch {
+        exitNow();
+      }
+      const forceTimer = setTimeout(exitNow, 250);
+      forceTimer.unref();
+    };
+
+    process.on('uncaughtException', (err) => handleFatalDaemonError('uncaught_exception', err));
+    process.on('unhandledRejection', (reason) => {
+      const err = reason instanceof Error ? reason : new Error(String(reason));
+      handleFatalDaemonError('unhandled_rejection', err);
+    });
+
     const daemon = new IntercomDaemon({ port });
-    await daemon.start();
+    try {
+      await daemon.start();
+    } catch (err) {
+      handleFatalDaemonError('daemon_startup_error', err);
+      return;
+    }
+
+    const rotateIntervalMs = getDaemonLogRotateIntervalMs();
+    const rotateTimer = setInterval(() => {
+      try {
+        rotateDaemonLogIfNeededSync(logPath, { meshDir, inPlace: true });
+      } catch {}
+    }, rotateIntervalMs);
+    rotateTimer.unref();
+
     await new Promise((resolve) => {
       const shutdown = async () => {
+        clearInterval(rotateTimer);
         await daemon.stop();
         resolve();
       };
@@ -451,37 +504,117 @@ async function run(rawArgv = process.argv.slice(2)) {
 
       case 'daemon': {
         const sub = _[1] || 'status';
-        const port = flags.port ? parseInt(flags.port, 10) : (PORT || 4150);
+        const port = flags.port !== undefined ? normalizePort(flags.port) : normalizePort(getPort());
 
         if (sub === 'start') {
           console.log(`[DAEMON] Starting loopback daemon on 127.0.0.1:${port}...`);
-          const status = await getDaemonStatus(port);
+          const status = await getDaemonStatus(port, { timeoutMs: 250 });
           if (status.running) {
             console.log(`[DAEMON] Daemon is already running on port ${port} (PID: ${status.details?.pid})`);
             return;
           }
 
-          // Launch detached daemon process
-          const child = spawn(process.execPath, [__filename, '__daemon_run', `--port=${port}`], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true
-          });
-          child.unref();
+          const meshDir = getMeshDir();
+          let logFd;
+          let logPath;
+          let startOffset;
+          try {
+            ({ fd: logFd, logPath, startOffset } = openDaemonLogFdSync(port, { meshDir }));
+          } catch (err) {
+            if (err instanceof SecurityError) {
+              console.error(`[DAEMON ERROR] SecurityError: ${err.message}`);
+            } else {
+              console.error(`[DAEMON ERROR] Failed to open daemon log: ${err.message}`);
+            }
+            process.exitCode = 1;
+            return;
+          }
 
-          // Wait up to 3 seconds for health verification
+          // Launch detached daemon process wired to the bounded log sink
+          let child;
+          try {
+            child = spawn(process.execPath, [__filename, '__daemon_run', `--port=${port}`], {
+              detached: true,
+              stdio: ['ignore', logFd, logFd],
+              windowsHide: true
+            });
+          } finally {
+            closeFdSafe(logFd);
+          }
+
+          let childExited = false;
+          let exitCode = null;
+          let exitSignal = null;
+          let spawnError = null;
+          let resolveExit;
+          const exitPromise = new Promise((resolve) => {
+            resolveExit = resolve;
+          });
+
+          const onChildExit = (code, signal) => {
+            childExited = true;
+            exitCode = code;
+            exitSignal = signal;
+            resolveExit();
+          };
+          const onChildError = (err) => {
+            childExited = true;
+            spawnError = err;
+            resolveExit();
+          };
+
+          child.once('exit', onChildExit);
+          child.once('error', onChildError);
+
+          // Wait up to 3 seconds for health verification, aborting immediately if child exits
           let started = false;
-          for (let i = 0; i < 15; i++) {
-            await new Promise(r => setTimeout(r, 200));
-            const check = await getDaemonStatus(port);
+          const deadline = Date.now() + 3000;
+          while (Date.now() < deadline && !childExited) {
+            let pollTimer;
+            await Promise.race([
+              exitPromise,
+              new Promise((r) => {
+                pollTimer = setTimeout(r, 100);
+              })
+            ]);
+            if (pollTimer) clearTimeout(pollTimer);
+            if (childExited) break;
+
+            const check = await Promise.race([
+              getDaemonStatus(port, { timeoutMs: 250 }),
+              exitPromise.then(() => null)
+            ]);
+            if (childExited || !check) break;
             if (check.running) {
+              child.removeListener('exit', onChildExit);
+              child.removeListener('error', onChildError);
+              child.unref();
               console.log(`[DAEMON] Successfully started on port ${port} (PID: ${check.details?.pid})`);
               started = true;
               break;
             }
           }
+
           if (!started) {
-            console.error('[DAEMON ERROR] Failed to verify daemon startup within 3s');
+            child.removeListener('exit', onChildExit);
+            child.removeListener('error', onChildError);
+            const tail = readDaemonLogTailSync(logPath, { meshDir, fromOffset: startOffset });
+            if (childExited) {
+              const reason = spawnError
+                ? `spawn error: ${spawnError.message}`
+                : `code=${exitCode}, signal=${exitSignal}`;
+              console.error(`[DAEMON ERROR] Daemon process exited during startup (${reason})`);
+              if (tail) {
+                console.error(tail);
+              }
+              console.error(`[DAEMON ERROR] Log file: ${logPath}`);
+            } else {
+              child.unref();
+              console.error(`[DAEMON ERROR] Failed to verify daemon startup within 3s (log: ${logPath})`);
+              if (tail) {
+                console.error(tail);
+              }
+            }
             process.exitCode = 1;
           }
         } else if (sub === 'stop') {

@@ -839,15 +839,16 @@ class IntercomDaemon {
     } catch {}
   }
 
-  async checkExistingDaemon() {
+  async checkExistingDaemon(timeoutMs = 250) {
     return new Promise((resolve) => {
       const req = http.request({
         hostname: this.host,
         port: this.port,
         path: '/api/intercom/health',
         method: 'GET',
-        timeout: 1000
+        timeout: timeoutMs
       }, (res) => {
+        res.resume();
         resolve(res.statusCode === 200);
       });
       req.on('error', () => resolve(false));
@@ -963,14 +964,17 @@ async function stopDaemon(port = getPort()) {
 /**
  * Queries running daemon status
  */
-async function getDaemonStatus(port = getPort()) {
+async function getDaemonStatus(port = getPort(), options = {}) {
+  const timeoutMs = (options && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0)
+    ? options.timeoutMs
+    : 1000;
   return new Promise((resolve) => {
     const req = http.request({
       hostname: '127.0.0.1',
       port,
       path: '/api/intercom/health',
       method: 'GET',
-      timeout: 1000
+      timeout: timeoutMs
     }, (res) => {
       let body = '';
       res.on('data', chunk => { body += chunk; });
