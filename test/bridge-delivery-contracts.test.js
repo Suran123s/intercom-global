@@ -180,11 +180,15 @@ test('PiIntercomClient maintains activeSessions, scopes startMeshSyncLoop, and g
     destroy: () => {}
   };
 
-  await new Promise(r => setTimeout(r, 90));
+  const deadline = Date.now() + 2000;
+  let piAfterSuccess = await readInbox('pi-worker', { meshDir });
+  while ((writtenFrames.length < 1 || piAfterSuccess.length > 0 || client.isSyncing) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 20));
+    piAfterSuccess = await readInbox('pi-worker', { meshDir });
+  }
   client.disconnect();
 
   assert.ok(writtenFrames.length >= 1, 'Expected frame written for active Pi peer');
-  const piAfterSuccess = await readInbox('pi-worker', { meshDir });
   assert.strictEqual(piAfterSuccess.length, 0, 'Pi message should be acked after confirmed socket write');
 
   const nonPiAfterSync = await readInbox('claude-peer', { meshDir });
