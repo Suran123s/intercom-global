@@ -263,16 +263,37 @@ test('INTERCOM_FSYNC_MODE=strict invokes handle.sync() on writeMessage while rel
     assert.ok(syncCalls >= 1, 'Strict mode must invoke handle.sync() on inbox write');
   }
 
-  // Lock metadata writes always call handle.sync() even in relaxed mode
+  // Lock metadata writes honor INTERCOM_FSYNC_MODE and options.fsync
   process.env.INTERCOM_FSYNC_MODE = 'relaxed';
   syncCalls = 0;
-  const lock = await acquireLock('fsync_lock_resource');
+  const relaxedLock = await acquireLock('fsync_lock_resource');
   try {
     if (process.platform !== 'win32') {
-      assert.ok(syncCalls >= 1, 'Lock metadata write must always call handle.sync()');
+      assert.equal(syncCalls, 0, 'Relaxed mode must not call handle.sync() on lock metadata write');
     }
   } finally {
-    await releaseLock(lock);
+    await releaseLock(relaxedLock);
+  }
+
+  syncCalls = 0;
+  const explicitSyncLock = await acquireLock('fsync_lock_resource', { fsync: true });
+  try {
+    if (process.platform !== 'win32') {
+      assert.ok(syncCalls >= 1, 'Explicit { fsync: true } must call handle.sync() on lock metadata write');
+    }
+  } finally {
+    await releaseLock(explicitSyncLock);
+  }
+
+  process.env.INTERCOM_FSYNC_MODE = 'strict';
+  syncCalls = 0;
+  const strictLock = await acquireLock('fsync_lock_resource');
+  try {
+    if (process.platform !== 'win32') {
+      assert.ok(syncCalls >= 1, 'Strict mode must call handle.sync() on lock metadata write');
+    }
+  } finally {
+    await releaseLock(strictLock);
   }
 });
 

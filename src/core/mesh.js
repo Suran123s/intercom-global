@@ -365,7 +365,10 @@ function mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, p
     const workspaceInbox = path.resolve(process.cwd(), '.agents', 'mesh', 'inbox', 'antigravity');
     if (workspaceInbox !== primaryInboxDir) {
       const targetPath = resolveSafePath(workspaceInbox, finalFileName);
-      atomicWriteFileSync(targetPath, serialized, { baseDir: process.cwd() });
+      const shouldFsync = (options && typeof options.fsync === 'boolean')
+        ? options.fsync
+        : getFsyncMode() === 'strict';
+      atomicWriteFileSync(targetPath, serialized, { baseDir: process.cwd(), fsync: shouldFsync });
     }
   } catch {}
 }
@@ -702,8 +705,15 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
   const batchCount = envelopesData.length;
   const lockTtlMs = options.lockTtlMs || Math.max(5000, batchCount * 50);
   const timeoutMs = options.timeoutMs || 15000;
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
+  const lockOptions = { ttlMs: lockTtlMs, timeoutMs, meshDir, renew: true };
+  if (options && Number.isFinite(options.renewIntervalMs) && options.renewIntervalMs > 0) {
+    lockOptions.renewIntervalMs = options.renewIntervalMs;
+  }
 
-  return await withLock(cleanRecipient, async () => {
+  return await withLock(cleanRecipient, async (lockHandle) => {
     if (!options || options._skipLegacyMigration !== true) {
       const legacyFile = getInboxFile(cleanRecipient, meshDir);
       let hasLegacy = false;
@@ -724,7 +734,7 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
       }
     }
 
-    const inboxDir = getInboxDir(cleanRecipient, meshDir);
+    const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
     const results = [];
     const now = Date.now();
 
@@ -736,12 +746,16 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
 
     for (let i = 0; i < prepared.length; i++) {
       const envelope = prepared[i];
+      if (lockHandle && lockHandle.leaseLost) {
+        if (lockHandle.leaseError instanceof SecurityError) throw lockHandle.leaseError;
+        throw new Error(`Lock lease lost before writing batch envelope "${envelope.id}"`);
+      }
       const finalFileName = `${envelope.epochMs}_${envelope.id}.json`;
       const finalFilePath = resolveSafePath(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-      await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir });
-      await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, options);
+      await atomicWriteFile(finalFilePath, serialized, { baseDir: meshDir, fsync: shouldFsync });
+      await mirrorAntigravityInbox(cleanRecipient, finalFileName, serialized, inboxDir, { ...options, fsync: shouldFsync });
       fileEnvelopeCache.delete(finalFilePath);
       metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
 
@@ -754,7 +768,7 @@ async function writeMessagesBatch(recipient, envelopesData, options = {}) {
 
     invalidateInboxCache(inboxDir);
     return results;
-  }, { ttlMs: lockTtlMs, timeoutMs, meshDir });
+  }, lockOptions);
 }
 
 /**
@@ -774,6 +788,9 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
   const batchCount = envelopesData.length;
   const lockTtlMs = options.lockTtlMs || Math.max(5000, batchCount * 50);
   const timeoutMs = options.timeoutMs || 15000;
+  const shouldFsync = (options && typeof options.fsync === 'boolean')
+    ? options.fsync
+    : getFsyncMode() === 'strict';
 
   return withLockSync(cleanRecipient, () => {
     if (!options || options._skipLegacyMigration !== true) {
@@ -807,8 +824,8 @@ function writeMessagesBatchSync(recipient, envelopesData, options = {}) {
       const finalFilePath = resolveSafePath(inboxDir, finalFileName);
       const serialized = JSON.stringify(envelope.toJSON ? envelope.toJSON() : envelope, null, 2);
 
-      atomicWriteFileSync(finalFilePath, serialized, { baseDir: meshDir });
-      mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir, options);
+      atomicWriteFileSync(finalFilePath, serialized, { baseDir: meshDir, fsync: shouldFsync });
+      mirrorAntigravityInboxSync(cleanRecipient, finalFileName, serialized, inboxDir, { ...options, fsync: shouldFsync });
       fileEnvelopeCache.delete(finalFilePath);
       metrics.recordMessageSent(envelope.type, envelope.priority, cleanRecipient);
 
@@ -3708,7 +3725,8 @@ function normalizeLockArgs(ttlMsOrOpts, options) {
   }
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 10000;
   const meshDir = opts.meshDir || getMeshDir();
-  return { ttlMs, timeoutMs, meshDir };
+  const fsync = typeof opts.fsync === 'boolean' ? opts.fsync : getFsyncMode() === 'strict';
+  return { ttlMs, timeoutMs, meshDir, fsync };
 }
 
 function parseLockMetadata(metaRaw) {
@@ -3925,7 +3943,7 @@ function lockIdentityMatches(observed, current) {
  * @returns {Promise<{ lockDir: string, resourceName: string, token: string, ownerPid: number }>}
  */
 async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
-  const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
+  const { ttlMs, timeoutMs, meshDir, fsync: shouldFsync } = normalizeLockArgs(ttlMsOrOpts, options);
   const cleanName = validateAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
   await safeMkdir(locksDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
@@ -3944,7 +3962,7 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
           encoding: 'utf8',
           mode: FILE_MODE,
           baseDir: meshDir,
-          fsync: true
+          fsync: shouldFsync
         });
       } catch (writeErr) {
         await cleanupLockDirAsync(lockDir);
@@ -4137,7 +4155,7 @@ async function releaseLock(lockHandle) {
  * Synchronous variant of acquireLock
  */
 function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
-  const { ttlMs, timeoutMs, meshDir } = normalizeLockArgs(ttlMsOrOpts, options);
+  const { ttlMs, timeoutMs, meshDir, fsync: shouldFsync } = normalizeLockArgs(ttlMsOrOpts, options);
   const cleanName = validateAgentName(resourceName);
   const locksDir = path.join(meshDir, 'locks');
   if (!fs.existsSync(locksDir)) {
@@ -4161,7 +4179,8 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
         safeAtomicWriteFileSync(metaFile, createLockMetadata(cleanName, ttlMs, token), {
           encoding: 'utf8',
           mode: FILE_MODE,
-          baseDir: meshDir
+          baseDir: meshDir,
+          fsync: shouldFsync
         });
       } catch (writeErr) {
         cleanupLockDirSync(lockDir);
