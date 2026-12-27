@@ -1246,7 +1246,7 @@ async function readLegacyMailboxArrayAsync(legacyFile, meshDir) {
   }
 }
 
-function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRecipient, resolvedOrder, limit) {
+function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn = null) {
   const merged = [...discreteEnvelopes];
   const seenIds = new Set();
   for (const env of discreteEnvelopes) {
@@ -1274,7 +1274,8 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
     return resolvedOrder === 'desc' ? idB.localeCompare(idA) : idA.localeCompare(idB);
   });
 
-  return limit !== null ? merged.slice(0, limit) : merged;
+  const filtered = typeof filterFn === 'function' ? merged.filter(filterFn) : merged;
+  return limit !== null ? filtered.slice(0, limit) : filtered;
 }
 
 /**
@@ -1303,6 +1304,44 @@ function isEnvelopeExpired(msg, now = Date.now()) {
  */
 function isEnvelopeRead(env) {
   return Boolean(env && (env.read === true || (env.metadata && env.metadata.read === true)));
+}
+
+const TERMINAL_ENVELOPE_STATUSES = new Set(['COMPLETED', 'ACKNOWLEDGED']);
+
+/**
+ * Checks whether an envelope should be suppressed from live delivery because it is
+ * malformed, already read, in a terminal status (COMPLETED / ACKNOWLEDGED), or TTL-expired.
+ * @param {object} msg
+ * @param {number} [now=Date.now()]
+ * @returns {boolean}
+ */
+function isSuppressedEnvelope(msg, now = Date.now()) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return true;
+  if (isEnvelopeRead(msg)) return true;
+  if (typeof msg.status === 'string' && TERMINAL_ENVELOPE_STATUSES.has(msg.status.trim().toUpperCase())) {
+    return true;
+  }
+  if (isEnvelopeExpired(msg, now)) return true;
+  return false;
+}
+
+/**
+ * Builds an optional predicate for opt-in delivery filtering on inbox reads.
+ * Returns null when neither excludeExpired nor deliverableOnly is enabled.
+ * @param {object} [options={}]
+ * @returns {((env: object) => boolean)|null}
+ */
+function buildInboxReadFilter(options = {}) {
+  const deliverableOnly = Boolean(options && options.deliverableOnly === true);
+  const excludeExpired = Boolean(options && options.excludeExpired === true);
+  if (!deliverableOnly && !excludeExpired) return null;
+  const now = (options && typeof options.now === 'number' && Number.isFinite(options.now))
+    ? options.now
+    : Date.now();
+  if (deliverableOnly) {
+    return (env) => !isSuppressedEnvelope(env, now);
+  }
+  return (env) => !isEnvelopeExpired(env, now);
 }
 
 function buildExpiredDlqRecord(msg) {
@@ -2394,6 +2433,8 @@ function readInboxSync(recipient, options = {}) {
   const envelopes = [];
   const limit = (options && typeof options.limit === 'number') ? options.limit : null;
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? 'desc' : 'asc');
+  const filterFn = buildInboxReadFilter(options);
+  const hasDeliveryFilter = filterFn !== null;
 
   if (fs.existsSync(legacyFile)) {
     try {
@@ -2408,6 +2449,7 @@ function readInboxSync(recipient, options = {}) {
 
   const legacyStillExists = fs.existsSync(legacyFile);
   const effectiveDiscreteLimit = legacyStillExists ? null : limit;
+  const effectiveDiscreteLoadLimit = (legacyStillExists || hasDeliveryFilter) ? null : limit;
 
   if (fs.existsSync(inboxDir)) {
     assertNoSymlinkPathSync(inboxDir, meshDir);
@@ -2419,10 +2461,11 @@ function readInboxSync(recipient, options = {}) {
       if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
         if (dirCached.allLoaded) {
           const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
-          const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+          const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+          const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
           envelopes.push(...sliced.map(cloneEnvelope));
           cacheHandled = true;
-        } else if (dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
+        } else if (!hasDeliveryFilter && dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
           envelopes.push(...dirCached.envelopes.slice(0, effectiveDiscreteLimit).map(cloneEnvelope));
           cacheHandled = true;
         }
@@ -2447,13 +2490,13 @@ function readInboxSync(recipient, options = {}) {
         });
 
         const messageFiles = parsedFiles.map(p => p.file);
-        const allLoaded = effectiveDiscreteLimit === null || messageFiles.length <= effectiveDiscreteLimit;
+        const allLoaded = effectiveDiscreteLoadLimit === null || messageFiles.length <= effectiveDiscreteLoadLimit;
         let targetFiles = messageFiles;
 
         if (!allLoaded) {
           targetFiles = resolvedOrder === 'desc'
-            ? messageFiles.slice(-effectiveDiscreteLimit)
-            : messageFiles.slice(0, effectiveDiscreteLimit);
+            ? messageFiles.slice(-effectiveDiscreteLoadLimit)
+            : messageFiles.slice(0, effectiveDiscreteLoadLimit);
         }
 
         const loadedEnvelopes = [];
@@ -2488,7 +2531,8 @@ function readInboxSync(recipient, options = {}) {
             allDesc
           });
           const list = resolvedOrder === 'desc' ? allDesc : allAsc;
-          const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+          const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+          const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
           envelopes.push(...sliced.map(cloneEnvelope));
         } else {
           if (resolvedOrder === 'desc') {
@@ -2513,8 +2557,10 @@ function readInboxSync(recipient, options = {}) {
   if (legacyStillExists) {
     const legacyItems = readLegacyMailboxArraySync(legacyFile, meshDir);
     if (legacyItems && legacyItems.length > 0) {
-      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit);
+      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn);
     }
+    const filtered = filterFn ? envelopes.filter(filterFn) : envelopes;
+    return limit !== null ? filtered.slice(0, limit) : filtered;
   }
 
   return envelopes;
@@ -3206,6 +3252,8 @@ async function readInboxAsync(recipient, options = {}) {
   const envelopes = [];
   const limit = (options && typeof options.limit === "number") ? options.limit : null;
   const resolvedOrder = (options && options.order) || ((options && options.newestFirst) ? "desc" : "asc");
+  const filterFn = buildInboxReadFilter(options);
+  const hasDeliveryFilter = filterFn !== null;
 
   let hasLegacyBefore = false;
   try {
@@ -3231,6 +3279,7 @@ async function readInboxAsync(recipient, options = {}) {
     } catch {}
   }
   const effectiveDiscreteLimit = legacyStillExists ? null : limit;
+  const effectiveDiscreteLoadLimit = (legacyStillExists || hasDeliveryFilter) ? null : limit;
 
   try {
     await assertNoSymlinkPath(inboxDir, meshDir);
@@ -3244,10 +3293,11 @@ async function readInboxAsync(recipient, options = {}) {
     if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
       if (dirCached.allLoaded) {
         const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
-        const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+        const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+        const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
         envelopes.push(...sliced.map(cloneEnvelope));
         cacheHandled = true;
-      } else if (dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
+      } else if (!hasDeliveryFilter && dirCached.limit !== null && effectiveDiscreteLimit !== null && dirCached.limit >= effectiveDiscreteLimit && dirCached.order === resolvedOrder) {
         envelopes.push(...dirCached.envelopes.slice(0, effectiveDiscreteLimit).map(cloneEnvelope));
         cacheHandled = true;
       }
@@ -3272,13 +3322,13 @@ async function readInboxAsync(recipient, options = {}) {
       });
 
       const messageFiles = parsedFiles.map((p) => p.file);
-      const allLoaded = effectiveDiscreteLimit === null || messageFiles.length <= effectiveDiscreteLimit;
+      const allLoaded = effectiveDiscreteLoadLimit === null || messageFiles.length <= effectiveDiscreteLoadLimit;
       let targetFiles = messageFiles;
 
       if (!allLoaded) {
         targetFiles = resolvedOrder === 'desc'
-          ? messageFiles.slice(-effectiveDiscreteLimit)
-          : messageFiles.slice(0, effectiveDiscreteLimit);
+          ? messageFiles.slice(-effectiveDiscreteLoadLimit)
+          : messageFiles.slice(0, effectiveDiscreteLoadLimit);
       }
 
       const READ_INBOX_CONCURRENCY = 16;
@@ -3346,7 +3396,8 @@ async function readInboxAsync(recipient, options = {}) {
           allDesc
         });
         const list = resolvedOrder === 'desc' ? allDesc : allAsc;
-        const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+        const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+        const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
         envelopes.push(...sliced.map(cloneEnvelope));
       } else {
         if (resolvedOrder === 'desc') {
@@ -3370,8 +3421,10 @@ async function readInboxAsync(recipient, options = {}) {
   if (legacyStillExists) {
     const legacyItems = await readLegacyMailboxArrayAsync(legacyFile, meshDir);
     if (legacyItems && legacyItems.length > 0) {
-      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit);
+      return mergeDiscreteAndLegacyMessages(envelopes, legacyItems, cleanRecipient, resolvedOrder, limit, filterFn);
     }
+    const filtered = filterFn ? envelopes.filter(filterFn) : envelopes;
+    return limit !== null ? filtered.slice(0, limit) : filtered;
   }
 
   return envelopes;
@@ -4394,7 +4447,7 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
   const inboxDir = await getInboxDirAsync(cleanRecipient);
 
   // Check immediately
-  const initial = (await readInboxAsync(cleanRecipient)).filter((msg) => !isEnvelopeRead(msg));
+  const initial = await readInboxAsync(cleanRecipient, { deliverableOnly: true });
   if (initial.length > 0) return initial;
 
   let lastMtimeMs = 0;
@@ -4442,7 +4495,7 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
           }
         }
 
-        const unread = (await readInboxAsync(cleanRecipient)).filter((msg) => !isEnvelopeRead(msg));
+        const unread = await readInboxAsync(cleanRecipient, { deliverableOnly: true });
         if (!resolved && unread.length > 0) {
           cleanup();
           resolve(unread);
@@ -6783,6 +6836,7 @@ module.exports = {
   pruneExpiredInbox,
   isEnvelopeExpired,
   isEnvelopeRead,
+  isSuppressedEnvelope,
   get SubscriptionFilter() {
     return require('./fast-queue').SubscriptionFilter;
   },

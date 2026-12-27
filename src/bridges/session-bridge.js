@@ -9,6 +9,7 @@ const {
   getInboxFile,
   getLegacyInboxLockKey,
   readInboxAsync,
+  isSuppressedEnvelope,
   ackMessage,
   withLock,
   atomicWriteFile,
@@ -190,10 +191,11 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
       for (const target of discreteTargets) {
         if (closed || childClosed) break;
         try {
-          const discreteMsgs = await readInboxAsync(target, { meshDir });
+          const now = Date.now();
+          const discreteMsgs = await readInboxAsync(target, { meshDir, deliverableOnly: true, now });
           const legacyReadIds = new Set();
           for (const msg of discreteMsgs) {
-            if (!msg || msg.read) continue;
+            if (isSuppressedEnvelope(msg, now)) continue;
             if (target === agentDiscreteTarget && !matchesSessionScope(msg, safeAgent, safeSession, fullAgentTag)) {
               continue;
             }
@@ -258,8 +260,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             if (!Array.isArray(data)) return;
             let modified = false;
 
+            const now = Date.now();
             for (const msg of data) {
-              if (!msg || msg.read) continue;
+              if (isSuppressedEnvelope(msg, now)) continue;
               if (msg.id && processedMessageIds.has(msg.id)) continue;
 
               const rawSender = msg.sender || msg.from;
@@ -307,8 +310,9 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
             let modified = false;
             const agentLower = String(agentName || safeAgent).toLowerCase();
 
+            const now = Date.now();
             for (const m of allMsgs) {
-              if (!m || m.read) continue;
+              if (isSuppressedEnvelope(m, now)) continue;
               if (!matchesSessionScope(m, safeAgent, safeSession, fullAgentTag)) {
                 continue;
               }
