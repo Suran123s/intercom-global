@@ -86,7 +86,8 @@ function getAuthHeaders(port = null, meshDir = getMeshDir()) {
 /**
  * Initializes or resolves a per-instance bearer token for an HTTP/daemon/metrics server.
  * When INTERCOM_API_TOKEN is unset and no explicit token is passed, generates a 256-bit
- * random token and stores it in an owner-only (0600) file inside getMeshDir().
+ * random token and, when persist is not false, stores it in an owner-only (0600) file
+ * inside getMeshDir().
  */
 function initServerAuthToken(options = {}) {
   const meshDir = options.meshDir || getMeshDir();
@@ -94,6 +95,7 @@ function initServerAuthToken(options = {}) {
     ? Number(options.port)
     : null;
   const reuseExisting = Boolean(options.reuseExisting);
+  const persist = options.persist !== false;
 
   const explicit = typeof options.token === 'string' && options.token.trim()
     ? options.token.trim()
@@ -115,6 +117,10 @@ function initServerAuthToken(options = {}) {
   }
 
   const token = generateBearerToken();
+  if (!persist) {
+    return { token, ownedFiles: [] };
+  }
+
   const ownedFiles = [];
   const defaultPath = getDefaultTokenPath(meshDir);
   try {

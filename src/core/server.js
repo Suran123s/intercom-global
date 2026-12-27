@@ -3,7 +3,7 @@ const http = require('http');
 const { writeMessage, writeMessageSync, migrateLegacyMailboxSync, migrateLegacyMailboxAsync } = require('./mesh');
 const { MessageEnvelope } = require('./message');
 const { handleRequest, sendError } = require('../routes/router');
-const { initServerAuthToken, cleanupServerAuthToken } = require('./auth');
+const { initServerAuthToken, persistServerAuthToken, cleanupServerAuthToken } = require('./auth');
 const { metrics } = require('./metrics');
 
 const AUTO_REPLY_ENABLED = process.argv.includes('--auto-reply') || process.env.INTERCOM_AUTO_REPLY === 'true';
@@ -132,7 +132,9 @@ async function dispatchMessageAsync(from, to, message, isAutoReply = false) {
 }
 
 function createServer(options = {}) {
-  const authInit = initServerAuthToken({ token: options.authToken });
+  const hasExplicitToken = typeof options.authToken === 'string' && Boolean(options.authToken.trim());
+  const authInit = initServerAuthToken({ token: options.authToken, persist: false });
+  const ownedTokenFiles = [...authInit.ownedFiles];
   const maxSseClients = parsePositiveIntOption(options.maxSseClients, 'INTERCOM_MAX_SSE_CLIENTS', DEFAULT_MAX_SSE_CLIENTS);
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
@@ -178,9 +180,22 @@ function createServer(options = {}) {
 
   server.authToken = authInit.token;
 
+  server.on('listening', () => {
+    if (hasExplicitToken) return;
+    const addr = server.address();
+    const port = addr && typeof addr === 'object' && addr.port ? addr.port : null;
+    const persistedFiles = persistServerAuthToken(authInit.token, port);
+    for (const f of persistedFiles) {
+      if (!ownedTokenFiles.includes(f)) {
+        ownedTokenFiles.push(f);
+      }
+    }
+  });
+
   server.on('close', () => {
     clearInterval(heartbeatTimer);
-    cleanupServerAuthToken(authInit.token, authInit.ownedFiles);
+    cleanupServerAuthToken(authInit.token, ownedTokenFiles);
+    ownedTokenFiles.length = 0;
     for (const client of sseClients) {
       try { if (!client.writableEnded) client.end(); } catch {}
       try { client.destroy(); } catch {}
