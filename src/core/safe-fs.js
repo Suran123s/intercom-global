@@ -395,6 +395,46 @@ function safeMkdirSync(dirPath, options = {}) {
 }
 
 /**
+ * Safely stats a path without following symlinks after verifying confinement within baseDir.
+ * Rejects symlinks at targetPath or any ancestor within baseDir with SecurityError.
+ * @param {string} targetPath
+ * @param {object} [options]
+ */
+async function safeLstat(targetPath, options = {}) {
+  const opts = options || {};
+  const baseDir = opts.baseDir || null;
+  await assertNoSymlinkPath(targetPath, baseDir);
+  const st = await fs.promises.lstat(targetPath);
+  if (st.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected during lstat: "${targetPath}"`);
+  }
+  return st;
+}
+
+/**
+ * Safely reads directory entries after verifying confinement and symlink absence within baseDir.
+ * Rejects symlinks at dirPath or any ancestor within baseDir with SecurityError.
+ * @param {string} dirPath
+ * @param {string|object} [options]
+ */
+async function safeReaddir(dirPath, options = {}) {
+  const opts = typeof options === 'string' ? { encoding: options } : (options || {});
+  const baseDir = opts.baseDir || null;
+  await assertNoSymlinkPath(dirPath, baseDir);
+  const st = await fs.promises.lstat(dirPath);
+  if (st.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected during readdir: "${dirPath}"`);
+  }
+  const readdirOpts = {};
+  if (opts.encoding !== undefined) readdirOpts.encoding = opts.encoding;
+  if (opts.withFileTypes !== undefined) readdirOpts.withFileTypes = opts.withFileTypes;
+  if (opts.recursive !== undefined) readdirOpts.recursive = opts.recursive;
+  return Object.keys(readdirOpts).length > 0
+    ? await fs.promises.readdir(dirPath, readdirOpts)
+    : await fs.promises.readdir(dirPath);
+}
+
+/**
  * Safely reads a file after symlink verification and O_NOFOLLOW open on POSIX.
  * @param {string} filePath
  * @param {string|object} [encoding='utf8']
@@ -949,6 +989,8 @@ module.exports = {
   assertNoSymlinkPathSync,
   safeMkdir,
   safeMkdirSync,
+  safeLstat,
+  safeReaddir,
   safeReadFile,
   safeReadFileSync,
   safeWriteFile,

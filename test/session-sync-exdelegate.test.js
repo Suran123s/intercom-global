@@ -260,4 +260,74 @@ describe('syncFromExdelegate & listSynchronizedSessions', () => {
     assert.equal(sessions[1].sessionId, 'map_sess_a');
     assert.equal(sessions[1].harness, 'auto');
   });
+
+  test('rejects symlinked exdelegateDir, sessions-index.json, sessions/ directory, and sessions/*.json files with SecurityError and imports zero records', async (t) => {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sync-symlink-');
+    const outsideDir = path.join(root, 'outside-exdelegate');
+    const outsideSessionsDir = path.join(outsideDir, 'sessions');
+    fs.mkdirSync(outsideSessionsDir, { recursive: true });
+
+    const outsideIndex = path.join(outsideDir, 'leaked-index.json');
+    fs.writeFileSync(
+      outsideIndex,
+      JSON.stringify([{ sessionId: 'leaked_from_index', harness: 'evil', status: 'active' }]),
+      'utf8'
+    );
+    const outsideSessionFile = path.join(outsideSessionsDir, 'leaked_session.json');
+    fs.writeFileSync(
+      outsideSessionFile,
+      JSON.stringify({ sessionId: 'leaked_from_file', harness: 'evil', status: 'active' }),
+      'utf8'
+    );
+
+    // 1. Symlinked exdelegateDir itself
+    const symlinkedExDir = path.join(root, 'exdelegate-link');
+    fs.symlinkSync(outsideDir, symlinkedExDir, 'dir');
+    await assert.rejects(
+      () => syncFromExdelegate(symlinkedExDir, meshDir),
+      (err) => err instanceof SecurityError
+    );
+    assert.deepEqual(listSynchronizedSessions(meshDir), []);
+
+    // 2. Symlinked sessions-index.json
+    const exDirIndexLink = path.join(root, 'exdelegate-index-link');
+    fs.mkdirSync(exDirIndexLink, { recursive: true });
+    fs.symlinkSync(outsideIndex, path.join(exDirIndexLink, 'sessions-index.json'), 'file');
+    await assert.rejects(
+      () => syncFromExdelegate(exDirIndexLink, meshDir),
+      (err) => err instanceof SecurityError
+    );
+    assert.deepEqual(listSynchronizedSessions(meshDir), []);
+
+    // 3. Symlinked sessions/ directory (even alongside a valid sessions-index.json)
+    const exDirSessionsLink = path.join(root, 'exdelegate-sessions-dir-link');
+    fs.mkdirSync(exDirSessionsLink, { recursive: true });
+    fs.writeFileSync(
+      path.join(exDirSessionsLink, 'sessions-index.json'),
+      JSON.stringify([{ sessionId: 'legit_index_entry', status: 'active' }]),
+      'utf8'
+    );
+    fs.symlinkSync(outsideSessionsDir, path.join(exDirSessionsLink, 'sessions'), 'dir');
+    await assert.rejects(
+      () => syncFromExdelegate(exDirSessionsLink, meshDir),
+      (err) => err instanceof SecurityError
+    );
+    assert.deepEqual(listSynchronizedSessions(meshDir), []);
+
+    // 4. Symlinked sessions/*.json file (even alongside valid session files)
+    const exDirFileLink = path.join(root, 'exdelegate-session-file-link');
+    const exDirFileLinkSessions = path.join(exDirFileLink, 'sessions');
+    fs.mkdirSync(exDirFileLinkSessions, { recursive: true });
+    fs.writeFileSync(
+      path.join(exDirFileLinkSessions, 'legit_sess.json'),
+      JSON.stringify({ sessionId: 'legit_sess', status: 'active' }),
+      'utf8'
+    );
+    fs.symlinkSync(outsideSessionFile, path.join(exDirFileLinkSessions, 'leaked_session.json'), 'file');
+    await assert.rejects(
+      () => syncFromExdelegate(exDirFileLink, meshDir),
+      (err) => err instanceof SecurityError
+    );
+    assert.deepEqual(listSynchronizedSessions(meshDir), []);
+  });
 });

@@ -27,6 +27,8 @@ const {
   HandoffCoordinator,
   HeartbeatRegistry,
   SecurityError,
+  safeLstat,
+  safeReaddir,
   safeReadFile,
   safeReadFileSync,
   safeWriteFile,
@@ -1292,3 +1294,73 @@ test('Cleanup paths: symlinked a2a-tasks, a2a-tasks/by-mesh, registry, channels,
   assert.throws(() => hbReg.evictStalePeers(1), (err) => err instanceof SecurityError);
   assert.strictEqual(fs.existsSync(outsideHbFile), true, 'External heartbeat file must remain untouched');
 });
+
+test('Safe FS: safeLstat and safeReaddir enforce baseDir confinement and reject symlinks with SecurityError', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-safelstat-');
+
+  const outsideDir = path.join(root, 'outside-lstat');
+  fs.mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+  const outsideFile = path.join(outsideDir, 'secret.json');
+  fs.writeFileSync(outsideFile, '{"secret":"classified"}', 'utf8');
+
+  const subDir = path.join(meshDir, 'sub');
+  fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+  const legitFile = path.join(subDir, 'ok.json');
+  fs.writeFileSync(legitFile, '{"ok":true}', 'utf8');
+
+  // Valid stats & directory reads within baseDir succeed
+  const fileStat = await safeLstat(legitFile, { baseDir: meshDir });
+  assert.strictEqual(fileStat.isFile(), true);
+  const dirStat = await safeLstat(subDir, { baseDir: meshDir });
+  assert.strictEqual(dirStat.isDirectory(), true);
+
+  const entries = await safeReaddir(subDir, { baseDir: meshDir });
+  assert.deepStrictEqual(entries, ['ok.json']);
+  const dirents = await safeReaddir(subDir, { baseDir: meshDir, withFileTypes: true });
+  assert.strictEqual(dirents.length, 1);
+  assert.strictEqual(dirents[0].name, 'ok.json');
+
+  // Missing path propagates ENOENT (not SecurityError)
+  await assert.rejects(
+    () => safeLstat(path.join(subDir, 'missing.json'), { baseDir: meshDir }),
+    (err) => err && err.code === 'ENOENT' && !(err instanceof SecurityError)
+  );
+  await assert.rejects(
+    () => safeReaddir(path.join(meshDir, 'missing-dir'), { baseDir: meshDir }),
+    (err) => err && err.code === 'ENOENT' && !(err instanceof SecurityError)
+  );
+
+  // Path outside explicit baseDir is rejected with SecurityError
+  await assert.rejects(
+    () => safeLstat(outsideFile, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => safeReaddir(outsideDir, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+
+  // Symlinked file and symlinked directory are rejected with SecurityError
+  const linkedFile = path.join(subDir, 'linked.json');
+  const linkedDir = path.join(meshDir, 'linked-dir');
+  fs.symlinkSync(outsideFile, linkedFile, 'file');
+  fs.symlinkSync(outsideDir, linkedDir, 'dir');
+
+  await assert.rejects(
+    () => safeLstat(linkedFile, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => safeLstat(linkedDir, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => safeLstat(path.join(linkedDir, 'secret.json'), { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+  await assert.rejects(
+    () => safeReaddir(linkedDir, { baseDir: meshDir }),
+    (err) => err instanceof SecurityError
+  );
+});
+
