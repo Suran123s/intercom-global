@@ -32,8 +32,8 @@ const {
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
 const { getAuthHeaders } = require('../core/auth');
-const { assertSafeConfigFile } = require('../core/policy');
-const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
+const { readSafeJsonConfigSync } = require('../core/policy');
+const { safeAtomicWriteFileSync } = require('../core/safe-fs');
 const { getPort, getMeshDir } = require('../config');
 
 const MCP_TOOLS = [
@@ -304,31 +304,20 @@ function loadMcpAcl(options = {}) {
   const explicitAclFile = (typeof options.aclFile === 'string' && options.aclFile.trim())
     ? options.aclFile.trim()
     : (process.env.INTERCOM_MCP_ACL_FILE && process.env.INTERCOM_MCP_ACL_FILE.trim());
-  const aclPath = explicitAclFile || getDefaultAclPath(options.meshDir || getMeshDir());
+  const meshDir = options.meshDir || getMeshDir();
+  const aclPath = explicitAclFile || getDefaultAclPath(meshDir);
+  const baseDir = explicitAclFile ? path.dirname(path.resolve(aclPath)) : meshDir;
 
-  try {
-    fs.lstatSync(aclPath);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
+  const loaded = readSafeJsonConfigSync(aclPath, { baseDir });
+  if (!loaded.ok) {
+    if (loaded.code === 'ENOENT') {
       return { rules: [] };
     }
-    auditLogger(`[MCP AUDIT ERROR] Failed to stat MCP ACL file "${aclPath}": ${err.message}`);
+    auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": ${loaded.reason}`);
     return { rules: [] };
   }
 
-  const safety = assertSafeConfigFile(aclPath);
-  if (!safety.ok) {
-    auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": ${safety.reason}`);
-    return { rules: [] };
-  }
-
-  try {
-    const raw = safeReadFileSync(aclPath, 'utf8');
-    return normalizeAclConfig(JSON.parse(raw));
-  } catch (err) {
-    auditLogger(`[MCP AUDIT ERROR] Failed to load MCP ACL file "${aclPath}": ${err.message}`);
-    return { rules: [] };
-  }
+  return normalizeAclConfig(loaded.data);
 }
 
 function isAclAuthorized(acl, caller, action, target) {

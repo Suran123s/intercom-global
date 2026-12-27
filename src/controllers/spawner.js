@@ -12,7 +12,7 @@ const {
   createSafeProfileMap,
   getSafeProfile,
   validateEndpointUrl,
-  assertSafeConfigFile
+  readSafeJsonConfigSync
 } = require('../core/policy');
 
 function getConfigFile() {
@@ -44,20 +44,18 @@ const DEFAULT_PROFILES = {
 
 function getProfiles() {
   let custom = {};
-  const configFile = getConfigFile();
-  const safeCheck = assertSafeConfigFile(configFile);
-  if (!safeCheck.ok) {
-    if (safeCheck.code !== 'ENOENT') {
-      console.warn(`[Spawner] Ignoring unsafe agents.config.json: ${safeCheck.reason}`);
+  const baseDir = path.dirname(getMeshDir());
+  const configFile = path.join(baseDir, 'agents.config.json');
+  const loaded = readSafeJsonConfigSync(configFile, { baseDir });
+  if (!loaded.ok) {
+    if (loaded.code !== 'ENOENT' && loaded.code !== 'EINVAL') {
+      console.warn(`[Spawner] Ignoring unsafe agents.config.json: ${loaded.reason}`);
     }
     return createSafeProfileMap(DEFAULT_PROFILES, custom);
   }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      custom = parsed;
-    }
-  } catch {}
+  if (loaded.data && typeof loaded.data === 'object' && !Array.isArray(loaded.data)) {
+    custom = loaded.data;
+  }
   return createSafeProfileMap(DEFAULT_PROFILES, custom);
 }
 
