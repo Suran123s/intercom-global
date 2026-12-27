@@ -682,6 +682,126 @@ describe("Intercom Global TUI — Wave 6 Minimalist UX & Full Mouse Clickability
       assert.ok(!afterFrame.includes("[UNREAD]"));
     });
 
+    it("Preserves accurate unread counts for threads with >25 messages across Peers view, sidebar, sub-tabs, corner stats, and markPeerInboxRead", async (t) => {
+      for (const scenario of [
+        { name: "20 read + 6 unread", peer: "alpha", readCount: 20, unreadCount: 6 },
+        { name: "5 read + 21 unread", peer: "beta", readCount: 5, unreadCount: 21 }
+      ]) {
+        await t.test(scenario.name, async (st) => {
+          withIsolatedMeshEnv(st, `intercom-tui-unread-${scenario.peer}-`);
+          const prevAgent = process.env.INTERCOM_AGENT;
+          process.env.INTERCOM_AGENT = "operator";
+          st.after(() => {
+            if (prevAgent === undefined) delete process.env.INTERCOM_AGENT;
+            else process.env.INTERCOM_AGENT = prevAgent;
+          });
+
+          tui.setState({
+            activeNav: 1,
+            selectedAgent: scenario.peer,
+            rightSidebarOpen: true,
+            subTabs: [
+              { id: "home", kind: "home", target: null, label: "✦ Home", closable: false },
+              { id: `peer:${scenario.peer}`, kind: "peer", target: scenario.peer, label: `@${scenario.peer}`, closable: true }
+            ],
+            activeSubTabIndex: 1,
+            threadMessages: {}
+          });
+
+          const baseEpoch = Date.parse("2026-11-25T10:00:00.000Z");
+          for (let i = 0; i < scenario.readCount; i++) {
+            await writeMessage(scenario.peer, {
+              sender: "operator",
+              recipient: scenario.peer,
+              type: "task_dispatch",
+              timestamp: new Date(baseEpoch + i * 1000).toISOString(),
+              payload: { message: `Read message ${i + 1}` }
+            });
+          }
+          await tui.markPeerInboxRead(scenario.peer);
+
+          for (let i = 0; i < scenario.unreadCount; i++) {
+            await writeMessage(scenario.peer, {
+              sender: "operator",
+              recipient: scenario.peer,
+              type: "task_dispatch",
+              timestamp: new Date(baseEpoch + (scenario.readCount + i) * 1000).toISOString(),
+              payload: { message: `Unread message ${i + 1}` }
+            });
+          }
+
+          // Before opening/caching the thread
+          await tui.loadLists();
+          assert.equal(tui.getState().meshStats.unread, scenario.unreadCount, "Unread count must match before caching thread");
+
+          // Open/cache the thread (capped at 25 messages) and reload lists
+          const cachedMsgs = await tui.loadThreadMessages(false, scenario.peer, { force: true });
+          assert.equal(cachedMsgs.length, 25, "Thread cache must be capped at 25 messages");
+          await tui.loadLists();
+
+          assert.equal(
+            tui.getState().meshStats.unread,
+            scenario.unreadCount,
+            "Unread count must not double-subtract readInCache when total > 25"
+          );
+
+          // Verify Row-1 sub-tab, right sidebar, and corner stats on Inbox view
+          tui.setState({ activeNav: 1, rightSidebarOpen: true, settings: { showCornerStats: true } });
+          const inboxFrame = tui.renderFrame(110, 30).map(stripAnsi);
+          const inboxText = inboxFrame.join("\n");
+          assert.ok(
+            inboxFrame[0].includes(`@${scenario.peer} (${scenario.unreadCount})`),
+            `Sub-tab must display @${scenario.peer} (${scenario.unreadCount})`
+          );
+          assert.ok(
+            inboxText.includes(`${scenario.peer} (${scenario.unreadCount})`),
+            `Sidebar must display ${scenario.peer} (${scenario.unreadCount})`
+          );
+          assert.ok(
+            inboxText.includes(`Unread: ${scenario.unreadCount}`),
+            `Corner stats must display Unread: ${scenario.unreadCount}`
+          );
+
+          // Verify Peers view badge
+          tui.setState({ activeNav: 3, rightSidebarOpen: false });
+          const peersText = tui.renderFrame(110, 30).map(stripAnsi).join("\n");
+          assert.ok(
+            peersText.includes(`[${scenario.unreadCount} unread]`),
+            `Peers view must display [${scenario.unreadCount} unread]`
+          );
+
+          // Marking inbox read must clear unread count to 0 across all surfaces
+          await tui.markPeerInboxRead(scenario.peer);
+          await tui.loadThreadMessages(false, scenario.peer, { force: true });
+          await tui.loadLists();
+          assert.equal(tui.getState().meshStats.unread, 0, "markPeerInboxRead must clear unread count to 0");
+
+          tui.setState({ activeNav: 1, rightSidebarOpen: true, settings: { showCornerStats: true } });
+          const clearedInboxFrame = tui.renderFrame(110, 30).map(stripAnsi);
+          const clearedInboxText = clearedInboxFrame.join("\n");
+          assert.ok(
+            !clearedInboxFrame[0].includes(`@${scenario.peer} (`),
+            "Sub-tab must clear unread badge after markPeerInboxRead"
+          );
+          assert.ok(
+            !clearedInboxText.includes(`${scenario.peer} (`),
+            "Sidebar must clear unread badge after markPeerInboxRead"
+          );
+          assert.ok(
+            clearedInboxText.includes("Unread: 0"),
+            "Corner stats must show Unread: 0 after markPeerInboxRead"
+          );
+
+          tui.setState({ activeNav: 3, rightSidebarOpen: false });
+          const clearedPeersText = tui.renderFrame(110, 30).map(stripAnsi).join("\n");
+          assert.ok(
+            !clearedPeersText.includes("unread]"),
+            "Peers view must clear unread badge after markPeerInboxRead"
+          );
+        });
+      }
+    });
+
     it("Row-1 @peer sub-tab renders unread badge from meshStats.unread for matched active inbox with exact hitboxes", () => {
       tui.setState({
         activeNav: 1,
