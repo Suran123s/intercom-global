@@ -157,6 +157,7 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
     fetch: fetchImpl,
     AbortController,
     TextDecoder,
+    URL,
     URLSearchParams,
     setTimeout: (fn, delay) => {
       const id = timers.length + 1;
@@ -603,7 +604,7 @@ test('Dashboard splits Refresh Inbox from Mark All Read and skips replaceChildre
   assert.equal(healthEl._replaceChildrenCount, healthWrites1, 'renderHealth must skip replaceChildren when unchanged');
   harness.api.renderHealth({ services: { intercomDaemon: { status: 'OFFLINE' } } });
   assert.equal(healthEl._replaceChildrenCount, healthWrites1 + 1);
-  assert.match(harness.elements.get('sr-status').textContent, /Daemon :4150 offline/);
+  assert.match(harness.elements.get('sr-status').textContent, new RegExp(`Daemon :${daemon.port} offline`));
 
   // Verify selectAgent reveals #refresh-inbox-btn, #read-btn, #clear-btn and loads messages
   harness.api.selectAgent('hermes');
@@ -1157,5 +1158,73 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 4);
 });
 
+test('Doctor probes active custom daemon port without INTERCOM_PORT and renderHealth displays active port', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-doctor-port-');
+  const prevPort = process.env.INTERCOM_PORT;
+  delete process.env.INTERCOM_PORT;
 
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const authHeaders = { Authorization: `Bearer ${daemon.authToken}` };
+
+  t.after(async () => {
+    if (prevPort === undefined) delete process.env.INTERCOM_PORT;
+    else process.env.INTERCOM_PORT = prevPort;
+    await daemon.stop();
+  });
+
+  assert.notEqual(daemon.port, 4150, 'Expected ephemeral port different from default 4150');
+
+  // 1. GET /api/intercom/doctor probes the listening daemon port and reports ONLINE with port & url
+  const doctorRes = await fetch(`${baseUrl}/api/intercom/doctor`, { headers: authHeaders });
+  assert.equal(doctorRes.status, 200);
+  const doctor = await doctorRes.json();
+  assert.equal(doctor.services.intercomDaemon.status, 'ONLINE');
+  assert.equal(doctor.services.intercomDaemon.port, daemon.port);
+  assert.equal(doctor.services.intercomDaemon.url, baseUrl);
+
+  // 2. renderHealth renders Daemon :<port> as online with live doctor data
+  const harness = createDashboardHarness({ baseUrl, fetchImpl: fetch, initialToken: daemon.authToken });
+  const healthEl = harness.elements.get('health-list');
+
+  const findDaemonRow = (container) =>
+    container.children.find((row) =>
+      row.children.some((c) => c.classList && c.classList.contains('health-label') && /^Daemon :/.test(c.textContent))
+    );
+
+  harness.api.renderHealth(doctor);
+  const onlineRow = findDaemonRow(healthEl);
+  assert.ok(onlineRow, 'Expected Daemon health row to be rendered');
+  assert.equal(onlineRow.children[0].classList.contains('health-online'), true);
+  assert.equal(onlineRow.children[1].textContent, `Daemon :${daemon.port}`);
+
+  // 3. Changing daemon port in doctor payload triggers re-render (label included in snapshotKey)
+  const writesBeforePortChange = healthEl._replaceChildrenCount;
+  harness.api.renderHealth({
+    services: {
+      intercomDaemon: { status: 'ONLINE', url: 'http://127.0.0.1:4299' }
+    }
+  });
+  assert.equal(healthEl._replaceChildrenCount, writesBeforePortChange + 1, 'Port change must trigger renderHealth re-render');
+  const urlDerivedRow = findDaemonRow(healthEl);
+  assert.equal(urlDerivedRow.children[1].textContent, 'Daemon :4299');
+
+  // 4. renderHealth(null) falls back to custom port from BASE and renders offline
+  harness.api.renderHealth(null);
+  const offlineRow = findDaemonRow(healthEl);
+  assert.ok(offlineRow, 'Expected Daemon health row when h is null');
+  assert.equal(offlineRow.children[0].classList.contains('health-offline'), true);
+  assert.equal(offlineRow.children[1].textContent, `Daemon :${daemon.port}`);
+
+  // 5. Invalid URL and invalid BASE fall back cleanly to 4150
+  const fallbackHarness = createDashboardHarness({ baseUrl: 'not-a-valid-url' });
+  fallbackHarness.api.renderHealth({
+    services: {
+      intercomDaemon: { status: 'OFFLINE', port: 'invalid', url: ':::bad:::' }
+    }
+  });
+  const fallbackRow = findDaemonRow(fallbackHarness.elements.get('health-list'));
+  assert.equal(fallbackRow.children[1].textContent, 'Daemon :4150');
+});
 

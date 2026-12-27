@@ -595,6 +595,95 @@ function validateEndpointUrl(rawUrl, options = {}) {
   };
 }
 
+/**
+ * Returns true if an error represents a blocked HTTP redirect.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isRedirectBlockedError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === 'ERR_REDIRECT_BLOCKED') return true;
+  const candidates = [err, err.cause];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    if (candidate.code === 'ERR_REDIRECT_BLOCKED' || candidate.code === 'UND_ERR_REDIRECT') {
+      return true;
+    }
+    const msg = typeof candidate.message === 'string' ? candidate.message : '';
+    if (/unexpected redirect|redirect(?:s)?\s+(?:are\s+)?(?:not\s+permitted|not\s+allowed|blocked|rejected)/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createRedirectBlockedError(context = 'endpoint URL', cause = undefined) {
+  const err = new Error(`Policy guardrail rejected ${context}: HTTP redirects are not permitted`);
+  err.code = 'ERR_REDIRECT_BLOCKED';
+  if (cause !== undefined) {
+    err.cause = cause;
+  }
+  return err;
+}
+
+/**
+ * Validates an endpoint URL via validateEndpointUrl and performs a fetch with
+ * non-overridable `redirect: 'error'`. Rejects any redirect error or 3xx response
+ * with an ERR_REDIRECT_BLOCKED error.
+ *
+ * @param {string} rawUrl
+ * @param {object} [options]
+ * @param {string[]} [options.allowedProtocols=['http:']]
+ * @param {string[]|Set<string>} [options.allowlistedHosts]
+ * @param {string} [options.allowlistEnvVar]
+ * @param {string} [options.context='endpoint URL']
+ * @param {object} [options.fetchOptions]
+ * @param {number} [options.timeoutMs]
+ * @param {Function} [options.fetchImpl]
+ * @returns {Promise<Response>}
+ */
+async function fetchValidatedEndpoint(rawUrl, options = {}) {
+  const context = options.context || 'endpoint URL';
+  const urlCheck = validateEndpointUrl(rawUrl, {
+    allowedProtocols: options.allowedProtocols,
+    allowlistedHosts: options.allowlistedHosts,
+    allowlistEnvVar: options.allowlistEnvVar,
+    context
+  });
+  if (!urlCheck.ok) {
+    const err = new Error(urlCheck.reason);
+    err.code = 'ERR_ENDPOINT_POLICY_BLOCKED';
+    throw err;
+  }
+
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const callerFetchOptions = options.fetchOptions && typeof options.fetchOptions === 'object'
+    ? { ...options.fetchOptions }
+    : {};
+  if (!callerFetchOptions.signal && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+    callerFetchOptions.signal = AbortSignal.timeout(options.timeoutMs);
+  }
+  // Enforce non-overridable redirect rejection
+  callerFetchOptions.redirect = 'error';
+
+  let res;
+  try {
+    res = await fetchImpl(urlCheck.url, callerFetchOptions);
+  } catch (err) {
+    if (isRedirectBlockedError(err)) {
+      throw createRedirectBlockedError(context, err);
+    }
+    throw err;
+  }
+
+  if (res && typeof res.status === 'number' && res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel(); } catch {}
+    throw createRedirectBlockedError(context);
+  }
+
+  return res;
+}
+
 function timingSafeTokenEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false;
   if (!provided || !expected) return false;
@@ -723,6 +812,8 @@ module.exports = {
   getSafeProfile,
   isLoopbackHostname,
   validateEndpointUrl,
+  isRedirectBlockedError,
+  fetchValidatedEndpoint,
   authorizeCloudWake,
   assertSafeConfigFile,
   SlidingWindowRateLimiter

@@ -17,6 +17,8 @@ const {
 const {
   validateAllowedCommand,
   validateSpawnArgs,
+  fetchValidatedEndpoint,
+  isRedirectBlockedError,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
   NODE_FORBIDDEN_FLAGS
@@ -751,4 +753,204 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     assert.strictEqual(spawnRes.success, false, `Expected spawnAgent("${profileName}") to fail`);
     assert.match(spawnRes.error, expectedPattern);
   }
+});
+
+test('fetchValidatedEndpoint enforces non-overridable redirect:error and blocks 301/302/307/308 without contacting target', async (t) => {
+  let targetHits = 0;
+  const targetServer = http.createServer((req, res) => {
+    req.resume();
+    targetHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+    res.end(JSON.stringify({ leaked: true }));
+  });
+  const targetPort = await listenEphemeral(targetServer);
+
+  let redirectStatus = 302;
+  const redirectServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(redirectStatus, {
+      Location: `http://127.0.0.1:${targetPort}/steal`,
+      Connection: 'close'
+    });
+    res.end();
+  });
+  const redirectPort = await listenEphemeral(redirectServer);
+
+  t.after(async () => {
+    await Promise.all([closeServer(targetServer), closeServer(redirectServer)]);
+  });
+
+  for (const status of [301, 302, 307, 308]) {
+    redirectStatus = status;
+    await assert.rejects(
+      () => fetchValidatedEndpoint(`http://127.0.0.1:${redirectPort}/probe`, {
+        allowedProtocols: ['http:'],
+        context: 'redirect test',
+        fetchOptions: { redirect: 'follow' }, // Must be ignored / overridden to 'error'
+        timeoutMs: 1000
+      }),
+      (err) => {
+        assert.strictEqual(err.code, 'ERR_REDIRECT_BLOCKED');
+        assert.strictEqual(isRedirectBlockedError(err), true);
+        assert.match(err.message, /HTTP redirects are not permitted/i);
+        return true;
+      }
+    );
+  }
+
+  // Also verify 3xx returned by a custom fetchImpl is rejected
+  await assert.rejects(
+    () => fetchValidatedEndpoint(`http://127.0.0.1:${redirectPort}/probe`, {
+      allowedProtocols: ['http:'],
+      context: 'mock 3xx test',
+      fetchImpl: async (_url, opts) => {
+        assert.strictEqual(opts.redirect, 'error');
+        return { status: 302, ok: false, body: { cancel: async () => {} } };
+      }
+    }),
+    (err) => err.code === 'ERR_REDIRECT_BLOCKED'
+  );
+
+  assert.strictEqual(targetHits, 0, 'Redirect target server must never be contacted');
+});
+
+test('isEndpointReady returns false on 301/302/307/308 redirects without contacting target', async (t) => {
+  let targetHits = 0;
+  const targetServer = http.createServer((req, res) => {
+    req.resume();
+    targetHits += 1;
+    res.writeHead(200, { 'Connection': 'close' });
+    res.end('ok');
+  });
+  const targetPort = await listenEphemeral(targetServer);
+
+  let redirectStatus = 301;
+  const redirectServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(redirectStatus, {
+      Location: `http://127.0.0.1:${targetPort}/ready`,
+      Connection: 'close'
+    });
+    res.end();
+  });
+  const redirectPort = await listenEphemeral(redirectServer);
+
+  t.after(async () => {
+    await Promise.all([closeServer(targetServer), closeServer(redirectServer)]);
+  });
+
+  for (const status of [301, 302, 307, 308]) {
+    redirectStatus = status;
+    const ready = await isEndpointReady(`http://127.0.0.1:${redirectPort}/health`, 1000);
+    assert.strictEqual(ready, false, `isEndpointReady must return false on HTTP ${status}`);
+  }
+  assert.strictEqual(targetHits, 0, 'isEndpointReady must never contact redirect target');
+});
+
+test('wakeOpenCodeAgent, wakeHermesAgent, and diagnoseMesh reject HTTP redirects without leaking payloads', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-autowake-redirect-');
+  const prevOc = process.env.OPENCODE_URL;
+  const prevHermes = process.env.HERMES_URL;
+
+  const targetRequests = [];
+  const targetServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      targetRequests.push({ method: req.method, url: req.url, body });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  const targetPort = await listenEphemeral(targetServer);
+
+  let redirectStatus = 307;
+  let redirectOnlyPost = false;
+  const redirectServer = http.createServer((req, res) => {
+    req.resume();
+    if (redirectOnlyPost && req.method === 'GET' && req.url === '/session') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+      return res.end(JSON.stringify([{ id: 'sess-redirect' }]));
+    }
+    res.writeHead(redirectStatus, {
+      Location: `http://127.0.0.1:${targetPort}${req.url}`,
+      Connection: 'close'
+    });
+    res.end();
+  });
+  const redirectPort = await listenEphemeral(redirectServer);
+
+  process.env.OPENCODE_URL = `http://127.0.0.1:${redirectPort}`;
+  process.env.HERMES_URL = `http://127.0.0.1:${redirectPort}`;
+
+  t.after(async () => {
+    if (prevOc === undefined) delete process.env.OPENCODE_URL; else process.env.OPENCODE_URL = prevOc;
+    if (prevHermes === undefined) delete process.env.HERMES_URL; else process.env.HERMES_URL = prevHermes;
+    await Promise.all([closeServer(targetServer), closeServer(redirectServer)]);
+  });
+
+  for (const status of [307, 308]) {
+    redirectStatus = status;
+
+    // 1. OpenCode GET /session redirect
+    redirectOnlyPost = false;
+    const ocGetRes = await new Promise((resolve) => wakeOpenCodeAgent('opencode', 'SENSITIVE_OC_GET', resolve));
+    assert.strictEqual(ocGetRes.delivered, false);
+    assert.match(ocGetRes.reason, /redirects are not permitted/i);
+
+    // 2. OpenCode POST /session/<id>/prompt_async redirect
+    redirectOnlyPost = true;
+    const ocPostRes = await new Promise((resolve) => wakeOpenCodeAgent('opencode', 'SENSITIVE_OC_POST', resolve));
+    assert.strictEqual(ocPostRes.delivered, false);
+    assert.match(ocPostRes.reason, /redirects are not permitted/i);
+
+    // 3. Hermes POST /v1/chat/completions redirect
+    redirectOnlyPost = false;
+    const hermesRes = await new Promise((resolve) => wakeHermesAgent('hermes', 'SENSITIVE_HERMES_POST', resolve));
+    assert.strictEqual(hermesRes.delivered, false);
+    assert.match(hermesRes.reason, /redirects are not permitted/i);
+  }
+
+  // 4. diagnoseMesh against redirecting OpenCode, Hermes, and daemon endpoints
+  redirectStatus = 302;
+  redirectOnlyPost = false;
+  const diag = await diagnoseMesh({ port: redirectPort });
+  assert.strictEqual(diag.services.opencodeApi.status, 'OFFLINE');
+  assert.match(diag.services.opencodeApi.reason, /redirects are not permitted/i);
+  assert.strictEqual(diag.services.hermesGateway.status, 'OFFLINE');
+  assert.match(diag.services.hermesGateway.reason, /redirects are not permitted/i);
+  assert.strictEqual(diag.services.intercomDaemon.status, 'OFFLINE');
+  assert.strictEqual(diag.services.intercomDaemon.port, redirectPort);
+  assert.match(diag.services.intercomDaemon.reason, /redirects are not permitted/i);
+
+  assert.strictEqual(targetRequests.length, 0, 'Redirect target must never receive any request or payload');
+});
+
+test('wakeCloudAgent passes redirect:error to fetch when DEVIN_API_KEY is set', async (t) => {
+  const prevAllow = process.env.INTERCOM_ALLOW_CLOUD_WAKE;
+  const prevKey = process.env.DEVIN_API_KEY;
+  const originalFetch = global.fetch;
+
+  const capturedCalls = [];
+  global.fetch = async (url, opts) => {
+    capturedCalls.push({ url, opts });
+    return { ok: true, status: 200, body: { cancel: async () => {} } };
+  };
+
+  t.after(() => {
+    global.fetch = originalFetch;
+    resetCloudWakeRateLimit();
+    if (prevAllow === undefined) delete process.env.INTERCOM_ALLOW_CLOUD_WAKE; else process.env.INTERCOM_ALLOW_CLOUD_WAKE = prevAllow;
+    if (prevKey === undefined) delete process.env.DEVIN_API_KEY; else process.env.DEVIN_API_KEY = prevKey;
+  });
+
+  resetCloudWakeRateLimit();
+  process.env.INTERCOM_ALLOW_CLOUD_WAKE = '1';
+  process.env.DEVIN_API_KEY = 'test-devin-key-redirect-check';
+
+  const res = wakeCloudAgent('devin', 'cloud redirect check');
+  assert.strictEqual(res.delivered, true);
+  assert.strictEqual(capturedCalls.length, 1);
+  assert.strictEqual(capturedCalls[0].url, 'https://api.devin.ai/v1/sessions');
+  assert.strictEqual(capturedCalls[0].opts.redirect, 'error');
 });
