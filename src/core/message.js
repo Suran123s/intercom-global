@@ -130,14 +130,22 @@ class MessageEnvelope {
     if (data.parentId) this.parentId = String(data.parentId);
     if (data.metadata) this.metadata = { ...data.metadata };
 
+    let explicitExpiresAt;
+    if (Number.isInteger(data.expiresAt) && data.expiresAt >= 0) {
+      explicitExpiresAt = data.expiresAt;
+    } else if (typeof data.expiresAt === 'string' && data.expiresAt.trim()) {
+      const parsedExp = Date.parse(data.expiresAt);
+      if (Number.isFinite(parsedExp)) {
+        explicitExpiresAt = parsedExp;
+      }
+    }
+
     const ttlVal = Number.isInteger(data.ttl) ? data.ttl : (Number.isInteger(data.ttlMs) ? data.ttlMs : undefined);
     if (ttlVal !== undefined) {
       this.ttl = ttlVal;
-      this.expiresAt = (this.epochMs || Date.now()) + ttlVal;
-    } else if (Number.isInteger(data.expiresAt)) {
-      this.expiresAt = data.expiresAt;
-    } else if (data.expiresAt) {
-      this.expiresAt = Date.parse(data.expiresAt) || undefined;
+      this.expiresAt = explicitExpiresAt !== undefined ? explicitExpiresAt : ((this.epochMs || Date.now()) + ttlVal);
+    } else if (explicitExpiresAt !== undefined) {
+      this.expiresAt = explicitExpiresAt;
     }
   }
 

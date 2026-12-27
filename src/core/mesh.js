@@ -1277,21 +1277,80 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
   return limit !== null ? merged.slice(0, limit) : merged;
 }
 
+const TERMINAL_ENVELOPE_STATUSES = new Set(['COMPLETED', 'ACKNOWLEDGED', 'FAILED', 'DLQ_FAILED']);
+
 /**
- * Checks if a message envelope is expired based on ttl or expiresAt
+ * Checks if a message envelope has a terminal status that should be archived
+ * rather than dead-lettered upon TTL expiration.
+ * @param {object} msg
+ * @returns {boolean}
+ */
+function isTerminalEnvelopeStatus(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (typeof msg.status !== 'string') return false;
+  return TERMINAL_ENVELOPE_STATUSES.has(msg.status.trim().toUpperCase());
+}
+
+/**
+ * Stamps an expired terminal envelope for archival while preserving status,
+ * statusUpdatedAt, result, and read: true.
+ * @param {object} msg
+ * @param {string} [nowIso]
+ * @returns {object}
+ */
+function buildArchivedTerminalEnvelope(msg, nowIso = new Date().toISOString()) {
+  const normalizedStatus = typeof msg.status === 'string'
+    ? msg.status.trim().toUpperCase()
+    : 'ACKNOWLEDGED';
+  const stamped = {
+    ...msg,
+    read: true,
+    status: normalizedStatus,
+    statusUpdatedAt: msg.statusUpdatedAt || nowIso
+  };
+  if (msg.result !== undefined) {
+    stamped.result = msg.result;
+  }
+  if (stamped.metadata && typeof stamped.metadata === 'object' && !Array.isArray(stamped.metadata)) {
+    stamped.metadata = { ...stamped.metadata, read: true };
+  }
+  return stamped;
+}
+
+/**
+ * Checks if a message envelope is expired based on ttl/ttlMs or expiresAt
  * @param {object} msg 
  * @param {number} [now=Date.now()] 
  * @returns {boolean}
  */
 function isEnvelopeExpired(msg, now = Date.now()) {
-  if (!msg) return false;
+  if (!msg || typeof msg !== 'object') return false;
   if (typeof msg.isExpired === 'function') return msg.isExpired(now);
-  if (typeof msg.ttl === 'number' && msg.epochMs) {
-    if (now > msg.epochMs + msg.ttl) return true;
+
+  const ttlVal = (typeof msg.ttl === 'number' && Number.isFinite(msg.ttl) && msg.ttl >= 0)
+    ? msg.ttl
+    : ((typeof msg.ttlMs === 'number' && Number.isFinite(msg.ttlMs) && msg.ttlMs >= 0) ? msg.ttlMs : null);
+
+  if (ttlVal !== null) {
+    let createdMs = null;
+    if (typeof msg.epochMs === 'number' && Number.isFinite(msg.epochMs) && msg.epochMs > 0) {
+      createdMs = msg.epochMs;
+    } else if (typeof msg.timestamp === 'string' && msg.timestamp.trim()) {
+      const parsedTs = Date.parse(msg.timestamp);
+      if (Number.isFinite(parsedTs)) {
+        createdMs = parsedTs;
+      }
+    }
+    if (createdMs !== null && now > createdMs + ttlVal) {
+      return true;
+    }
   }
-  if (msg.expiresAt) {
-    const expMs = typeof msg.expiresAt === 'number' ? msg.expiresAt : Date.parse(msg.expiresAt);
-    if (expMs && now > expMs) return true;
+
+  if (msg.expiresAt !== undefined && msg.expiresAt !== null) {
+    const expMs = typeof msg.expiresAt === 'number'
+      ? msg.expiresAt
+      : (typeof msg.expiresAt === 'string' ? Date.parse(msg.expiresAt) : NaN);
+    if (Number.isFinite(expMs) && now > expMs) return true;
   }
   return false;
 }
@@ -1345,55 +1404,124 @@ function buildExpiredDlqRecord(msg) {
 }
 
 /**
- * Prunes expired messages from an inbox directory and optionally forwards them to DLQ
+ * Prunes expired messages from an inbox directory.
+ * Expired terminal envelopes (COMPLETED, ACKNOWLEDGED, FAILED, DLQ_FAILED) are archived
+ * to archive/<YYYY-MM-DD>/<agent>/ without writing to DLQ.
+ * Non-terminal expired envelopes are optionally forwarded to DLQ with EXPIRED_TTL.
+ * Acquires the per-mailbox sync lock when pruning a discrete inbox directory.
  * @param {string} inboxDir 
  * @param {string} [dlqDir=null] 
- * @returns {{ active: object[], pruned: object[] }}
+ * @returns {{ active: object[], pruned: object[], archived: object[] }}
  */
 function pruneExpiredInbox(inboxDir, dlqDir = null) {
-  if (!fs.existsSync(inboxDir)) return { active: [], pruned: [] };
+  if (!fs.existsSync(inboxDir)) return { active: [], pruned: [], archived: [] };
 
-  const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir))
-    .filter((f) => f.endsWith('.json') && !f.startsWith('.tmp'));
-  const now = Date.now();
-  const active = [];
-  const pruned = [];
-  let changed = false;
-
-  for (const f of files) {
-    const filePath = path.join(inboxDir, f);
+  const resolvedInboxDir = path.resolve(inboxDir);
+  const parentDir = path.dirname(resolvedInboxDir);
+  const isDiscreteInbox = path.basename(parentDir) === 'inbox';
+  const inferredMeshDir = isDiscreteInbox
+    ? path.dirname(parentDir)
+    : (dlqDir ? path.dirname(path.resolve(dlqDir)) : getMeshDir());
+  let mailboxLockName = null;
+  if (isDiscreteInbox) {
     try {
-      const msg = JSON.parse(retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8')));
-      if (isEnvelopeExpired(msg, now)) {
-        let prunedRecord = msg;
-        if (dlqDir) {
-          const { entryId, record } = buildExpiredDlqRecord(msg);
-          const lockMeshDir = path.dirname(dlqDir);
-          withLockSync('dlq_storage', () => {
-            if (!fs.existsSync(dlqDir)) safeMkdirSync(dlqDir, { recursive: true, mode: DIR_MODE });
-            const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
-            atomicWriteFileSync(targetFile, JSON.stringify(record, null, 2), { baseDir: dlqDir });
-            metrics.recordDlqEnqueue('EXPIRED_TTL');
-          }, { meshDir: lockMeshDir, ttlMs: 5000, timeoutMs: 2000 });
-          prunedRecord = record;
+      mailboxLockName = validateAgentName(path.basename(resolvedInboxDir));
+    } catch {
+      mailboxLockName = null;
+    }
+  }
+
+  const runPrunePass = () => {
+    if (!fs.existsSync(inboxDir)) return { active: [], pruned: [], archived: [] };
+
+    const files = retryNtfsOperationSync(() => fs.readdirSync(inboxDir))
+      .filter((f) => f.endsWith('.json') && !f.startsWith('.tmp'));
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const today = nowIso.slice(0, 10);
+    const active = [];
+    const pruned = [];
+    const archived = [];
+    let changed = false;
+
+    for (const f of files) {
+      const filePath = path.join(inboxDir, f);
+      try {
+        const msg = JSON.parse(retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8')));
+        if (isEnvelopeExpired(msg, now)) {
+          if (isTerminalEnvelopeStatus(msg)) {
+            let cleanAgent = mailboxLockName;
+            if (!cleanAgent) {
+              const rawRecipient = (msg && (msg.to || msg.recipient)) ? String(msg.to || msg.recipient) : 'unknown';
+              try {
+                cleanAgent = validateAgentName(rawRecipient);
+              } catch {
+                cleanAgent = 'unknown';
+              }
+            }
+            const archiveAgentDir = path.join(inferredMeshDir, 'archive', today, cleanAgent);
+            assertNoSymlinkPathSync(archiveAgentDir, inferredMeshDir);
+            safeMkdirSync(archiveAgentDir, { recursive: true, mode: DIR_MODE, baseDir: inferredMeshDir });
+            const destPath = resolveSafePath(archiveAgentDir, path.basename(filePath));
+            assertNoSymlinkPathSync(destPath, inferredMeshDir);
+            const stamped = buildArchivedTerminalEnvelope(msg, nowIso);
+            atomicWriteFileSync(destPath, JSON.stringify(stamped, null, 2), {
+              baseDir: inferredMeshDir,
+              mode: FILE_MODE
+            });
+            try {
+              retryNtfsOperationSync(() => fs.unlinkSync(filePath));
+              fileEnvelopeCache.delete(filePath);
+              changed = true;
+            } catch (unlinkErr) {
+              if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+            }
+            archived.push(stamped);
+            pruned.push(stamped);
+            continue;
+          }
+
+          let prunedRecord = msg;
+          if (dlqDir) {
+            const { entryId, record } = buildExpiredDlqRecord(msg);
+            const lockMeshDir = path.dirname(dlqDir);
+            withLockSync('dlq_storage', () => {
+              if (!fs.existsSync(dlqDir)) safeMkdirSync(dlqDir, { recursive: true, mode: DIR_MODE });
+              const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
+              atomicWriteFileSync(targetFile, JSON.stringify(record, null, 2), { baseDir: dlqDir });
+              metrics.recordDlqEnqueue('EXPIRED_TTL');
+            }, { meshDir: lockMeshDir, ttlMs: 5000, timeoutMs: 2000 });
+            prunedRecord = record;
+          }
+          try {
+            retryNtfsOperationSync(() => fs.unlinkSync(filePath));
+            fileEnvelopeCache.delete(filePath);
+            changed = true;
+          } catch {}
+          pruned.push(prunedRecord);
+        } else {
+          active.push(msg);
         }
-        try {
-          retryNtfsOperationSync(() => fs.unlinkSync(filePath));
-          fileEnvelopeCache.delete(filePath);
-          changed = true;
-        } catch {}
-        pruned.push(prunedRecord);
-      } else {
-        active.push(msg);
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
       }
-    } catch {}
-  }
+    }
 
-  if (changed) {
-    invalidateInboxCache(inboxDir);
-  }
+    if (changed) {
+      invalidateInboxCache(inboxDir);
+    }
 
-  return { active, pruned };
+    return { active, pruned, archived };
+  };
+
+  if (mailboxLockName) {
+    return withLockSync(mailboxLockName, runPrunePass, {
+      meshDir: inferredMeshDir,
+      ttlMs: 5000,
+      timeoutMs: 2000
+    });
+  }
+  return runPrunePass();
 }
 
 const DEFAULT_CHANNEL_MAX_MESSAGES = 1000;
@@ -1777,6 +1905,7 @@ async function compactMailboxes(options = {}) {
     prunedEmptyMailboxes: [],
     prunedTempFiles: 0,
     prunedExpired: 0,
+    archivedExpired: 0,
     compactedChannels: 0,
     trimmedChannelMessages: 0,
     prunedArchiveDirs: 0,
@@ -1844,6 +1973,7 @@ async function compactMailboxes(options = {}) {
       let activeMessagesCount = 0;
       let prunedTempInMailbox = 0;
       let prunedExpiredInMailbox = 0;
+      let archivedExpiredInMailbox = 0;
       const messageCandidates = [];
 
       for (const f of files) {
@@ -1905,68 +2035,177 @@ async function compactMailboxes(options = {}) {
 
         if (expiredCandidates.length > 0) {
           if (dryRun) {
-            prunedExpiredInMailbox += expiredCandidates.length;
-            report.prunedExpired += expiredCandidates.length;
+            for (const { msg } of expiredCandidates) {
+              if (isTerminalEnvelopeStatus(msg)) {
+                archivedExpiredInMailbox++;
+                report.archivedExpired++;
+              } else {
+                prunedExpiredInMailbox++;
+                report.prunedExpired++;
+              }
+            }
           } else {
             const isAntigravityMailbox = entryName.toLowerCase() === 'antigravity';
             const expireBatchRun = async () => {
-              await assertNoSymlinkPath(dlqDir, meshDir);
               let committedCount = 0;
               const committedAntigravity = [];
-              for (let i = 0; i < expiredCandidates.length; i += dlqCompactBatchSize) {
-                const batch = expiredCandidates.slice(i, i + dlqCompactBatchSize);
-                try {
-                  await withLock('dlq_storage', async () => {
-                    await assertNoSymlinkPath(dlqDir, meshDir);
-                    await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-                    for (const { fullFilePath, msg } of batch) {
-                      try {
-                        await assertNoSymlinkPath(fullFilePath, meshDir);
-                        try {
-                          await fs.promises.access(fullFilePath);
-                        } catch (accessErr) {
-                          if (accessErr && accessErr.code === 'ENOENT') {
-                            committedCount++;
-                            continue;
-                          }
-                          throw accessErr;
-                        }
-                        const { entryId, record } = buildExpiredDlqRecord(msg);
-                        const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
-                        await atomicWriteFile(targetFile, JSON.stringify(record, null, 2), { baseDir: meshDir });
-                        metrics.recordDlqEnqueue('EXPIRED_TTL');
-                        await assertNoSymlinkPath(fullFilePath, meshDir);
-                        await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
-                        invalidateInboxCache(fullDir, fullFilePath);
-                        prunedExpiredInMailbox++;
-                        report.prunedExpired++;
+
+              const runUnderMailboxLock = async () => {
+                const terminalExpired = [];
+                const nonTerminalExpired = [];
+
+                // Re-read each candidate under the per-mailbox lock to avoid races with concurrent status updates/acks
+                for (const { fullFilePath } of expiredCandidates) {
+                  try {
+                    await assertNoSymlinkPath(fullFilePath, meshDir);
+                    let raw;
+                    try {
+                      raw = await retryNtfsOperation(() => safeReadFile(fullFilePath, 'utf8', { baseDir: meshDir }));
+                    } catch (readErr) {
+                      if (readErr instanceof SecurityError) throw readErr;
+                      if (readErr && readErr.code === 'ENOENT') {
                         committedCount++;
-                        if (isAntigravityMailbox) {
-                          const fileName = path.basename(fullFilePath);
-                          const fileMsgId = extractEnvelopeIdFromFilename(fileName);
-                          const payloadMsgId = (msg && msg.id !== undefined && msg.id !== null)
-                            ? String(msg.id).trim()
-                            : null;
-                          committedAntigravity.push({
-                            fileName,
-                            targetId: payloadMsgId || fileMsgId,
-                            fileMsgId
-                          });
-                        }
-                      } catch (err) {
-                        if (err instanceof SecurityError) throw err;
-                        // Leave inbox file intact if DLQ write or unlink fails
-                        console.error(`[compactMailboxes] Failed moving expired envelope ${fullFilePath} to DLQ: ${err.message}`);
+                        continue;
                       }
+                      continue;
                     }
-                  }, { ttlMs: 5000, timeoutMs: 2000, meshDir });
-                } catch (err) {
-                  if (err instanceof LockTimeoutError) {
-                    pushSkippedLocked(report, 'dlq');
-                    break;
+                    const freshMsg = JSON.parse(raw);
+                    if (!isEnvelopeExpired(freshMsg, now)) {
+                      continue;
+                    }
+                    if (isTerminalEnvelopeStatus(freshMsg)) {
+                      terminalExpired.push({ fullFilePath, msg: freshMsg });
+                    } else {
+                      nonTerminalExpired.push({ fullFilePath, msg: freshMsg });
+                    }
+                  } catch (err) {
+                    if (err instanceof SecurityError) throw err;
                   }
-                  throw err;
                 }
+
+                // 1. Archive expired terminal envelopes to archive/<YYYY-MM-DD>/<agent>/ without touching DLQ
+                if (terminalExpired.length > 0) {
+                  const nowIso = new Date(now).toISOString();
+                  const today = nowIso.slice(0, 10);
+                  const archiveAgentDir = path.join(archiveDir, today, entryName);
+                  await assertNoSymlinkPath(archiveAgentDir, meshDir);
+                  await safeMkdir(archiveAgentDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+
+                  for (const { fullFilePath, msg } of terminalExpired) {
+                    try {
+                      await assertNoSymlinkPath(fullFilePath, meshDir);
+                      const fileName = path.basename(fullFilePath);
+                      const destPath = resolveSafePath(archiveAgentDir, fileName);
+                      await assertNoSymlinkPath(destPath, meshDir);
+                      const stampedEnvelope = buildArchivedTerminalEnvelope(msg, nowIso);
+                      await atomicWriteFile(destPath, JSON.stringify(stampedEnvelope, null, 2), {
+                        baseDir: meshDir,
+                        mode: FILE_MODE
+                      });
+                      await assertNoSymlinkPath(fullFilePath, meshDir);
+                      await retryNtfsOperation(async () => {
+                        try {
+                          await fs.promises.unlink(fullFilePath);
+                        } catch (unlinkErr) {
+                          if (unlinkErr && unlinkErr.code === 'ENOENT') return;
+                          throw unlinkErr;
+                        }
+                      });
+                      invalidateInboxCache(fullDir, fullFilePath);
+                      archivedExpiredInMailbox++;
+                      report.archivedExpired++;
+                      committedCount++;
+                      if (isAntigravityMailbox) {
+                        const fileMsgId = extractEnvelopeIdFromFilename(fileName);
+                        const payloadMsgId = (msg && msg.id !== undefined && msg.id !== null)
+                          ? String(msg.id).trim()
+                          : null;
+                        committedAntigravity.push({
+                          fileName,
+                          targetId: payloadMsgId || fileMsgId,
+                          fileMsgId
+                        });
+                      }
+                    } catch (err) {
+                      if (err instanceof SecurityError) throw err;
+                      console.error(`[compactMailboxes] Failed archiving expired terminal envelope ${fullFilePath}: ${err.message}`);
+                    }
+                  }
+                }
+
+                // 2. Dead-letter only non-terminal expired envelopes (lock order: mailbox -> dlq_storage)
+                if (nonTerminalExpired.length > 0) {
+                  await assertNoSymlinkPath(dlqDir, meshDir);
+                  for (let i = 0; i < nonTerminalExpired.length; i += dlqCompactBatchSize) {
+                    const batch = nonTerminalExpired.slice(i, i + dlqCompactBatchSize);
+                    try {
+                      await withLock('dlq_storage', async () => {
+                        await assertNoSymlinkPath(dlqDir, meshDir);
+                        await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+                        for (const { fullFilePath, msg } of batch) {
+                          try {
+                            await assertNoSymlinkPath(fullFilePath, meshDir);
+                            try {
+                              await fs.promises.access(fullFilePath);
+                            } catch (accessErr) {
+                              if (accessErr && accessErr.code === 'ENOENT') {
+                                committedCount++;
+                                continue;
+                              }
+                              throw accessErr;
+                            }
+                            const { entryId, record } = buildExpiredDlqRecord(msg);
+                            const targetFile = resolveSafePath(dlqDir, `${entryId}.json`);
+                            await atomicWriteFile(targetFile, JSON.stringify(record, null, 2), { baseDir: meshDir });
+                            metrics.recordDlqEnqueue('EXPIRED_TTL');
+                            await assertNoSymlinkPath(fullFilePath, meshDir);
+                            await retryNtfsOperation(() => fs.promises.unlink(fullFilePath));
+                            invalidateInboxCache(fullDir, fullFilePath);
+                            prunedExpiredInMailbox++;
+                            report.prunedExpired++;
+                            committedCount++;
+                            if (isAntigravityMailbox) {
+                              const fileName = path.basename(fullFilePath);
+                              const fileMsgId = extractEnvelopeIdFromFilename(fileName);
+                              const payloadMsgId = (msg && msg.id !== undefined && msg.id !== null)
+                                ? String(msg.id).trim()
+                                : null;
+                              committedAntigravity.push({
+                                fileName,
+                                targetId: payloadMsgId || fileMsgId,
+                                fileMsgId
+                              });
+                            }
+                          } catch (err) {
+                            if (err instanceof SecurityError) throw err;
+                            // Leave inbox file intact if DLQ write or unlink fails
+                            console.error(`[compactMailboxes] Failed moving expired envelope ${fullFilePath} to DLQ: ${err.message}`);
+                          }
+                        }
+                      }, { ttlMs: 5000, timeoutMs: 2000, meshDir });
+                    } catch (err) {
+                      if (err instanceof LockTimeoutError) {
+                        pushSkippedLocked(report, 'dlq');
+                        break;
+                      }
+                      throw err;
+                    }
+                  }
+                }
+              };
+
+              try {
+                await withLock(entryName, runUnderMailboxLock, {
+                  ttlMs: 5000,
+                  timeoutMs: 2000,
+                  meshDir
+                });
+              } catch (err) {
+                if (err instanceof LockTimeoutError) {
+                  pushSkippedLocked(report, entryName);
+                  return committedCount;
+                }
+                throw err;
               }
 
               if (isAntigravityMailbox && committedAntigravity.length > 0) {
@@ -2028,7 +2267,7 @@ async function compactMailboxes(options = {}) {
       // Prune empty mailbox directories if 0 active messages remain
       if (pruneEmpty && activeMessagesCount === 0) {
         const isEmptyNow = dryRun
-          ? (files.length - prunedTempInMailbox - prunedExpiredInMailbox === 0)
+          ? (files.length - prunedTempInMailbox - prunedExpiredInMailbox - archivedExpiredInMailbox === 0)
           : true;
         if (isEmptyNow) {
           if (!dryRun) {
@@ -6783,6 +7022,8 @@ module.exports = {
   pruneExpiredInbox,
   isEnvelopeExpired,
   isEnvelopeRead,
+  isTerminalEnvelopeStatus,
+  TERMINAL_ENVELOPE_STATUSES,
   get SubscriptionFilter() {
     return require('./fast-queue').SubscriptionFilter;
   },
