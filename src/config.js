@@ -1,7 +1,7 @@
 // src/config.js - Central Configuration & Environment Resolver
 const path = require('path');
 const os = require('os');
-const fs = require('fs');
+const { isLoopbackHostname, readSafeJsonConfigSync } = require('./core/policy');
 
 const USER_HOME = os.homedir();
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -62,24 +62,30 @@ function getAgentDirPath() {
   return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
 }
 
-function getBrokerConnectTarget() {
+function getBrokerConnectTarget(options = {}) {
   const agentDir = getAgentDirPath();
   const intercomDir = path.join(agentDir, 'intercom');
+  const platform = (options && options.platform) || process.platform;
 
   // Check if TCP mode is configured or port file exists
-  const isTcp = (process.platform === 'win32' && (process.env.PI_INTERCOM_TRANSPORT === 'tcp' || process.env.PI_INTERCOM_TCP === '1' || process.env.PI_INTERCOM_TCP === 'true'));
+  const isTcp = (platform === 'win32' && (process.env.PI_INTERCOM_TRANSPORT === 'tcp' || process.env.PI_INTERCOM_TCP === '1' || process.env.PI_INTERCOM_TCP === 'true'));
   const portFile = path.join(intercomDir, 'broker.port.json');
 
-  if (isTcp && fs.existsSync(portFile)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(portFile, 'utf8'));
-      if (parsed && parsed.host && parsed.port) {
-        return { host: parsed.host, port: parsed.port };
+  if (isTcp) {
+    const loaded = readSafeJsonConfigSync(portFile, { baseDir: agentDir });
+    if (loaded.ok && loaded.data && typeof loaded.data === 'object' && !Array.isArray(loaded.data)) {
+      const host = typeof loaded.data.host === 'string' ? loaded.data.host.trim() : '';
+      const port = loaded.data.port;
+      if (isLoopbackHostname(host) && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return { host, port };
       }
-    } catch {}
+      console.warn(`[Config] Ignoring invalid broker.port.json endpoint: host="${host}" port=${String(port)}`);
+    } else if (!loaded.ok && loaded.code !== 'ENOENT') {
+      console.warn(`[Config] Ignoring unsafe broker.port.json: ${loaded.reason}`);
+    }
   }
 
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(agentDir)}`;
   }
 

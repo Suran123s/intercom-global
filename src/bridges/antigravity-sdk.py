@@ -145,12 +145,23 @@ def _assert_contained_non_symlink(target: Path, base_dir: Path, label: str = "pa
         pass
 
 
-def _safe_read_text(file_path: Path, base_dir: Path) -> str:
+def _safe_read_text(file_path: Path, base_dir: Path, *, strict_config: bool = False) -> str:
     """Verify containment and read UTF-8 text file using O_NOFOLLOW on POSIX."""
     _assert_contained_non_symlink(file_path, base_dir, "file")
+    try:
+        pre_st = os.lstat(file_path)
+    except FileNotFoundError:
+        raise
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise SecurityError(f"Symlink rejected at file: {file_path}")
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise SecurityError(f"Non-regular file rejected: {file_path}")
+
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if sys.platform != "win32" and hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
         fd = os.open(str(file_path), flags)
     except OSError as err:
@@ -158,6 +169,20 @@ def _safe_read_text(file_path: Path, base_dir: Path) -> str:
             raise SecurityError(f"Symlink rejected at file: {file_path}") from err
         raise
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityError(f"Non-regular file rejected: {file_path}")
+        if strict_config and sys.platform != "win32":
+            expected_uid = os.geteuid() if hasattr(os, "geteuid") else None
+            if expected_uid is not None and st.st_uid != expected_uid:
+                raise SecurityError(
+                    f"Foreign-owned config file rejected ({st.st_uid} != {expected_uid}): {file_path}"
+                )
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o002) != 0:
+                raise SecurityError(f"World-writable config file rejected (mode {oct(mode)}): {file_path}")
+            if (mode & 0o020) != 0:
+                raise SecurityError(f"Group-writable config file rejected (mode {oct(mode)}): {file_path}")
         f = os.fdopen(fd, "r", encoding="utf-8")
     except Exception:
         os.close(fd)
@@ -588,9 +613,26 @@ def with_lock(
         release_lock(lock_handle)
 
 
-def _safe_read_json(file_path: Path, base_dir: Path):
+def _is_loopback_hostname(hostname) -> bool:
+    """Check whether a hostname resolves syntactically to a loopback interface."""
+    if not isinstance(hostname, str):
+        return False
+    host = hostname.strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        return False
+    if host in ("localhost", "::1", "127.0.0.1"):
+        return True
+    match = re.match(r"^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", host)
+    if match:
+        return all(0 <= int(part) <= 255 for part in match.groups())
+    return False
+
+
+def _safe_read_json(file_path: Path, base_dir: Path, *, strict_config: bool = False):
     """Verify containment and read JSON file using O_NOFOLLOW on POSIX."""
-    return json.loads(_safe_read_text(file_path, base_dir))
+    return json.loads(_safe_read_text(file_path, base_dir, strict_config=strict_config))
 
 # Ensure UTF-8 stdout on Windows
 if sys.platform == "win32":
@@ -618,16 +660,23 @@ def get_agent_dir_path() -> Path:
 
 def get_broker_port(default_port=None):
     """Resolve the Pi Intercom broker port dynamically from broker.port.json or PORT env."""
-    port_file = get_agent_dir_path() / "intercom" / "broker.port.json"
-    if port_file.exists():
-        try:
-            with open(port_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+    agent_dir = get_agent_dir_path()
+    port_file = agent_dir / "intercom" / "broker.port.json"
+    try:
+        data = _safe_read_json(port_file, agent_dir, strict_config=True)
+        if isinstance(data, dict):
+            if "host" in data and not _is_loopback_hostname(data.get("host")):
+                raise SecurityError(f"Non-loopback broker host rejected: {data.get('host')!r}")
             port_val = data.get("port")
-            if isinstance(port_val, int) and 1 <= port_val <= 65535:
+            if isinstance(port_val, int) and not isinstance(port_val, bool) and 1 <= port_val <= 65535:
                 return port_val
-        except Exception:
-            pass
+    except FileNotFoundError:
+        pass
+    except (SecurityError, ValueError, OSError) as err:
+        print(
+            f"[intercom] Warning: ignoring unsafe or invalid broker.port.json ({port_file}): {err}",
+            file=sys.stderr,
+        )
 
     for env_key in ("PI_INTERCOM_PORT", "INTERCOM_PORT", "PORT"):
         raw = os.environ.get(env_key, "").strip()

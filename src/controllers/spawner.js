@@ -1,6 +1,5 @@
 // src/controllers/spawner.js - On-Demand Dynamic Agent Process Auto-Spawner
 const cp = require('child_process');
-const fs = require('fs');
 const path = require('path');
 const { tryAutoSpawnPiBroker } = require('../bridges/pi-intercom');
 const { getMeshDir } = require('../config');
@@ -13,13 +12,9 @@ const {
   getSafeProfile,
   validateEndpointUrl,
   fetchValidatedEndpoint,
-  assertSafeConfigFile
+  readSafeJsonConfigSync
 } = require('../core/policy');
 const { metrics, logStructuredError } = require('../core/metrics');
-
-function getConfigFile() {
-  return path.join(path.dirname(getMeshDir()), 'agents.config.json');
-}
 
 const DEFAULT_PROFILES = {
   opencode: {
@@ -46,40 +41,31 @@ const DEFAULT_PROFILES = {
 
 function getProfiles() {
   let custom = {};
-  const configFile = getConfigFile();
-  const safeCheck = assertSafeConfigFile(configFile);
-  if (!safeCheck.ok) {
-    if (safeCheck.code !== 'ENOENT') {
-      console.warn(`[Spawner] Ignoring unsafe agents.config.json: ${safeCheck.reason}`);
-      metrics.recordControllerConfigError('agents_config', 'unsafe_file');
+  const baseDir = path.dirname(getMeshDir());
+  const configFile = path.join(baseDir, 'agents.config.json');
+  const loaded = readSafeJsonConfigSync(configFile, { baseDir });
+  if (!loaded.ok) {
+    if (loaded.code !== 'ENOENT') {
+      const isParseError = loaded.code === 'JSON_PARSE_ERROR';
+      console.warn(`[Spawner] Ignoring ${isParseError ? 'malformed' : 'unsafe'} agents.config.json: ${loaded.reason}`);
+      metrics.recordControllerConfigError('agents_config', isParseError ? 'parse_error' : 'unsafe_file');
       logStructuredError({
-        event: 'config_unsafe',
+        event: isParseError ? 'config_parse_error' : 'config_unsafe',
         subsystem: 'spawner',
-        errorCode: safeCheck.code,
-        message: `Ignoring unsafe agents.config.json: ${safeCheck.reason}`
+        errorCode: loaded.code,
+        message: `Ignoring ${isParseError ? 'malformed' : 'unsafe'} agents.config.json: ${loaded.reason}`
       });
     }
     return createSafeProfileMap(DEFAULT_PROFILES, custom);
   }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      custom = parsed;
-    } else {
-      metrics.recordControllerConfigError('agents_config', 'invalid_schema');
-      logStructuredError({
-        event: 'config_invalid_schema',
-        subsystem: 'spawner',
-        message: 'agents.config.json must contain a top-level JSON object'
-      });
-    }
-  } catch (err) {
-    metrics.recordControllerConfigError('agents_config', 'parse_error');
+  if (loaded.data && typeof loaded.data === 'object' && !Array.isArray(loaded.data)) {
+    custom = loaded.data;
+  } else {
+    metrics.recordControllerConfigError('agents_config', 'invalid_schema');
     logStructuredError({
-      event: 'config_parse_error',
+      event: 'config_invalid_schema',
       subsystem: 'spawner',
-      err,
-      message: `Failed to parse agents.config.json: ${err && err.message ? err.message : 'invalid JSON'}`
+      message: 'agents.config.json must contain a top-level JSON object'
     });
   }
   return createSafeProfileMap(DEFAULT_PROFILES, custom);

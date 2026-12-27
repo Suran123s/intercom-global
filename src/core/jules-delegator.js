@@ -7,6 +7,7 @@ const julesBridge = require('../bridges/jules-bridge');
 const { getMeshDir } = require('../config');
 const { withLock, withLockSync } = require('./mesh');
 const { safeAtomicWriteFileSync, safeReadFileSync, safeMkdirSync } = require('./safe-fs');
+const { readSafeJsonConfigSync } = require('./policy');
 
 class FileBoundaryExceededError extends Error {
   constructor(message, fileCount, files) {
@@ -57,12 +58,17 @@ function parsePositiveInt(val, fallback) {
 
 function getJulesLimits() {
   let fileConfig = {};
-  try {
-    const cfgPath = path.join(path.dirname(getMeshDir()), 'jules.config.json');
-    if (fs.existsSync(cfgPath)) {
-      fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
+  const baseDir = path.dirname(getMeshDir());
+  const cfgPath = path.join(baseDir, 'jules.config.json');
+  const loaded = readSafeJsonConfigSync(cfgPath, { baseDir });
+  if (!loaded.ok) {
+    if (loaded.code !== 'ENOENT') {
+      const label = loaded.code === 'JSON_PARSE_ERROR' ? 'malformed' : 'unsafe';
+      console.warn(`[JulesDelegator] Ignoring ${label} jules.config.json: ${loaded.reason}`);
     }
-  } catch {}
+  } else if (loaded.data && typeof loaded.data === 'object' && !Array.isArray(loaded.data)) {
+    fileConfig = loaded.data;
+  }
 
   return {
     MAX_FILES: parsePositiveInt(process.env.JULES_MAX_FILES, fileConfig.MAX_FILES ?? JULES_LIMITS.MAX_FILES),
