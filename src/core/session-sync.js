@@ -8,6 +8,9 @@ const {
   withLockSync,
   atomicWriteFileSync,
   safeMkdirSync,
+  safeLstat,
+  safeReaddir,
+  safeReadFile,
   safeReadFileSync,
   DIR_MODE,
   SecurityError
@@ -112,8 +115,12 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
   const report = { synced: 0, updated: 0, activeSessions: [] };
 
   try {
-    await fs.promises.access(exdelegateDir);
-  } catch {
+    const rootStat = await safeLstat(exdelegateDir, { baseDir: exdelegateDir });
+    if (!rootStat.isDirectory()) {
+      return report;
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
     return report;
   }
 
@@ -122,7 +129,7 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
   const discovered = new Map();
 
   try {
-    const content = await fs.promises.readFile(indexFile, 'utf8');
+    const content = await safeReadFile(indexFile, 'utf8', { baseDir: exdelegateDir });
     const parsed = JSON.parse(content);
     const list = Array.isArray(parsed) ? parsed : Object.values(parsed);
     for (const s of list) {
@@ -130,10 +137,12 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
         discovered.set(s.sessionId || s.id, s);
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   try {
-    const files = await fs.promises.readdir(sessionsDir);
+    const files = await safeReaddir(sessionsDir, { baseDir: exdelegateDir });
     const jsonFiles = files.filter((f) => f.endsWith('.json'));
     const BATCH_SIZE = 32;
     for (let i = 0; i < jsonFiles.length; i += BATCH_SIZE) {
@@ -141,10 +150,11 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
       const parsedBatch = await Promise.all(
         batch.map(async (f) => {
           try {
-            const raw = await fs.promises.readFile(path.join(sessionsDir, f), 'utf8');
+            const raw = await safeReadFile(path.join(sessionsDir, f), 'utf8', { baseDir: exdelegateDir });
             const s = JSON.parse(raw);
             return { f, s };
-          } catch {
+          } catch (err) {
+            if (err instanceof SecurityError) throw err;
             return null;
           }
         })
@@ -157,16 +167,20 @@ async function syncFromExdelegate(exdelegateDir = DEFAULT_EXDELEGATE_DIR, meshDi
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+  }
 
   for (const [id, session] of discovered.entries()) {
     const safeId = validateAgentName(String(id));
     const targetPath = resolveSafePath(ledger.sessionsDir, `${safeId}.json`);
     let existed = false;
     try {
-      await fs.promises.access(targetPath);
+      await safeLstat(targetPath, { baseDir: ledger.meshDir });
       existed = true;
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
 
     const saved = ledger.recordSession({
       sessionId: id,

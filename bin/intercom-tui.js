@@ -38,7 +38,11 @@ const {
   HeartbeatRegistry,
   sanitizeName,
   validateAgentName,
-  ENVELOPE_FILENAME_REGEX
+  ENVELOPE_FILENAME_REGEX,
+  safeLstat,
+  safeReaddir,
+  safeReadFile,
+  SecurityError
 } = require("../src/core/mesh");
 const { MessageEnvelope } = require("../src/core/message");
 const { listActiveAgents } = require("../src/core/registry");
@@ -2822,13 +2826,18 @@ async function readAgentInboxEnvelopes(meshDir, agentName, maxFiles = 50) {
 
   let dirStat = null;
   try {
-    dirStat = await fs.promises.stat(inboxDir);
-  } catch {}
+    dirStat = await safeLstat(inboxDir, { baseDir: meshDir });
+  } catch (err) {
+    if (err instanceof SecurityError) {
+      reportUiError("Security", err);
+      return { messages: [], stamp: "blocked:0", blocked: true };
+    }
+  }
 
   if (dirStat && dirStat.isDirectory()) {
     const dirMtime = dirStat.mtimeMs || 0;
     try {
-      const files = await fs.promises.readdir(inboxDir);
+      const files = await safeReaddir(inboxDir, { baseDir: meshDir });
       const parsedFiles = [];
       for (const f of files) {
         if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
@@ -2841,31 +2850,50 @@ async function readAgentInboxEnvelopes(meshDir, agentName, maxFiles = 50) {
       }
       parsedFiles.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idPart.localeCompare(b.idPart)));
       const tailFiles = parsedFiles.slice(-maxFiles);
+      let blockedErr = null;
       const envelopes = (await Promise.all(
         tailFiles.map(async ({ file }) => {
           try {
-            const content = await fs.promises.readFile(path.join(inboxDir, file), "utf8");
+            const content = await safeReadFile(path.join(inboxDir, file), "utf8", { baseDir: meshDir });
             return JSON.parse(content);
-          } catch {
+          } catch (err) {
+            if (err instanceof SecurityError) {
+              if (!blockedErr) blockedErr = err;
+              return null;
+            }
             return null;
           }
         })
       )).filter(Boolean);
 
+      if (blockedErr) {
+        reportUiError("Security", blockedErr);
+        return { messages: [], stamp: "blocked:0", blocked: true };
+      }
+
       if (envelopes.length > 0) {
         return { messages: envelopes, stamp: `dir:${dirMtime}:${parsedFiles.length}` };
       }
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) {
+        reportUiError("Security", err);
+        return { messages: [], stamp: "blocked:0", blocked: true };
+      }
+    }
   }
 
   try {
-    const st = await fs.promises.stat(legacyFile);
+    const st = await safeLstat(legacyFile, { baseDir: meshDir });
     const legMtime = st.mtimeMs || 0;
-    const raw = await fs.promises.readFile(legacyFile, "utf8");
+    const raw = await safeReadFile(legacyFile, "utf8", { baseDir: meshDir });
     const parsed = JSON.parse(raw);
     const messages = Array.isArray(parsed) ? parsed.slice(-maxFiles) : [];
     return { messages, stamp: `leg:${legMtime}` };
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError) {
+      reportUiError("Security", err);
+      return { messages: [], stamp: "blocked:0", blocked: true };
+    }
     return { messages: [], stamp: dirStat ? `dir:${dirStat.mtimeMs || 0}:0` : "none:0" };
   }
 }
@@ -2889,10 +2917,29 @@ async function loadThreadMessages(isChannel, targetName, { force = false } = {})
     const channelsDir = path.resolve(meshDir, "channels");
     const jsonlFile = path.join(channelsDir, `${clean}.jsonl`);
     const legacyFile = path.join(channelsDir, `${clean}.json`);
-    const [jsonlStat, legacyStat] = await Promise.all([
-      fs.promises.stat(jsonlFile).catch(() => null),
-      fs.promises.stat(legacyFile).catch(() => null)
-    ]);
+    const safeStatOrNull = async (targetFile) => {
+      try {
+        return await safeLstat(targetFile, { baseDir: meshDir });
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        return null;
+      }
+    };
+    let jsonlStat = null;
+    let legacyStat = null;
+    try {
+      [jsonlStat, legacyStat] = await Promise.all([
+        safeStatOrNull(jsonlFile),
+        safeStatOrNull(legacyFile)
+      ]);
+    } catch (err) {
+      if (err instanceof SecurityError) {
+        reportUiError("Security", err);
+        threadCache.set(key, { messages: [], mtimeMs: -1, loadedAt: Date.now() });
+        return [];
+      }
+      throw err;
+    }
 
     const stamp = `jsonl:${jsonlStat ? `${jsonlStat.mtimeMs || 0}:${jsonlStat.size || 0}` : "none"}|json:${legacyStat ? `${legacyStat.mtimeMs || 0}:${legacyStat.size || 0}` : "none"}`;
     const cached = threadCache.get(key);
@@ -2912,7 +2959,12 @@ async function loadThreadMessages(isChannel, targetName, { force = false } = {})
       const messages = Array.isArray(parsed) ? parsed : [];
       threadCache.set(key, { messages, mtimeMs: stamp, loadedAt: Date.now() });
       return messages;
-    } catch {
+    } catch (err) {
+      if (err instanceof SecurityError) {
+        reportUiError("Security", err);
+        threadCache.set(key, { messages: [], mtimeMs: -1, loadedAt: Date.now() });
+        return [];
+      }
       return cached ? cached.messages : [];
     }
   }
@@ -2934,18 +2986,33 @@ async function loadThreadMessages(isChannel, targetName, { force = false } = {})
     let dStamp = "0";
     let lStamp = "0";
     try {
-      const st = await fs.promises.stat(dirPath);
+      const st = await safeLstat(dirPath, { baseDir: meshDir });
       if (st.isDirectory()) dStamp = String(st.mtimeMs || 0);
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
     try {
-      const st = await fs.promises.stat(legPath);
+      const st = await safeLstat(legPath, { baseDir: meshDir });
       lStamp = String(st.mtimeMs || 0);
-    } catch {}
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
     return `${dStamp}:${lStamp}`;
   };
 
-  const peerStatStamp = await statStampFor(cleanAgent);
-  const selfStatStamp = (!isSelfThread && cleanSelf) ? await statStampFor(cleanSelf) : "none";
+  let peerStatStamp;
+  let selfStatStamp;
+  try {
+    peerStatStamp = await statStampFor(cleanAgent);
+    selfStatStamp = (!isSelfThread && cleanSelf) ? await statStampFor(cleanSelf) : "none";
+  } catch (err) {
+    if (err instanceof SecurityError) {
+      reportUiError("Security", err);
+      threadCache.set(key, { messages: [], mtimeMs: "blocked", loadedAt: Date.now() });
+      return [];
+    }
+    throw err;
+  }
   const combinedStamp = `${peerStatStamp}|${selfStatStamp}`;
 
   const cached = threadCache.get(key);
@@ -2957,6 +3024,11 @@ async function loadThreadMessages(isChannel, targetName, { force = false } = {})
     readAgentInboxEnvelopes(meshDir, cleanAgent, 50),
     (!isSelfThread && cleanSelf) ? readAgentInboxEnvelopes(meshDir, cleanSelf, 100) : Promise.resolve({ messages: [], stamp: "none" })
   ]);
+
+  if (peerRes.blocked || selfRes.blocked) {
+    threadCache.set(key, { messages: [], mtimeMs: "blocked", loadedAt: Date.now() });
+    return [];
+  }
 
   const peerLower = cleanAgent.toLowerCase();
   const incomingFromPeer = selfRes.messages.filter((m) => {
@@ -4549,6 +4621,7 @@ module.exports = {
   renderCursorText,
   getTheme,
   isPeerOnline,
+  readAgentInboxEnvelopes,
   loadThreadMessages,
   registerHitbox,
   hitTest,
