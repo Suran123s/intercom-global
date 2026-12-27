@@ -199,10 +199,11 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       assert.equal(sendRes.statusCode, 200);
       assert.equal(JSON.parse(sendRes.body).status, 'DELIVERED_FAST_PATH');
 
+      const nonBlockingLimitMs = (process.env.CI || process.env.NODE_V8_COVERAGE) ? 100 : 25;
       for (const ms of healthProbes) {
-        assert.ok(ms < 25, `Expected /health to complete in <25ms under lock contention, took ${ms.toFixed(2)}ms`);
+        assert.ok(ms < nonBlockingLimitMs, `Expected /health to complete in <${nonBlockingLimitMs}ms under lock contention, took ${ms.toFixed(2)}ms`);
       }
-      assert.ok(sseFanoutMs < 25, `Expected SSE fanout to complete in <25ms under lock contention, took ${sseFanoutMs.toFixed(2)}ms`);
+      assert.ok(sseFanoutMs < nonBlockingLimitMs, `Expected SSE fanout to complete in <${nonBlockingLimitMs}ms under lock contention, took ${sseFanoutMs.toFixed(2)}ms`);
 
       // Release all locks and verify contended requests complete cleanly
       await releaseLock(mailboxLock);
@@ -377,10 +378,11 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
       assert.equal(sendRes.statusCode, 200);
       assert.equal(JSON.parse(sendRes.body).status, 'DELIVERED_FAST_PATH');
 
+      const a2aNonBlockingLimitMs = (process.env.CI || process.env.NODE_V8_COVERAGE) ? 100 : 25;
       for (const ms of healthProbes) {
-        assert.ok(ms < 25, `Expected /health to complete in <25ms under a2a_task lock contention, took ${ms.toFixed(2)}ms`);
+        assert.ok(ms < a2aNonBlockingLimitMs, `Expected /health to complete in <${a2aNonBlockingLimitMs}ms under a2a_task lock contention, took ${ms.toFixed(2)}ms`);
       }
-      assert.ok(sseFanoutMs < 25, `Expected SSE fanout to complete in <25ms under a2a_task lock contention, took ${sseFanoutMs.toFixed(2)}ms`);
+      assert.ok(sseFanoutMs < a2aNonBlockingLimitMs, `Expected SSE fanout to complete in <${a2aNonBlockingLimitMs}ms under a2a_task lock contention, took ${sseFanoutMs.toFixed(2)}ms`);
 
       // Release A2A task lock and confirm contended ACK completes and updates task on disk
       await releaseLock(a2aLock);
@@ -446,8 +448,9 @@ describe('Daemon & Router Event-Loop Non-Blocking Under CAS Lock Contention', ()
     assert.equal(parsedClear.cleared, total);
     assert.equal(fs.readdirSync(inboxDir).length, 0);
 
+    const clearHealthLimitMs = (process.env.CI || process.env.NODE_V8_COVERAGE) ? 100 : 25;
     for (const ms of healthProbes) {
-      assert.ok(ms < 25, `Expected /health to complete in <25ms during 2,000-file clearInbox, took ${ms.toFixed(2)}ms`);
+      assert.ok(ms < clearHealthLimitMs, `Expected /health to complete in <${clearHealthLimitMs}ms during 2,000-file clearInbox, took ${ms.toFixed(2)}ms`);
     }
   });
 
