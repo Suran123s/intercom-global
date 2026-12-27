@@ -433,12 +433,14 @@ describe('Solution 2: Typed LockLeaseLostError fail-fast propagation', () => {
     clearMeshCache();
 
     const agent = 'lease_markread_agent';
+    const baseEpoch = Date.now() - 1000;
     const ids = [];
     for (let i = 0; i < 4; i++) {
       const res = await writeMessage(agent, {
         from: 'planner',
         to: agent,
-        message: `msg-${i}`
+        message: `msg-${i}`,
+        epochMs: baseEpoch + i
       });
       ids.push(res.messageId);
     }
