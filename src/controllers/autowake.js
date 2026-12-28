@@ -12,7 +12,7 @@ const {
   authorizeCloudWake,
   SlidingWindowRateLimiter
 } = require('../core/policy');
-const { getAuthHeaders } = require('../core/auth');
+const { runDoctorDiagnostics } = require('../core/doctor');
 const { metrics, logStructuredError } = require('../core/metrics');
 
 function extractErrorCode(err) {
@@ -620,58 +620,16 @@ function wakeAgent(to, message, callback, options = {}) {
   }
 }
 
-function resolveDoctorPort(rawPort) {
-  if (typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) {
-    return rawPort;
-  }
-  if (typeof rawPort === 'string' && /^\d+$/.test(rawPort.trim())) {
-    const parsed = Number(rawPort.trim());
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-      return parsed;
-    }
-  }
-  return getPort();
-}
-
 async function diagnoseMesh(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const status = {
-    timestamp: new Date().toISOString(),
-    services: {}
-  };
 
-  const piTarget = getBrokerConnectTarget();
-  const port = resolveDoctorPort(opts.port);
-  const explicitAuthToken = typeof opts.authToken === 'string' && opts.authToken.trim()
-    ? opts.authToken.trim()
-    : null;
-  const daemonHeaders = explicitAuthToken
-    ? { Authorization: `Bearer ${explicitAuthToken}` }
-    : getAuthHeaders(port);
-
-  // 1. Pi Broker
-  status.services.piBroker = await new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      if (timer) { clearTimeout(timer); timer = null; }
-      resolve(res);
-    };
-
-    const socket = connectSocket(piTarget, () => {
-      try { socket.end(); } catch {}
-      finish({ status: 'ONLINE', target: typeof piTarget === 'object' ? `${piTarget.host}:${piTarget.port}` : piTarget });
-    });
-    socket.on('error', (err) => {
-      finish({ status: 'OFFLINE', reason: err.message, remediation: "Launch Pi session with 'pi-intercom' extension" });
-    });
-    timer = setTimeout(() => {
-      try { socket.destroy(); } catch {}
-      finish({ status: 'TIMEOUT', reason: 'Broker socket timed out' });
-    }, 1000);
-    if (typeof timer.unref === 'function') timer.unref();
+  // 1. Core shared diagnostics (daemon via /api/intercom/health, Pi broker, storage, locks, DLQ, overall status)
+  const core = await runDoctorDiagnostics({
+    port: opts.port,
+    meshDir: opts.meshDir,
+    includeBrokerProbe: true,
+    brokerTimeoutMs: 1000,
+    connectSocket
   });
 
   // 2. OpenCode API
@@ -682,11 +640,12 @@ async function diagnoseMesh(options = {}) {
     allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
     context: 'OPENCODE_URL'
   });
+  let opencodeApi;
   if (!opencodeUrlCheck.ok) {
-    status.services.opencodeApi = { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
+    opencodeApi = { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
   } else {
     const opencodeUrl = opencodeUrlCheck.url;
-    status.services.opencodeApi = await fetchValidatedEndpoint(`${opencodeUrl}/session`, {
+    opencodeApi = await fetchValidatedEndpoint(`${opencodeUrl}/session`, {
       allowedProtocols: ['http:', 'https:'],
       allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
       context: 'OPENCODE_URL',
@@ -711,11 +670,12 @@ async function diagnoseMesh(options = {}) {
     allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
     context: 'HERMES_URL'
   });
+  let hermesGateway;
   if (!hermesUrlCheck.ok) {
-    status.services.hermesGateway = { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
+    hermesGateway = { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
   } else {
     const hermesUrl = hermesUrlCheck.url;
-    status.services.hermesGateway = await fetchValidatedEndpoint(`${hermesUrl}/v1/models`, {
+    hermesGateway = await fetchValidatedEndpoint(`${hermesUrl}/v1/models`, {
       allowedProtocols: ['http:', 'https:'],
       allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
       context: 'HERMES_URL',
@@ -732,28 +692,25 @@ async function diagnoseMesh(options = {}) {
       .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
   }
 
-  // 4. Global Intercom Daemon
-  const daemonUrl = `http://127.0.0.1:${port}`;
-  status.services.intercomDaemon = await fetchValidatedEndpoint(`${daemonUrl}/.well-known/agent.json`, {
-    allowedProtocols: ['http:'],
-    context: 'intercom daemon probe',
-    fetchOptions: { headers: daemonHeaders },
-    timeoutMs: 1000
-  })
-    .then(async (res) => {
-      if (!res.ok) {
-        try { await res.body?.cancel(); } catch {}
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const card = await res.json();
-      return { status: 'ONLINE', port, url: daemonUrl, agentCard: card.name };
-    })
-    .catch(err => ({ status: 'OFFLINE', port, url: daemonUrl, reason: err.message, remediation: "Start daemon with 'intercom server'" }));
+  // 4. Active Mailboxes (skip traversal if mesh directory failed symlink security check)
+  const mailboxes = core.storage.securityOk ? await listActiveMailboxes() : [];
 
-  // 5. Active Mailboxes
-  status.mailboxes = await listActiveMailboxes();
-
-  return status;
+  return {
+    timestamp: core.timestamp,
+    status: core.status,
+    issues: core.issues,
+    storage: core.storage,
+    activeLocks: core.activeLocks,
+    dlqCount: core.dlqCount,
+    dlqPoisonCount: core.dlqPoisonCount,
+    services: {
+      piBroker: core.services.piBroker,
+      opencodeApi,
+      hermesGateway,
+      intercomDaemon: core.services.intercomDaemon
+    },
+    mailboxes
+  };
 }
 
 module.exports = {

@@ -1180,6 +1180,14 @@ test('Doctor probes active custom daemon port without INTERCOM_PORT and renderHe
   const doctorRes = await fetch(`${baseUrl}/api/intercom/doctor`, { headers: authHeaders });
   assert.equal(doctorRes.status, 200);
   const doctor = await doctorRes.json();
+  assert.equal(doctor.status, 'HEALTHY');
+  assert.deepEqual(doctor.issues, []);
+  assert.equal(doctor.storage.writable, true);
+  assert.equal(doctor.storage.securityOk, true);
+  assert.equal(doctor.activeLocks, 0);
+  assert.equal(doctor.dlqCount, 0);
+  assert.equal(doctor.dlqPoisonCount, 0);
+  assert.ok(Array.isArray(doctor.mailboxes));
   assert.equal(doctor.services.intercomDaemon.status, 'ONLINE');
   assert.equal(doctor.services.intercomDaemon.port, daemon.port);
   assert.equal(doctor.services.intercomDaemon.url, baseUrl);
