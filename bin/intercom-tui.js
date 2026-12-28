@@ -226,6 +226,7 @@ let slashMenuDismissed = false;
 
 let scrollOffset       = 0;
 let selectedMessageIndex = -1;
+let ensureSelectedMessageVisible = false;
 let peerFilterActive   = false;
 let peerFilterQuery    = "";
 let peerFilterCursor   = 0;
@@ -1209,6 +1210,7 @@ function ensureTargetSubTab(kind, target, activate = true) {
     ensureActiveSubTabVisible = true;
     selectedMessageIndex = -1;
     scrollOffset = 0;
+    ensureSelectedMessageVisible = false;
     if (kind === "peer") {
       selectedType = "peer";
       selectedAgent = target;
@@ -1245,6 +1247,7 @@ function switchSubTab(indexOrId) {
   const tab = subTabs[idx];
   scrollOffset = 0;
   selectedMessageIndex = -1;
+  ensureSelectedMessageVisible = false;
   if (!tab || tab.kind === "home") {
     activeNav = 0;
     lastNonHelpNav = 0;
@@ -2099,6 +2102,7 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
 
   // Empty conversation -> Centered Composer (plus Channels Bar on Channels view when not in Zen mode)
   if (!msgs || msgs.length === 0) {
+    ensureSelectedMessageVisible = false;
     const prefix = isChannel ? `#${safeTargetName}` : `@${safeTargetName}`;
     if (isChannel && bodyHeight >= 10 && !zenMode) {
       const chBar = renderChannelsBar(mainWidth, screenStartRow);
@@ -2176,9 +2180,16 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
     selectedMessageIndex = recent.length - 1;
   }
 
+  let selectedStartRow = -1;
+  let selectedActionRow = -1;
+  let selectedEndRow = -1;
+
   for (let mIdx = 0; mIdx < recent.length; mIdx++) {
     const m = recent[mIdx];
     const isSelectedMsg = mIdx === selectedMessageIndex;
+    if (isSelectedMsg) {
+      selectedStartRow = bubbleRows.length;
+    }
     const rawFrom = m.from || m.sender || "unknown";
     const from = sanitizeTerminalText(rawFrom);
     const fromLower = String(rawFrom || "").toLowerCase();
@@ -2232,6 +2243,7 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
       const replyRelEnd = replyRelStart + replyW - 1;
       const fwdRelStart = replyRelEnd + 3; // 2 spaces gap
       const fwdRelEnd = fwdRelStart + fwdW - 1;
+      selectedActionRow = bubbleRows.length;
       bubbleRows.push({
         text: `${borderColor}${B.v}${A.reset}${actInner}${borderColor}${B.v}${A.reset}`,
         hitboxes: [
@@ -2246,6 +2258,9 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
       text: `${borderColor}${B.bl}${B.h.repeat(bubbleW - 2)}${B.br}${A.reset}`,
       hitboxes: [{ relStartCol: 1, relEndCol: bubbleW, action: "select_message", payload: { index: mIdx } }]
     });
+    if (isSelectedMsg) {
+      selectedEndRow = bubbleRows.length - 1;
+    }
     bubbleRows.push({ text: "", hitboxes: [] });
   }
 
@@ -2253,7 +2268,22 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
   const visibleH = Math.max(1, streamTotalH - headerRows);
   const maxScroll = Math.max(0, bubbleRows.length - visibleH);
   scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
-  const startIdx = Math.max(0, bubbleRows.length - visibleH - scrollOffset);
+  let startIdx = Math.max(0, bubbleRows.length - visibleH - scrollOffset);
+  if (ensureSelectedMessageVisible && selectedStartRow >= 0 && selectedEndRow >= selectedStartRow) {
+    const selectedHeight = selectedEndRow - selectedStartRow + 1;
+    if (selectedHeight > visibleH) {
+      const anchorBottom = (visibleH === 1 && selectedActionRow >= 0) ? selectedActionRow : selectedEndRow;
+      const desiredStartIdx = anchorBottom - visibleH + 1;
+      scrollOffset = Math.max(0, Math.min(maxScroll, bubbleRows.length - visibleH - desiredStartIdx));
+    } else if (selectedStartRow < startIdx) {
+      scrollOffset = Math.max(0, Math.min(maxScroll, bubbleRows.length - visibleH - selectedStartRow));
+    } else if (selectedEndRow >= startIdx + visibleH) {
+      const desiredStartIdx = selectedEndRow - visibleH + 1;
+      scrollOffset = Math.max(0, Math.min(maxScroll, bubbleRows.length - visibleH - desiredStartIdx));
+    }
+    startIdx = Math.max(0, bubbleRows.length - visibleH - scrollOffset);
+  }
+  ensureSelectedMessageVisible = false;
   const slice = bubbleRows.slice(startIdx, startIdx + visibleH);
 
   for (let i = 0; i < slice.length; i++) {
@@ -3684,6 +3714,7 @@ async function executeHitAction(hit) {
       targetDropdownOpen = false;
       scrollOffset = 0;
       selectedMessageIndex = -1;
+      ensureSelectedMessageVisible = false;
       if (activeNav === 0) {
         activeSubTabIndex = 0;
         ensureActiveSubTabVisible = true;
@@ -3737,6 +3768,7 @@ async function executeHitAction(hit) {
 
     case "scroll_list":
       scrollOffset = Math.max(0, scrollOffset + (p.delta || 0));
+      ensureSelectedMessageVisible = false;
       await refresh();
       break;
 
@@ -3778,6 +3810,7 @@ async function executeHitAction(hit) {
 
     case "select_message":
       selectedMessageIndex = typeof p.index === "number" ? p.index : -1;
+      ensureSelectedMessageVisible = false;
       await refresh();
       break;
 
@@ -4292,7 +4325,7 @@ async function handleKey(str, key = {}) {
     return { handled: false };
   }
 
-  // Escape: clear buffer, reset peer filter, close sidebar, exit Zen, clear message selection, or blur composer
+  // Escape: reset peer filter, clear buffer, exit Zen, close sidebar, blur composer, or clear message selection
   if (key.name === "escape") {
     if (peerFilterActive || peerFilterQuery.length > 0) {
       resetPeerFilter();
@@ -4307,20 +4340,15 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "clear_prompt" };
     }
-    if (rightSidebarOpen) {
-      rightSidebarOpen = false;
-      await refresh();
-      return { handled: true, action: "close_sidebar" };
-    }
     if (zenMode) {
       zenMode = false;
       await refresh();
       return { handled: true, action: "exit_zen" };
     }
-    if (selectedMessageIndex >= 0) {
-      selectedMessageIndex = -1;
+    if (rightSidebarOpen) {
+      rightSidebarOpen = false;
       await refresh();
-      return { handled: true, action: "clear_message_selection" };
+      return { handled: true, action: "close_sidebar" };
     }
     if (composerFocused) {
       composerFocused = false;
@@ -4328,6 +4356,12 @@ async function handleKey(str, key = {}) {
       lastStatusNotice = "Composer unfocused · Press q to quit, z for Zen, or click input";
       await refresh();
       return { handled: true, action: "blur_compose" };
+    }
+    if (selectedMessageIndex >= 0) {
+      selectedMessageIndex = -1;
+      ensureSelectedMessageVisible = false;
+      await refresh();
+      return { handled: true, action: "clear_message_selection" };
     }
     return { handled: false };
   }
@@ -4344,6 +4378,7 @@ async function handleKey(str, key = {}) {
         const delta = key.name === "up" ? -1 : 1;
         selectedMessageIndex = Math.max(0, Math.min(recent.length - 1, selectedMessageIndex + delta));
       }
+      ensureSelectedMessageVisible = true;
       await refresh();
       return { handled: true, action: "select_message", selectedMessageIndex };
     }
@@ -4396,6 +4431,7 @@ async function handleKey(str, key = {}) {
     }
     if (activeNav === 1 || activeNav === 2) {
       scrollOffset = Math.max(0, scrollOffset - delta * 2);
+      ensureSelectedMessageVisible = false;
       await refresh();
       return { handled: true, action: "scroll" };
     }
@@ -4502,6 +4538,7 @@ function handleMouseWheel(rawBtn) {
     return refresh();
   }
   const isListView = activeNav === 3 || activeNav === 7;
+  ensureSelectedMessageVisible = false;
   if (baseBtn === 64) {
     scrollOffset = isListView ? Math.max(0, scrollOffset - 3) : scrollOffset + 3;
     return refresh();
@@ -4691,6 +4728,7 @@ module.exports = {
   setState: (patch = {}) => {
     if (patch.activeNav !== undefined) {
       activeNav = patch.activeNav;
+      ensureSelectedMessageVisible = false;
       if (activeNav !== 6) lastNonHelpNav = activeNav;
       if (activeNav !== 3 && patch.peerFilterActive === undefined) {
         resetPeerFilter();
@@ -4738,8 +4776,17 @@ module.exports = {
     if (patch.slashSelectedIndex !== undefined) slashSelectedIndex = patch.slashSelectedIndex;
     if (patch.settings !== undefined) settings = { ...settings, ...patch.settings };
     if (patch.selectedSettingIndex !== undefined) selectedSettingIndex = patch.selectedSettingIndex;
-    if (patch.scrollOffset !== undefined) scrollOffset = patch.scrollOffset;
-    if (patch.selectedMessageIndex !== undefined) selectedMessageIndex = patch.selectedMessageIndex;
+    if (patch.scrollOffset !== undefined) {
+      scrollOffset = patch.scrollOffset;
+      ensureSelectedMessageVisible = false;
+    }
+    if (patch.selectedMessageIndex !== undefined) {
+      selectedMessageIndex = patch.selectedMessageIndex;
+      ensureSelectedMessageVisible = false;
+    }
+    if (patch.ensureSelectedMessageVisible !== undefined) {
+      ensureSelectedMessageVisible = Boolean(patch.ensureSelectedMessageVisible);
+    }
     if (patch.peerFilterActive !== undefined) peerFilterActive = Boolean(patch.peerFilterActive);
     if (patch.peerFilterQuery !== undefined) {
       peerFilterQuery = String(patch.peerFilterQuery);

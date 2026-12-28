@@ -794,7 +794,7 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       }
     });
 
-    it("closes rightSidebarOpen and exits zenMode on Escape without clearing hidden draft on non-composer views", async () => {
+    it("exits zenMode before closing rightSidebarOpen on Escape without clearing hidden draft on non-composer views", async () => {
       tui.setState({
         activeNav: 5,
         composerBuffer: "/help",
@@ -804,13 +804,14 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       });
 
       const esc1 = await tui.handleKey("", { name: "escape" });
-      assert.equal(esc1.action, "close_sidebar");
-      assert.equal(tui.getState().rightSidebarOpen, false);
+      assert.equal(esc1.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().rightSidebarOpen, true);
       assert.equal(tui.getState().composerBuffer, "/help");
 
       const esc2 = await tui.handleKey("", { name: "escape" });
-      assert.equal(esc2.action, "exit_zen");
-      assert.equal(tui.getState().zenMode, false);
+      assert.equal(esc2.action, "close_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, false);
       assert.equal(tui.getState().composerBuffer, "/help");
 
       // Further Escape does not wipe hidden draft
@@ -882,6 +883,248 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       assert.equal(tui.getState().composerBuffer, "/he");
       assert.equal(tui.getState().slashMenuOpen, true, "Slash menu should reopen automatically on return to composer view");
       assert.equal(tui.isTextOrComposerActive(), true);
+    });
+  });
+
+  describe("7. Zen Mode Escape Precedence over Hidden Sidebar", () => {
+    it("exits Zen mode on first Escape and reveals preserved sidebar when sidebar was opened before Ctrl+Z", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerBuffer: "",
+        rightSidebarOpen: false,
+        zenMode: false
+      });
+
+      // Open sidebar, then enter Zen mode via Ctrl+Z
+      const sbRes = await tui.handleKey("", { name: "b", ctrl: true });
+      assert.equal(sbRes.action, "toggle_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, true);
+
+      const zenRes = await tui.handleKey("", { name: "z", ctrl: true });
+      assert.equal(zenRes.action, "toggle_zen");
+      assert.equal(tui.getState().zenMode, true);
+      assert.equal(tui.getState().rightSidebarOpen, true);
+
+      const frameInZen = tui.renderFrame(80, 24).join("\n");
+      const esc1 = await tui.handleKey("", { name: "escape" });
+      assert.equal(esc1.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().rightSidebarOpen, true);
+
+      const frameAfterEsc1 = tui.renderFrame(80, 24).join("\n");
+      assert.notEqual(frameAfterEsc1, frameInZen, "First Escape in Zen mode must visibly exit Zen mode");
+      assert.ok(tui.getHitboxes().some((h) => h.action === "nav"), "Sidebar nav hitboxes should reappear after exiting Zen");
+
+      const esc2 = await tui.handleKey("", { name: "escape" });
+      assert.equal(esc2.action, "close_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, false);
+    });
+
+    it("exits Zen mode on first Escape after toggling Ctrl+B inside Zen mode and on narrow viewports", async () => {
+      tui.setState({
+        activeNav: 0,
+        composerBuffer: "",
+        rightSidebarOpen: false,
+        zenMode: true
+      });
+
+      const sbRes = await tui.handleKey("", { name: "b", ctrl: true });
+      assert.equal(sbRes.action, "toggle_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, true);
+      assert.equal(tui.getState().zenMode, true);
+
+      const frameInZen = tui.renderFrame(80, 24).join("\n");
+      const esc1 = await tui.handleKey("", { name: "escape" });
+      assert.equal(esc1.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().rightSidebarOpen, true);
+
+      const frameAfterEsc1 = tui.renderFrame(80, 24).join("\n");
+      assert.notEqual(frameAfterEsc1, frameInZen, "First Escape must exit Zen mode even after Ctrl+B inside Zen");
+
+      // Narrow viewport (< 44 cols) where sidebar is hidden by width still exits Zen on first Escape
+      tui.setState({ zenMode: true, rightSidebarOpen: true, composerBuffer: "" });
+      const narrowZen = tui.renderFrame(40, 20).join("\n");
+      const narrowEsc = await tui.handleKey("", { name: "escape" });
+      assert.equal(narrowEsc.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().rightSidebarOpen, true);
+      assert.notEqual(tui.renderFrame(40, 20).join("\n"), narrowZen);
+    });
+  });
+
+  describe("8. Thread Message Selection Auto-Scroll & Escape Focus Order", () => {
+    const buildThread = (count, prefix) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `${prefix}-msg-${i}`,
+        from: i % 2 === 0 ? "peer-alpha" : "claude",
+        timestamp: `2026-12-27T10:00:${String(i).padStart(2, "0")}Z`,
+        message: `${prefix}-BODY-${String(i).padStart(2, "0")}`
+      }));
+
+    it("auto-scrolls selected messages into view, preserves selection on Escape blur, and enables r/f quick actions in Peer Inbox and Channels at 80x20", async () => {
+      const origCols = tui.screen.program.cols;
+      const origRows = tui.screen.program.rows;
+      tui.screen.program.cols = 80;
+      tui.screen.program.rows = 20;
+
+      try {
+        const scenarios = [
+          {
+            label: "Peer Inbox",
+            activeNav: 1,
+            selectedType: "peer",
+            selectedAgent: "peer-alpha",
+            cacheKey: "peer:peer-alpha",
+            prefix: "PEER"
+          },
+          {
+            label: "Channels",
+            activeNav: 2,
+            selectedType: "channel",
+            selectedChannel: "general",
+            cacheKey: "channel:general",
+            prefix: "CHAN"
+          }
+        ];
+
+        for (const sc of scenarios) {
+          const msgs = buildThread(20, sc.prefix);
+          tui.setState({
+            activeNav: sc.activeNav,
+            selectedType: sc.selectedType,
+            selectedAgent: sc.selectedAgent || "peer-alpha",
+            selectedChannel: sc.selectedChannel || "general",
+            composerFocused: true,
+            composerFocusZone: "input",
+            composerBuffer: "",
+            rightSidebarOpen: false,
+            zenMode: false,
+            scrollOffset: 0,
+            selectedMessageIndex: -1,
+            threadMessages: { [sc.cacheKey]: msgs }
+          });
+
+          // Initial render at bottom should not show older message 8
+          const initialPlain = tui.stripAnsi(tui.renderFrame(80, 20).join("\n"));
+          assert.ok(!initialPlain.includes(`${sc.prefix}-BODY-08`), `${sc.label}: msg 08 should start off-screen`);
+
+          // Press Shift+Up 12 times: selects index 19 -> 18 -> ... -> 8
+          for (let i = 0; i < 12; i++) {
+            const res = await tui.handleKey("", { name: "up", shift: true });
+            assert.equal(res.action, "select_message");
+          }
+          assert.equal(tui.getState().selectedMessageIndex, 8, `${sc.label}: selectedMessageIndex should reach 8`);
+          assert.ok(tui.getState().scrollOffset > 0, `${sc.label}: scrollOffset must increase to reveal older selection`);
+
+          const scrolledPlain = tui.stripAnsi(tui.renderFrame(80, 20).join("\n"));
+          assert.ok(scrolledPlain.includes(`${sc.prefix}-BODY-08`), `${sc.label}: selected msg 08 must be scrolled into frame`);
+          assert.ok(scrolledPlain.includes("Reply") && scrolledPlain.includes("Forward"), `${sc.label}: selected msg action row should be visible`);
+
+          // Alt+Down moves selection forward and keeps it visible
+          const downRes = await tui.handleKey("", { name: "down", meta: true });
+          assert.equal(downRes.action, "select_message");
+          assert.equal(tui.getState().selectedMessageIndex, 9);
+          const afterDownPlain = tui.stripAnsi(tui.renderFrame(80, 20).join("\n"));
+          assert.ok(afterDownPlain.includes(`${sc.prefix}-BODY-09`), `${sc.label}: selected msg 09 must remain visible`);
+
+          // First Escape blurs composer WITHOUT clearing selectedMessageIndex
+          const esc1 = await tui.handleKey("", { name: "escape" });
+          assert.equal(esc1.action, "blur_compose", `${sc.label}: first Escape must blur composer`);
+          assert.equal(tui.getState().composerFocused, false);
+          assert.equal(tui.getState().selectedMessageIndex, 9, `${sc.label}: selection must survive composer blur`);
+
+          // Quick action 'r' triggers reply_message
+          const rRes = await tui.handleKey("r", { name: "r" });
+          assert.equal(rRes.action, "reply_message", `${sc.label}: 'r' must trigger reply_message when composer unfocused`);
+          assert.ok(tui.getState().composerBuffer.startsWith("@"), `${sc.label}: reply must populate @mention in composer`);
+
+          // Clear reply draft -> blur composer -> trigger 'f' forward_message
+          assert.equal((await tui.handleKey("", { name: "escape" })).action, "clear_prompt");
+          assert.equal((await tui.handleKey("", { name: "escape" })).action, "blur_compose");
+          assert.equal(tui.getState().selectedMessageIndex, 9);
+
+          const fRes = await tui.handleKey("f", { name: "f" });
+          assert.equal(fRes.action, "forward_message", `${sc.label}: 'f' must trigger forward_message when composer unfocused`);
+          assert.ok(tui.getState().composerBuffer.includes(`${sc.prefix}-BODY-09`), `${sc.label}: forward must include selected message body`);
+
+          // Clear forward draft -> blur composer -> next Escape clears selectedMessageIndex
+          assert.equal((await tui.handleKey("", { name: "escape" })).action, "clear_prompt");
+          assert.equal((await tui.handleKey("", { name: "escape" })).action, "blur_compose");
+          const clearSelEsc = await tui.handleKey("", { name: "escape" });
+          assert.equal(clearSelEsc.action, "clear_message_selection", `${sc.label}: subsequent Escape must clear message selection`);
+          assert.equal(tui.getState().selectedMessageIndex, -1);
+        }
+      } finally {
+        tui.screen.program.cols = origCols;
+        tui.screen.program.rows = origRows;
+      }
+    });
+
+    it("keeps bottom action row visible for tall selected bubbles and allows free manual scrolling afterward", async () => {
+      const origCols = tui.screen.program.cols;
+      const origRows = tui.screen.program.rows;
+      tui.screen.program.cols = 80;
+      tui.screen.program.rows = 20;
+
+      try {
+        const tallBody = Array.from({ length: 18 }, (_, i) => `TALL-LINE-${String(i).padStart(2, "0")}`).join("\n");
+        const msgs = [
+          { id: "m0", from: "peer-alpha", timestamp: "2026-12-27T10:00:00Z", message: tallBody },
+          ...buildThread(10, "TAIL")
+        ];
+
+        tui.setState({
+          activeNav: 1,
+          selectedType: "peer",
+          selectedAgent: "peer-alpha",
+          composerFocused: true,
+          composerFocusZone: "input",
+          composerBuffer: "",
+          rightSidebarOpen: false,
+          zenMode: false,
+          scrollOffset: 0,
+          selectedMessageIndex: -1,
+          threadMessages: { "peer:peer-alpha": msgs }
+        });
+
+        // Navigate all the way up to index 0 (the tall message)
+        for (let i = 0; i < msgs.length; i++) {
+          await tui.handleKey("", { name: "up", shift: true });
+        }
+        assert.equal(tui.getState().selectedMessageIndex, 0);
+
+        const tallPlain = tui.stripAnsi(tui.renderFrame(80, 20).join("\n"));
+        assert.ok(tallPlain.includes("Reply") && tallPlain.includes("Forward"), "Tall selected bubble must keep bottom Reply/Forward action row visible");
+
+        // Manual scrolling (Down, Up, mouse wheel) must move viewport freely without snapping back
+        const offsetAfterSelect = tui.getState().scrollOffset;
+        assert.ok(offsetAfterSelect > 0);
+
+        const downScroll = await tui.handleKey("", { name: "down" });
+        assert.equal(downScroll.action, "scroll");
+        const offsetAfterDown = tui.getState().scrollOffset;
+        assert.equal(offsetAfterDown, Math.max(0, offsetAfterSelect - 2));
+
+        // Re-render must not snap scrollOffset back to offsetAfterSelect
+        tui.renderFrame(80, 20);
+        assert.equal(tui.getState().scrollOffset, offsetAfterDown, "Render after manual Down scroll must not snap back to selected message");
+
+        // Mouse wheel down (65) decreases thread scrollOffset freely
+        await tui.handleMouseWheel(65);
+        const offsetAfterWheel = tui.getState().scrollOffset;
+        assert.equal(offsetAfterWheel, Math.max(0, offsetAfterDown - 3));
+        tui.renderFrame(80, 20);
+        assert.equal(tui.getState().scrollOffset, offsetAfterWheel, "Render after manual mouse wheel must not snap back");
+
+        // Manual Up increases scrollOffset freely
+        const upScroll = await tui.handleKey("", { name: "up" });
+        assert.equal(upScroll.action, "scroll");
+        assert.equal(tui.getState().scrollOffset, offsetAfterWheel + 2);
+      } finally {
+        tui.screen.program.cols = origCols;
+        tui.screen.program.rows = origRows;
+      }
     });
   });
 });
