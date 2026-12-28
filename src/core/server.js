@@ -13,6 +13,7 @@ const observerSseClients = new Set(); // Authorized observer SSE streams
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_SSE_CLIENTS = 100;
 const DEFAULT_MAX_SSE_CLIENTS_PER_AGENT = 10;
+const DEFAULT_SSE_HEARTBEAT_MS = 15000;
 
 function getTotalSseClientCount() {
   let total = observerSseClients.size;
@@ -175,6 +176,11 @@ function createServer(options = {}) {
     DEFAULT_MAX_SSE_CLIENTS_PER_AGENT
   );
   const strictAgentAuth = typeof options.strictAgentAuth === 'boolean' ? options.strictAgentAuth : undefined;
+  const heartbeatIntervalMs = parsePositiveIntOption(
+    options.heartbeatIntervalMs,
+    'INTERCOM_SSE_HEARTBEAT_MS',
+    DEFAULT_SSE_HEARTBEAT_MS
+  );
   const heartbeatTimer = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
     let removed = false;
@@ -189,7 +195,7 @@ function createServer(options = {}) {
     if (removed) {
       try { metrics.recordSseClientCount(getTotalSseClientCount()); } catch {}
     }
-  }, 15000);
+  }, heartbeatIntervalMs);
   if (typeof heartbeatTimer.unref === 'function') {
     heartbeatTimer.unref();
   }
@@ -247,5 +253,15 @@ function createServer(options = {}) {
 module.exports = {
   dispatchMessage,
   createServer,
-  sendError
+  sendError,
+  _internals: {
+    agentSseClients,
+    observerSseClients,
+    getTotalSseClientCount,
+    writeToClientSet,
+    parsePositiveIntOption,
+    broadcastEvent,
+    MAX_SSE_BACKPRESSURE_BYTES,
+    DEFAULT_SSE_HEARTBEAT_MS
+  }
 };

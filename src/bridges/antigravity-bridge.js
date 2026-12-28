@@ -316,7 +316,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     throw new SecurityError('Invalid messageData: expected non-null object');
   }
   const messageId = messageData.id !== undefined && messageData.id !== null
-    ? validateAgentName(String(messageData.id))
+    ? validateMessageId(String(messageData.id))
     : crypto.randomUUID();
   const epochMs = messageData.epochMs !== undefined ? messageData.epochMs : Date.now();
   if (!Number.isInteger(epochMs) || epochMs < 0) {
@@ -352,7 +352,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   // 2. Deliver to Dual Mailboxes (Configured/default mesh & Workspace)
   const targets = getDualMailboxTargets(options);
   for (const { dir, baseDir } of targets) {
-    const finalPath = resolveSafePath(dir, fileName);
+    const finalPath = resolveContainedPath(dir, fileName);
     try {
       await atomicWriteFile(finalPath, serialized, { baseDir });
       agFileCache.delete(finalPath);
@@ -887,8 +887,8 @@ async function syncDualMailboxes(options = {}) {
 
       const inGlobal = gSet.has(f);
       const inWorkspace = wSet.has(f);
-      const globalPath = path.join(globalDir, f);
-      const workspacePath = path.join(workspaceDir, f);
+      const globalPath = resolveContainedPath(globalDir, f);
+      const workspacePath = resolveContainedPath(workspaceDir, f);
       const fileMsgId = extractMessageIdFromFilename(f);
 
       // Fast path: filename-level tombstone check
@@ -1190,8 +1190,8 @@ function syncDualMailboxesSync(options = {}) {
     for (const f of allFiles) {
       const inGlobal = gSet.has(f);
       const inWorkspace = wSet.has(f);
-      const globalPath = path.join(globalDir, f);
-      const workspacePath = path.join(workspaceDir, f);
+      const globalPath = resolveContainedPath(globalDir, f);
+      const workspacePath = resolveContainedPath(workspaceDir, f);
       const fileMsgId = extractMessageIdFromFilename(f);
 
       if (fileMsgId && tombstones.has(fileMsgId)) {
@@ -1312,15 +1312,19 @@ function syncDualMailboxesSync(options = {}) {
 /**
  * Starts a background periodic auto-sync daemon with overlap guard
  * @param {number} [intervalMs=5000]
+ * @param {object} [options]
  * @returns {{ stop: Function }}
  */
-function startAutoSyncDaemon(intervalMs = 5000) {
+function startAutoSyncDaemon(intervalMs = 5000, options = {}) {
+  const syncFn = options && typeof options.syncFn === 'function'
+    ? options.syncFn
+    : () => syncDualMailboxes(options);
   let isSyncing = false;
   const timer = setInterval(async () => {
     if (isSyncing) return;
     isSyncing = true;
     try {
-      await syncDualMailboxes();
+      await syncFn();
     } catch (err) {
       recordAntigravityError('auto_sync_error', 'startAutoSyncDaemon', 'auto_sync', err);
     } finally {
@@ -1338,7 +1342,7 @@ const SAFE_MESSAGE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 function validateMessageId(messageId) {
   if (typeof messageId !== 'string' || !messageId.trim()) {
-    throw new Error('Invalid message ID: must be a non-empty string');
+    throw new SecurityError('Invalid message ID: must be a non-empty string');
   }
   if (
     messageId.includes('\0') ||
@@ -1347,22 +1351,22 @@ function validateMessageId(messageId) {
     messageId.includes('..') ||
     !SAFE_MESSAGE_ID_REGEX.test(messageId)
   ) {
-    throw new Error(`Invalid message ID rejected: "${messageId.replace(/\0/g, '\\0')}"`);
+    throw new SecurityError(`Invalid message ID rejected: "${messageId.replace(/\0/g, '\\0')}"`);
   }
-  return messageId;
+  return validateAgentName(messageId);
 }
 
 function resolveContainedPath(dir, fileName) {
   if (typeof fileName !== 'string' || !fileName || fileName.includes('\0')) {
-    throw new Error('Invalid envelope filename rejected');
+    throw new SecurityError('Invalid envelope filename rejected');
   }
   const resolvedDir = path.resolve(dir);
   const resolvedTarget = path.resolve(resolvedDir, fileName);
   const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
   if (!resolvedTarget.startsWith(dirPrefix)) {
-    throw new Error(`Path containment violation: "${fileName}" escapes "${resolvedDir}"`);
+    throw new SecurityError(`Path containment violation: "${fileName}" escapes "${resolvedDir}"`);
   }
-  return resolvedTarget;
+  return resolveSafePath(resolvedDir, fileName);
 }
 
 module.exports = {
