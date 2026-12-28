@@ -30,6 +30,14 @@ const VALID_TRANSPORTS = new Set([
   'dlq_retry',
   'legacy_http'
 ]);
+const VALID_FAST_QUEUE_DELIVERY_MODES = new Set([
+  ...VALID_TRANSPORTS,
+  'fast_path_memory'
+]);
+const FAST_QUEUE_DELIVERY_MODE_ALIASES = {
+  'fast-path-sse': 'fast_path_sse',
+  'fast-path-memory': 'fast_path_memory'
+};
 const VALID_A2A_STATUSES = new Set(['SUBMITTED', 'WORKING', 'COMPLETED', 'FAILED', 'CANCELED']);
 const VALID_LOCK_MODES = new Set(['async', 'sync']);
 const VALID_FAST_QUEUE_FALLBACK_REASONS = new Set(['worker_error', 'unregistered_agent', 'unregister_flush']);
@@ -43,7 +51,8 @@ const VALID_BACKGROUND_SUBSYSTEMS = new Set([
   'session_bridge',
   'antigravity_bridge',
   'pi_intercom',
-  'jules_bridge'
+  'jules_bridge',
+  'metrics_server'
 ]);
 const VALID_WAKE_CHANNELS = new Set([
   'pi-intercom-ipc',
@@ -575,10 +584,13 @@ class MetricsRegistry {
   }
 
   /**
-   * Records an in-memory fast-queue delivery event.
+   * Records an in-memory fast-queue delivery event with a bounded snake_case allowlist.
    */
-  recordFastQueueDelivery(mode = 'fast-path-memory') {
-    this.increment('intercom_fast_queue_delivered_total', { mode });
+  recordFastQueueDelivery(mode = 'fast_path_memory') {
+    const raw = String(mode || 'fast_path_memory');
+    const normalized = FAST_QUEUE_DELIVERY_MODE_ALIASES[raw] || raw;
+    const cleanMode = VALID_FAST_QUEUE_DELIVERY_MODES.has(normalized) ? normalized : 'other';
+    this.increment('intercom_fast_queue_delivered_total', { mode: cleanMode });
   }
 
   /**
@@ -1003,28 +1015,19 @@ class MetricsRegistry {
     lines.push('# HELP intercom_delivery_latency_ms Message delivery latency in milliseconds');
     lines.push('# TYPE intercom_delivery_latency_ms histogram');
     const latencies = Array.from(this.histograms.values()).filter((h) => h.name === 'intercom_delivery_latency_ms');
-    if (latencies.length === 0) {
-      for (const le of DEFAULT_LATENCY_BUCKETS) {
-        lines.push(`intercom_delivery_latency_ms_bucket{le="${le}"} 0`);
+    for (const h of latencies) {
+      const lbl = this.formatLabels(h.labels);
+      const buckets = Array.isArray(h.buckets)
+        ? h.buckets
+        : DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }));
+      for (const b of buckets) {
+        const bucketLbl = this.formatLabels({ ...h.labels, le: String(b.le) });
+        lines.push(`intercom_delivery_latency_ms_bucket${bucketLbl} ${b.count}`);
       }
-      lines.push('intercom_delivery_latency_ms_bucket{le="+Inf"} 0');
-      lines.push('intercom_delivery_latency_ms_sum 0');
-      lines.push('intercom_delivery_latency_ms_count 0');
-    } else {
-      for (const h of latencies) {
-        const lbl = this.formatLabels(h.labels);
-        const buckets = Array.isArray(h.buckets)
-          ? h.buckets
-          : DEFAULT_LATENCY_BUCKETS.map((le) => ({ le, count: 0 }));
-        for (const b of buckets) {
-          const bucketLbl = this.formatLabels({ ...h.labels, le: String(b.le) });
-          lines.push(`intercom_delivery_latency_ms_bucket${bucketLbl} ${b.count}`);
-        }
-        const infLbl = this.formatLabels({ ...h.labels, le: '+Inf' });
-        lines.push(`intercom_delivery_latency_ms_bucket${infLbl} ${h.count}`);
-        lines.push(`intercom_delivery_latency_ms_sum${lbl} ${h.sum.toFixed(2)}`);
-        lines.push(`intercom_delivery_latency_ms_count${lbl} ${h.count}`);
-      }
+      const infLbl = this.formatLabels({ ...h.labels, le: '+Inf' });
+      lines.push(`intercom_delivery_latency_ms_bucket${infLbl} ${h.count}`);
+      lines.push(`intercom_delivery_latency_ms_sum${lbl} ${h.sum.toFixed(2)}`);
+      lines.push(`intercom_delivery_latency_ms_count${lbl} ${h.count}`);
     }
 
     // 3. intercom_mailboxes_total
@@ -1306,15 +1309,31 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
   });
 
   const server = http.createServer(async (req, res) => {
+    const startMs = performance.now();
+    const method = (req.method || 'GET').toUpperCase();
+    let route = 'unmatched';
+
+    if (typeof res.on === 'function') {
+      res.on('finish', () => {
+        try {
+          const status = res.statusCode || 200;
+          const durationMs = Math.max(0, performance.now() - startMs);
+          metrics.recordHttpRequest(method, route, status, durationMs);
+        } catch {}
+      });
+    }
+
     const expectedPort = (req.socket && req.socket.localPort) || port;
     const hostCheck = validateLoopbackHost(req.headers && req.headers.host, expectedPort, expectedPort);
     if (!hostCheck.valid) {
+      route = 'host_rejected';
       res.writeHead(403, getSecurityHeaders({ 'Content-Type': 'application/json' }));
       res.end(JSON.stringify({ error: 'Forbidden: invalid Host header' }));
       return;
     }
 
     if (!isAuthorizedRequest(req, authInit.token)) {
+      route = 'unauthorized';
       res.writeHead(401, getSecurityHeaders({
         'Content-Type': 'application/json',
         'WWW-Authenticate': 'Bearer realm="intercom-global"'
@@ -1327,12 +1346,14 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
     try {
       parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
     } catch {
+      route = 'bad_request';
       res.writeHead(400, getSecurityHeaders({ 'Content-Type': 'application/json' }));
       res.end(JSON.stringify({ error: 'Bad Request' }));
       return;
     }
 
     if (parsedUrl.pathname === '/metrics' || parsedUrl.pathname === '/') {
+      route = '/metrics';
       try {
         const format = (parsedUrl.searchParams.get('format') || '').toLowerCase();
         if (format === 'json') {
@@ -1351,11 +1372,12 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
         res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
         res.end(payload);
       } catch (err) {
+        metrics.recordBackgroundError('metrics_server');
         logStructuredError({
           event: 'metrics_server_render_error',
           subsystem: 'metrics_server',
-          method: req.method,
-          route: parsedUrl.pathname,
+          method,
+          route,
           statusCode: 500,
           err
         });
@@ -1363,6 +1385,7 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
         res.end(JSON.stringify({ error: 'Internal server error' }));
       }
     } else {
+      route = 'unmatched';
       res.writeHead(404, getSecurityHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
       res.end('Not Found');
     }
@@ -1372,7 +1395,12 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
     cleanupServerAuthToken(authInit.token, authInit.ownedFiles);
   });
   server.on('error', (err) => {
-    console.error('[Metrics Server Error]:', err.message);
+    metrics.recordBackgroundError('metrics_server');
+    logStructuredError({
+      event: 'metrics_server_error',
+      subsystem: 'metrics_server',
+      err
+    });
   });
   server.listen(port, host);
   return server;

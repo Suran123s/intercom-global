@@ -232,11 +232,36 @@ test('Bearer auth: standalone startMetricsServer enforces auth, Host validation,
   assert.ok(snapshot.mailboxCounts && typeof snapshot.mailboxCounts === 'object');
   assert.ok(Array.isArray(snapshot.counters));
 
-  // Render error logs structured error to stderr and returns HTTP 500
+  // 404 unmatched route
+  const notFoundRes = await fetch(`http://127.0.0.1:${port}/does-not-exist/secret-path`, {
+    headers: { Authorization: `Bearer ${server.authToken}` }
+  });
+  assert.strictEqual(notFoundRes.status, 404);
+
+  // 400 bad request (synthetic malformed URL emitted directly on server)
+  const { EventEmitter } = require('events');
+  const badReq = new EventEmitter();
+  badReq.method = 'GET';
+  badReq.url = 'http://[invalid-url';
+  badReq.headers = {
+    host: `127.0.0.1:${port}`,
+    authorization: `Bearer ${server.authToken}`
+  };
+  badReq.socket = { localPort: port };
+  const badRes = new EventEmitter();
+  badRes.statusCode = 200;
+  badRes.writeHead = (code) => { badRes.statusCode = code; };
+  badRes.end = () => { badRes.emit('finish'); };
+  server.emit('request', badReq, badRes);
+  assert.strictEqual(badRes.statusCode, 400);
+
+  // Render error logs structured error to stderr, increments metrics_server background error, and returns HTTP 500
   const { metrics } = require('../src/core/metrics');
   const origFormat = metrics.formatPrometheusAsync;
   const origStderrWrite = process.stderr.write;
+  const origConsoleError = console.error;
   const stderrChunks = [];
+  let consoleErrorCalls = 0;
   metrics.formatPrometheusAsync = async () => {
     throw new Error('Synthetic metrics render failure');
   };
@@ -244,19 +269,50 @@ test('Bearer auth: standalone startMetricsServer enforces auth, Host validation,
     stderrChunks.push(String(chunk));
     return true;
   };
+  console.error = function interceptConsoleError() {
+    consoleErrorCalls++;
+  };
   try {
     const errRes = await fetch(`http://127.0.0.1:${port}/metrics`, {
       headers: { Authorization: `Bearer ${server.authToken}` }
     });
     assert.strictEqual(errRes.status, 500);
+
+    // Emit server error event and verify structured JSON log without console.error
+    server.emit('error', new Error('EADDRINUSE: synthetic metrics bind error'));
   } finally {
     metrics.formatPrometheusAsync = origFormat;
     process.stderr.write = origStderrWrite;
+    console.error = origConsoleError;
   }
+  assert.strictEqual(consoleErrorCalls, 0, 'startMetricsServer must not call console.error on render or server errors');
+  const parsedLogs = stderrChunks
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
   assert.ok(
-    stderrChunks.some((line) => line.includes('metrics_server_render_error') && line.includes('Synthetic metrics render failure')),
+    parsedLogs.some((rec) => rec.event === 'metrics_server_render_error' && rec.subsystem === 'metrics_server' && rec.message.includes('Synthetic metrics render failure')),
     'Expected structured error log on stderr when startMetricsServer render fails'
   );
+  assert.ok(
+    parsedLogs.some((rec) => rec.event === 'metrics_server_error' && rec.subsystem === 'metrics_server' && rec.message.includes('synthetic metrics bind error')),
+    'Expected structured error log on stderr on server.on(error)'
+  );
+
+  // Scrape /metrics and verify HTTP request counters and metrics_server background errors
+  const metricsScrape = await fetch(`http://127.0.0.1:${port}/metrics`, {
+    headers: { Authorization: `Bearer ${server.authToken}` }
+  });
+  assert.strictEqual(metricsScrape.status, 200);
+  const metricsBody = await metricsScrape.text();
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="\/metrics",status="200"\} [1-9]\d*/);
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="bad_request",status="400"\} [1-9]\d*/);
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="unauthorized",status="401"\} [1-9]\d*/);
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="host_rejected",status="403"\} [1-9]\d*/);
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="unmatched",status="404"\} [1-9]\d*/);
+  assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="\/metrics",status="500"\} [1-9]\d*/);
+  assert.ok(!metricsBody.includes('secret-path'), 'Raw 404 path must not leak into route labels');
+  assert.match(metricsBody, /intercom_background_errors_total\{subsystem="metrics_server"\} [2-9]\d*/);
 });
 
 test('Daemon lifecycle: stopDaemon in daemon.js and daemon-manager.js authenticate automatically', async (t) => {

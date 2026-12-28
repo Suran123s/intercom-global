@@ -430,7 +430,7 @@ class IntercomDaemon {
           }
         }
         if (deliveredCount > 0) {
-          metrics.recordFastQueueDelivery('fast-path-sse');
+          metrics.recordFastQueueDelivery('fast_path_sse');
         }
         metrics.recordMessageDelivered(
           envelope.type,
@@ -657,7 +657,7 @@ class IntercomDaemon {
     const latencyMs = Math.max(0.01, performance.now() - startMs);
 
     if (deliveredCount > 0) {
-      metrics.recordFastQueueDelivery('fast-path-sse');
+      metrics.recordFastQueueDelivery('fast_path_sse');
       metrics.recordMessageDelivered(envelope.type, resolvedRecipient, 'delivered_fast_path', latencyMs, 'fast_path_sse');
       return {
         status: 'DELIVERED_FAST_PATH',
