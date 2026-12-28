@@ -7,10 +7,14 @@ const {
   DIR_MODE,
   FILE_MODE,
   SecurityError,
+  retryNtfsOperation,
+  assertNoSymlinkPath,
   assertNoSymlinkPathSync,
   safeMkdirSync,
   safeWriteFileSync,
+  safeRename,
   safeRenameSync,
+  safeUnlink,
   safeUnlinkSync
 } = require('./safe-fs');
 
@@ -22,6 +26,7 @@ const O_NOFOLLOW = (!IS_WIN && fs.constants && typeof fs.constants.O_NOFOLLOW ==
 const DEFAULT_DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
 const DEFAULT_DAEMON_LOG_TAIL_BYTES = 4096;
 const DEFAULT_DAEMON_LOG_ROTATE_INTERVAL_MS = 60 * 1000;
+const DAEMON_LOG_COPY_CHUNK_BYTES = 64 * 1024; // 64 KiB
 
 /**
  * Strictly validates a TCP port input (integer number or digit-only string in 1..65535).
@@ -103,6 +108,13 @@ function closeFdSafe(fd) {
   if (fd === undefined || fd === null) return;
   try {
     fs.closeSync(fd);
+  } catch {}
+}
+
+async function closeHandleSafe(handle) {
+  if (!handle) return;
+  try {
+    await handle.close();
   } catch {}
 }
 
@@ -226,6 +238,168 @@ function rotateDaemonLogIfNeededSync(logPath, options = {}) {
   return { rotated: true, logPath, backupPath, previousSize: st.size };
 }
 
+async function copyTruncateDaemonLog(logPath, backupPath, meshDir, maxBytes) {
+  await assertNoSymlinkPath(logPath, meshDir);
+  await assertNoSymlinkPath(backupPath, meshDir);
+
+  let srcHandle;
+  let dstHandle;
+  try {
+    const readFlags = (IS_WIN || !O_NOFOLLOW)
+      ? fs.constants.O_RDONLY
+      : (fs.constants.O_RDONLY | O_NOFOLLOW);
+    try {
+      srcHandle = await retryNtfsOperation(() => fs.promises.open(logPath, readFlags));
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        throw new SecurityError(`Symlink rejected during daemon log read: "${logPath}"`);
+      }
+      throw err;
+    }
+
+    const srcStat = await srcHandle.stat();
+    if (!srcStat.isFile()) {
+      throw new SecurityError(`Non-regular file rejected for daemon log: "${logPath}"`);
+    }
+
+    const writeFlags = (IS_WIN || !O_NOFOLLOW)
+      ? (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC)
+      : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | O_NOFOLLOW);
+    try {
+      dstHandle = await retryNtfsOperation(() => fs.promises.open(backupPath, writeFlags, FILE_MODE));
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        throw new SecurityError(`Symlink rejected during daemon log backup write: "${backupPath}"`);
+      }
+      throw err;
+    }
+
+    const dstStat = await dstHandle.stat();
+    if (!dstStat.isFile()) {
+      throw new SecurityError(`Non-regular file rejected for daemon log backup: "${backupPath}"`);
+    }
+    if (!IS_WIN && (dstStat.mode & 0o777) !== FILE_MODE) {
+      await dstHandle.chmod(FILE_MODE);
+    }
+
+    const totalToCopy = srcStat.size > 0 && maxBytes > 0
+      ? Math.min(srcStat.size, maxBytes)
+      : 0;
+    const readStart = srcStat.size - totalToCopy;
+
+    if (totalToCopy > 0) {
+      const chunkBuf = Buffer.allocUnsafe(Math.min(DAEMON_LOG_COPY_CHUNK_BYTES, totalToCopy));
+      let copied = 0;
+      while (copied < totalToCopy) {
+        const toRead = Math.min(chunkBuf.length, totalToCopy - copied);
+        const { bytesRead } = await srcHandle.read(chunkBuf, 0, toRead, readStart + copied);
+        if (!bytesRead || bytesRead <= 0) break;
+        let written = 0;
+        while (written < bytesRead) {
+          const { bytesWritten } = await dstHandle.write(chunkBuf, written, bytesRead - written, null);
+          if (!bytesWritten || bytesWritten <= 0) {
+            throw new Error(`Short write while rotating daemon log backup: "${backupPath}"`);
+          }
+          written += bytesWritten;
+        }
+        copied += bytesRead;
+      }
+    }
+  } finally {
+    await closeHandleSafe(dstHandle);
+    await closeHandleSafe(srcHandle);
+  }
+
+  await assertNoSymlinkPath(logPath, meshDir);
+  if (IS_WIN || !O_NOFOLLOW) {
+    await retryNtfsOperation(() => fs.promises.truncate(logPath, 0));
+    return;
+  }
+
+  let truncHandle;
+  try {
+    truncHandle = await retryNtfsOperation(() =>
+      fs.promises.open(logPath, fs.constants.O_WRONLY | O_NOFOLLOW, FILE_MODE)
+    );
+    const st = await truncHandle.stat();
+    if (!st.isFile()) {
+      throw new SecurityError(`Non-regular file rejected for daemon log: "${logPath}"`);
+    }
+    await retryNtfsOperation(() => truncHandle.truncate(0));
+    if ((st.mode & 0o777) !== FILE_MODE) {
+      await truncHandle.chmod(FILE_MODE);
+    }
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new SecurityError(`Symlink rejected during daemon log truncate: "${logPath}"`);
+    }
+    throw err;
+  } finally {
+    await closeHandleSafe(truncHandle);
+  }
+}
+
+/**
+ * Asynchronously rotates daemon.<port>.log to daemon.<port>.log.1 if its size >= maxBytes.
+ * Uses chunked 64 KiB copy-truncate when called inside a running daemon (inPlace: true)
+ * so the event loop stays responsive without allocating a full maxBytes buffer.
+ *
+ * @param {string} logPath
+ * @param {object} [options]
+ * @param {string} [options.meshDir]
+ * @param {number} [options.maxBytes]
+ * @param {boolean} [options.inPlace=false]
+ * @returns {Promise<{ rotated: boolean, logPath: string, backupPath: string, size?: number, previousSize?: number }>}
+ */
+async function rotateDaemonLogIfNeeded(logPath, options = {}) {
+  const meshDir = (options && options.meshDir) || getMeshDir();
+  const maxBytes = getDaemonLogMaxBytes(options && options.maxBytes);
+  const inPlace = Boolean(options && options.inPlace);
+  const backupPath = `${logPath}.1`;
+
+  await assertNoSymlinkPath(logPath, meshDir);
+  await assertNoSymlinkPath(backupPath, meshDir);
+
+  let st;
+  try {
+    st = await fs.promises.lstat(logPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { rotated: false, logPath, backupPath };
+    }
+    throw err;
+  }
+
+  if (st.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected for daemon log: "${logPath}"`);
+  }
+  if (!st.isFile()) {
+    throw new SecurityError(`Non-regular file rejected for daemon log: "${logPath}"`);
+  }
+  if (st.size < maxBytes) {
+    return { rotated: false, logPath, backupPath, size: st.size };
+  }
+
+  if (!inPlace) {
+    try {
+      await retryNtfsOperation(() => safeUnlink(backupPath, { baseDir: meshDir }));
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+
+    try {
+      await retryNtfsOperation(() => safeRename(logPath, backupPath, { baseDir: meshDir }));
+      return { rotated: true, logPath, backupPath, previousSize: st.size };
+    } catch (err) {
+      const isWinLock = IS_WIN && err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES');
+      if (!isWinLock) throw err;
+    }
+  }
+
+  await copyTruncateDaemonLog(logPath, backupPath, meshDir, maxBytes);
+  return { rotated: true, logPath, backupPath, previousSize: st.size };
+}
+
 /**
  * Safely prepares meshDir, rotates daemon.<port>.log if oversized, and opens an append fd
  * with 0o600 permissions and O_NOFOLLOW on POSIX.
@@ -337,10 +511,12 @@ module.exports = {
   DEFAULT_DAEMON_LOG_MAX_BYTES,
   DEFAULT_DAEMON_LOG_TAIL_BYTES,
   DEFAULT_DAEMON_LOG_ROTATE_INTERVAL_MS,
+  DAEMON_LOG_COPY_CHUNK_BYTES,
   normalizePort,
   getDaemonLogPath,
   getDaemonLogMaxBytes,
   getDaemonLogRotateIntervalMs,
+  rotateDaemonLogIfNeeded,
   rotateDaemonLogIfNeededSync,
   openDaemonLogFdSync,
   closeFdSafe,
