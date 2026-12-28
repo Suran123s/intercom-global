@@ -8,7 +8,7 @@ const net = require('net');
 const { spawn } = require('child_process');
 const { PORT, MESH_DIR, ROOT_DIR, getMeshDir } = require('./config');
 const { isEphemeralMailboxName, retryNtfsOperationSync } = require('./core/mesh');
-const { safeAtomicWriteFileSync, FILE_MODE } = require('./core/safe-fs');
+const { safeAtomicWriteFileSync, safeReaddirSync, safeReadFileSync, FILE_MODE } = require('./core/safe-fs');
 const { getLedgerPath } = require('./core/jules-delegator');
 
 const DEFAULT_TIMEOUT_MS = 2500;
@@ -1823,6 +1823,45 @@ function countTestsAndSuites() {
   return { suitesCount, testsCount };
 }
 
+function isRegularFileEntrySync(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isFile()) return true;
+  if (entry.isDirectory() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isRealDirectoryEntrySync(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isDirectory()) return true;
+  if (entry.isFile() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isPathInsideOrEqual(targetPath, baseDir) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const baseWithSep = resolvedBase.endsWith(path.sep) ? resolvedBase : resolvedBase + path.sep;
+  if (process.platform === 'win32') {
+    const normTarget = resolvedTarget.toLowerCase();
+    return normTarget === resolvedBase.toLowerCase() || normTarget.startsWith(baseWithSep.toLowerCase());
+  }
+  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(baseWithSep);
+}
+
 /**
  * Probes local environment (package metadata, PATH harnesses, MCP tools, CLI commands, and mesh peers).
  * Executes in-memory/filesystem checks only (<10ms, zero child spawns, zero stdout).
@@ -1867,54 +1906,66 @@ function probeLocalRuntime() {
 
   try {
     const regDir = path.join(meshDir, 'registry');
-    if (fs.existsSync(regDir)) {
-      for (const f of fs.readdirSync(regDir)) {
-        if (!f.endsWith('.json') || f === 'reuse-tracker.json') continue;
-        try {
-          const card = JSON.parse(fs.readFileSync(path.join(regDir, f), 'utf8'));
-          if (card && card.name && card.status !== 'OFFLINE' && !isEphemeralMailboxName(card.name)) {
-            activePeersSet.add(sanitizeIdentifier(card.name));
-          }
-        } catch {}
-      }
+    const regEntries = safeReaddirSync(regDir, { baseDir: meshDir, withFileTypes: true });
+    for (const entry of regEntries) {
+      if (!isRegularFileEntrySync(regDir, entry)) continue;
+      const f = entry.name;
+      if (!f.endsWith('.json') || f === 'reuse-tracker.json') continue;
+      try {
+        const card = JSON.parse(safeReadFileSync(path.join(regDir, f), 'utf8', { baseDir: meshDir }));
+        if (card && card.name && card.status !== 'OFFLINE' && !isEphemeralMailboxName(card.name)) {
+          activePeersSet.add(sanitizeIdentifier(card.name));
+        }
+      } catch {}
     }
+  } catch {}
 
+  try {
     const inboxBase = path.join(meshDir, 'inbox');
-    if (fs.existsSync(inboxBase)) {
-      for (const entry of fs.readdirSync(inboxBase, { withFileTypes: true })) {
-        if (!entry.isDirectory() || isEphemeralMailboxName(entry.name)) continue;
-        activePeersSet.add(sanitizeIdentifier(entry.name));
-        const files = fs.readdirSync(path.join(inboxBase, entry.name)).filter(x => x.endsWith('.json'));
+    const inboxEntries = safeReaddirSync(inboxBase, { baseDir: meshDir, withFileTypes: true });
+    for (const entry of inboxEntries) {
+      if (!isRealDirectoryEntrySync(inboxBase, entry) || isEphemeralMailboxName(entry.name)) continue;
+      activePeersSet.add(sanitizeIdentifier(entry.name));
+      const peerInboxDir = path.join(inboxBase, entry.name);
+      try {
+        const files = safeReaddirSync(peerInboxDir, { baseDir: meshDir, withFileTypes: true })
+          .filter((e) => isRegularFileEntrySync(peerInboxDir, e) && e.name.endsWith('.json'))
+          .map((e) => e.name);
         activeTasksCount += files.length;
         totalTasksCount += files.length;
         if (files.length > 0) {
           sampleTaskId = sanitizeIdentifier(files[files.length - 1].replace(/\.json$/, '')) || sampleTaskId;
         }
-      }
+      } catch {}
     }
+  } catch {}
 
+  try {
     const handoffsDir = path.join(meshDir, 'handoffs');
-    if (fs.existsSync(handoffsDir)) {
-      const hFiles = fs.readdirSync(handoffsDir).filter(f => f.endsWith('.json'));
-      totalTasksCount += hFiles.length;
-      if (hFiles.length > 0) {
-        sampleTaskId = sanitizeIdentifier(hFiles[hFiles.length - 1].replace(/\.json$/, '')) || sampleTaskId;
-      }
+    const hFiles = safeReaddirSync(handoffsDir, { baseDir: meshDir, withFileTypes: true })
+      .filter((e) => isRegularFileEntrySync(handoffsDir, e) && e.name.endsWith('.json'))
+      .map((e) => e.name);
+    totalTasksCount += hFiles.length;
+    if (hFiles.length > 0) {
+      sampleTaskId = sanitizeIdentifier(hFiles[hFiles.length - 1].replace(/\.json$/, '')) || sampleTaskId;
     }
+  } catch {}
 
+  try {
     const dlqDir = path.join(meshDir, 'dlq');
-    if (fs.existsSync(dlqDir)) {
-      totalTasksCount += fs.readdirSync(dlqDir).filter(f => f.endsWith('.json')).length;
-    }
+    totalTasksCount += safeReaddirSync(dlqDir, { baseDir: meshDir, withFileTypes: true })
+      .filter((e) => isRegularFileEntrySync(dlqDir, e) && e.name.endsWith('.json'))
+      .length;
+  } catch {}
 
+  try {
     const julesLedgerPath = getLedgerPath();
-    if (fs.existsSync(julesLedgerPath)) {
-      const ledger = JSON.parse(fs.readFileSync(julesLedgerPath, 'utf8'));
-      if (Array.isArray(ledger.activeSessions)) {
-        activeSessionsCount = ledger.activeSessions.length;
-        if (ledger.activeSessions.length > 0 && ledger.activeSessions[0].id) {
-          sampleSessionId = sanitizeIdentifier(ledger.activeSessions[0].id) || sampleSessionId;
-        }
+    const readOpts = isPathInsideOrEqual(julesLedgerPath, meshDir) ? { baseDir: meshDir } : {};
+    const ledger = JSON.parse(safeReadFileSync(julesLedgerPath, 'utf8', readOpts));
+    if (Array.isArray(ledger.activeSessions)) {
+      activeSessionsCount = ledger.activeSessions.length;
+      if (ledger.activeSessions.length > 0 && ledger.activeSessions[0].id) {
+        sampleSessionId = sanitizeIdentifier(ledger.activeSessions[0].id) || sampleSessionId;
       }
     }
   } catch {}
@@ -1949,8 +2000,12 @@ function probeLocalRuntime() {
 
 function loadCache(cachePath = DEFAULT_CACHE_PATH) {
   try {
-    if (!fs.existsSync(cachePath)) return null;
-    const raw = fs.readFileSync(cachePath, 'utf8');
+    if (!cachePath || typeof cachePath !== 'string') return null;
+    const meshDir = path.resolve(getMeshDir());
+    const readOpts = isPathInsideOrEqual(cachePath, meshDir)
+      ? { baseDir: meshDir }
+      : {};
+    const raw = safeReadFileSync(cachePath, 'utf8', readOpts);
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
     return parsed;

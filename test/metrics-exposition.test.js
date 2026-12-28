@@ -574,4 +574,61 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
     assert.ok(!warm.includes('mode="fast-path-memory"'));
     assert.ok(!warm.includes('unbounded-custom-mode'));
   });
+
+  test('gatherFilesystemGauges and gatherFilesystemGaugesSync skip symlinked mailboxes, JSON files, and locks on POSIX', async () => {
+    if (process.platform === 'win32') return;
+
+    const reg = new MetricsRegistry(iso.meshDir);
+    const outsideDir = path.join(iso.root, 'outside-metrics');
+    fs.mkdirSync(path.join(outsideDir, 'leaked-box'), { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'leaked-box', 'msg.json'), '{}', 'utf8');
+    const outsideJson = path.join(outsideDir, 'outside.json');
+    fs.writeFileSync(outsideJson, '{}', 'utf8');
+    const outsideLockFile = path.join(outsideDir, 'outside.lock');
+    fs.writeFileSync(outsideLockFile, 'lock', 'utf8');
+    const outsideLockDir = path.join(outsideDir, 'outside-dir.lock');
+    fs.mkdirSync(outsideLockDir, { recursive: true });
+
+    // Legitimate mesh entries
+    const realInbox = path.join(iso.meshDir, 'inbox', 'real-agent');
+    fs.mkdirSync(realInbox, { recursive: true });
+    fs.writeFileSync(path.join(realInbox, 'm1.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(realInbox, '.tmp-ignore.json'), '{}', 'utf8');
+    // Planted symlinked message and symlinked mailbox
+    fs.symlinkSync(outsideJson, path.join(realInbox, 'linked-msg.json'), 'file');
+    fs.symlinkSync(path.join(outsideDir, 'leaked-box'), path.join(iso.meshDir, 'inbox', 'linked-agent'), 'dir');
+
+    // DLQ and poison with legitimate files + planted symlinks
+    const dlqDir = path.join(iso.meshDir, 'dlq');
+    const poisonDir = path.join(dlqDir, 'poison');
+    fs.mkdirSync(poisonDir, { recursive: true });
+    fs.writeFileSync(path.join(dlqDir, 'd1.json'), '{}', 'utf8');
+    fs.symlinkSync(outsideJson, path.join(dlqDir, 'linked-d.json'), 'file');
+    fs.writeFileSync(path.join(poisonDir, 'p1.json'), '{}', 'utf8');
+    fs.symlinkSync(outsideJson, path.join(poisonDir, 'linked-p.json'), 'file');
+
+    // Locks with legitimate CAS lock dir + regular lock file + planted symlinked locks
+    const locksDir = path.join(iso.meshDir, 'locks');
+    fs.mkdirSync(path.join(locksDir, 'real-cas.lock'), { recursive: true });
+    fs.writeFileSync(path.join(locksDir, 'real-file.lock'), '1', 'utf8');
+    fs.symlinkSync(outsideLockFile, path.join(locksDir, 'linked-file.lock'), 'file');
+    fs.symlinkSync(outsideLockDir, path.join(locksDir, 'linked-dir.lock'), 'dir');
+
+    const asyncSnap = await reg.gatherFilesystemGauges(iso.meshDir, {
+      includeMailboxCounts: true,
+      forceRefresh: true
+    });
+    assert.equal(asyncSnap.activeMailboxes, 1);
+    assert.deepEqual(Array.from(asyncSnap.mailboxCounts.entries()), [['real-agent', 1]]);
+    assert.equal(asyncSnap.dlqCount, 1);
+    assert.equal(asyncSnap.dlqPoisonCount, 1);
+    assert.equal(asyncSnap.activeLocks, 2);
+
+    const syncSnap = reg.gatherFilesystemGaugesSync(iso.meshDir, { includeMailboxCounts: true });
+    assert.equal(syncSnap.activeMailboxes, 1);
+    assert.deepEqual(Array.from(syncSnap.mailboxCounts.entries()), [['real-agent', 1]]);
+    assert.equal(syncSnap.dlqCount, 1);
+    assert.equal(syncSnap.dlqPoisonCount, 1);
+    assert.equal(syncSnap.activeLocks, 2);
+  });
 });

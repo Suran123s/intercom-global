@@ -21,6 +21,7 @@ const {
   purifyScrapedData,
   fetchWithTimeout,
   scrapeUrl,
+  probeLocalRuntime,
   loadCache,
   saveCacheAtomic,
   isCacheFresh,
@@ -837,4 +838,125 @@ test('Hardened purifier prevents ReDoS on repeated unclosed tags and strips trai
   purifyContent(repeatedStarts, { format: 'text' });
   const elapsedMs = Date.now() - startMs;
   assert.ok(elapsedMs < 500, `Expected linear-time HTML_LIKE_RE/decoded tag scan, took ${elapsedMs}ms`);
+});
+
+test('Live scraper probeLocalRuntime and loadCache ignore symlinked mesh entries and symlinked cache files on POSIX', (t) => {
+  if (process.platform === 'win32') return;
+
+  const root = makeTempDir('intercom-scraper-symlink-');
+  const meshDir = path.join(root, 'mesh');
+  const outsideDir = path.join(root, 'outside');
+  const prevMeshDir = process.env.INTERCOM_MESH_DIR;
+  const prevLedgerFile = process.env.JULES_LEDGER_FILE;
+
+  t.after(() => {
+    if (prevMeshDir === undefined) {
+      delete process.env.INTERCOM_MESH_DIR;
+    } else {
+      process.env.INTERCOM_MESH_DIR = prevMeshDir;
+    }
+    if (prevLedgerFile === undefined) {
+      delete process.env.JULES_LEDGER_FILE;
+    } else {
+      process.env.JULES_LEDGER_FILE = prevLedgerFile;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  process.env.INTERCOM_MESH_DIR = meshDir;
+  delete process.env.JULES_LEDGER_FILE;
+
+  // Outside secret files and directories that must never leak
+  fs.mkdirSync(path.join(outsideDir, 'secret-inbox'), { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, 'secret-inbox', 'leaked-task-999.json'), '{}', 'utf8');
+  const outsideCard = path.join(outsideDir, 'secret-card.json');
+  fs.writeFileSync(outsideCard, JSON.stringify({ name: 'leaked-peer', status: 'ONLINE' }), 'utf8');
+  const outsideTask = path.join(outsideDir, 'leaked-handoff-777.json');
+  fs.writeFileSync(outsideTask, '{}', 'utf8');
+  const outsideDlq = path.join(outsideDir, 'leaked-dlq.json');
+  fs.writeFileSync(outsideDlq, '{}', 'utf8');
+  const outsideLedger = path.join(outsideDir, 'secret-ledger.json');
+  fs.writeFileSync(outsideLedger, JSON.stringify({ activeSessions: [{ id: 'leaked-sess-999' }] }), 'utf8');
+  const outsideCache = path.join(outsideDir, 'secret-cache.json');
+  fs.writeFileSync(outsideCache, JSON.stringify({ secret: true, syncedAtEpochMs: Date.now() }), 'utf8');
+
+  // Legitimate mesh entries + planted symlinks
+  fs.mkdirSync(path.join(meshDir, 'registry'), { recursive: true });
+  fs.writeFileSync(
+    path.join(meshDir, 'registry', 'real-peer.json'),
+    JSON.stringify({ name: 'real-peer', status: 'ONLINE' }),
+    'utf8'
+  );
+  fs.symlinkSync(outsideCard, path.join(meshDir, 'registry', 'linked-card.json'), 'file');
+
+  fs.mkdirSync(path.join(meshDir, 'inbox', 'real-inbox'), { recursive: true });
+  fs.writeFileSync(path.join(meshDir, 'inbox', 'real-inbox', 'real-task-001.json'), '{}', 'utf8');
+  fs.symlinkSync(outsideTask, path.join(meshDir, 'inbox', 'real-inbox', 'linked-task-002.json'), 'file');
+  fs.symlinkSync(path.join(outsideDir, 'secret-inbox'), path.join(meshDir, 'inbox', 'linked-peer'), 'dir');
+
+  fs.mkdirSync(path.join(meshDir, 'handoffs'), { recursive: true });
+  fs.writeFileSync(path.join(meshDir, 'handoffs', 'real-handoff-001.json'), '{}', 'utf8');
+  fs.symlinkSync(outsideTask, path.join(meshDir, 'handoffs', 'linked-handoff.json'), 'file');
+
+  fs.mkdirSync(path.join(meshDir, 'dlq'), { recursive: true });
+  fs.writeFileSync(path.join(meshDir, 'dlq', 'real-dlq-001.json'), '{}', 'utf8');
+  fs.symlinkSync(outsideDlq, path.join(meshDir, 'dlq', 'linked-dlq.json'), 'file');
+
+  const meshLedgerPath = path.join(meshDir, 'jules-ledger.json');
+  fs.symlinkSync(outsideLedger, meshLedgerPath, 'file');
+
+  const stats = probeLocalRuntime();
+  assert.ok(stats.activePeers.includes('real-peer'), 'Legitimate registry peer must be collected');
+  assert.ok(stats.activePeers.includes('real-inbox'), 'Legitimate inbox peer must be collected');
+  assert.equal(stats.activePeers.includes('leaked-peer'), false, 'Symlinked registry card must not leak');
+  assert.equal(stats.activePeers.includes('linked-peer'), false, 'Symlinked inbox directory must not leak');
+  assert.equal(stats.activeTasksCount, 1, 'Only legitimate regular inbox task file must be counted');
+  assert.equal(stats.totalTasksCount, 3, 'Only legitimate inbox + handoff + dlq regular files must be counted');
+  assert.notEqual(stats.sampleTaskId, 'leaked-task-999');
+  assert.notEqual(stats.sampleTaskId, 'linked-handoff');
+  assert.equal(stats.activeSessionsCount, 0, 'Symlinked jules-ledger.json ledger must be ignored');
+  assert.notEqual(stats.sampleSessionId, 'leaked-sess-999');
+
+  // Legitimate regular jules-ledger.json inside meshDir is read
+  fs.unlinkSync(meshLedgerPath);
+  fs.writeFileSync(meshLedgerPath, JSON.stringify({ activeSessions: [{ id: 'mesh-sess-101' }] }), 'utf8');
+  const meshLedgerStats = probeLocalRuntime();
+  assert.equal(meshLedgerStats.activeSessionsCount, 1, 'Regular jules-ledger.json inside meshDir must be read');
+  assert.equal(meshLedgerStats.sampleSessionId, 'mesh-sess-101');
+
+  // External JULES_LEDGER_FILE outside meshDir: regular file is read, symlink is rejected
+  const externalRegularLedger = path.join(root, 'external-regular-ledger.json');
+  fs.writeFileSync(externalRegularLedger, JSON.stringify({ activeSessions: [{ id: 'ext-sess-202' }] }), 'utf8');
+  process.env.JULES_LEDGER_FILE = externalRegularLedger;
+  const externalLedgerStats = probeLocalRuntime();
+  assert.equal(externalLedgerStats.activeSessionsCount, 1, 'Regular JULES_LEDGER_FILE outside meshDir must be read');
+  assert.equal(externalLedgerStats.sampleSessionId, 'ext-sess-202');
+
+  const externalLinkedLedger = path.join(root, 'external-linked-ledger.json');
+  fs.symlinkSync(outsideLedger, externalLinkedLedger, 'file');
+  process.env.JULES_LEDGER_FILE = externalLinkedLedger;
+  const externalLinkedStats = probeLocalRuntime();
+  assert.equal(externalLinkedStats.activeSessionsCount, 0, 'Symlinked JULES_LEDGER_FILE outside meshDir must be ignored');
+  assert.notEqual(externalLinkedStats.sampleSessionId, 'leaked-sess-999');
+  delete process.env.JULES_LEDGER_FILE;
+
+  // loadCache: symlinked purified-live-cache.json inside meshDir returns null
+  const linkedMeshCache = path.join(meshDir, 'purified-live-cache.json');
+  fs.symlinkSync(outsideCache, linkedMeshCache, 'file');
+  assert.equal(loadCache(linkedMeshCache), null);
+
+  // loadCache: cache traversing a symlinked parent inside meshDir returns null
+  const linkedParent = path.join(meshDir, 'linked-cache-dir');
+  fs.symlinkSync(outsideDir, linkedParent, 'dir');
+  assert.equal(loadCache(path.join(linkedParent, 'secret-cache.json')), null);
+
+  // loadCache: custom INTERCOM_SCRAPE_CACHE outside meshDir rejects symlink but loads regular file
+  const customLinkedCache = path.join(root, 'custom-linked-cache.json');
+  fs.symlinkSync(outsideCache, customLinkedCache, 'file');
+  assert.equal(loadCache(customLinkedCache), null);
+
+  const customRegularCache = path.join(root, 'custom-regular-cache.json');
+  fs.writeFileSync(customRegularCache, JSON.stringify({ ok: true, syncedAtEpochMs: 12345 }), 'utf8');
+  const loaded = loadCache(customRegularCache);
+  assert.deepEqual(loaded, { ok: true, syncedAtEpochMs: 12345 });
 });
