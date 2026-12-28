@@ -535,7 +535,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInboxAsync(agent, { limit, excludeExpired: true });
+        const envelopes = await readInboxAsync(agent, { limit, deliverableOnly: true });
         const sliced = envelopes.slice(0, limit);
 
         if (shouldAck && sliced.length > 0) {
@@ -720,7 +720,7 @@ function createMcpToolHandler(options = {}) {
           }
         }
 
-        const envelopes = await readInboxAsync(forAgent, { excludeExpired: true });
+        const envelopes = await readInboxAsync(forAgent, { deliverableOnly: true });
         const formatted = envelopes.map(e => {
           const raw = (e && typeof e.toJSON === 'function') ? e.toJSON() : e;
           return {
