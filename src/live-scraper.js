@@ -147,7 +147,9 @@ const HTML_NAMED_ENTITIES = {
   rdquo: '"',
   copy: '(c)',
   reg: '(R)',
-  trade: '(TM)'
+  trade: '(TM)',
+  colon: ':',
+  semi: ';'
 };
 
 const CONFUSABLE_CHAR_MAP = {
@@ -214,10 +216,12 @@ function decodeHtmlEntities(input) {
   });
 }
 
+const MAX_HREF_ENTITY_DECODE_PASSES = 16;
+
 function decodeHrefEntities(input) {
   if (typeof input !== 'string') return '';
   let decoded = input;
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < MAX_HREF_ENTITY_DECODE_PASSES; pass++) {
     const next = decoded.replace(/&([a-zA-Z0-9]+;|#\d+;?|#x[0-9a-fA-F]+;?)/g, (match, rawEntity) => {
       const entity = rawEntity.endsWith(';') ? rawEntity.slice(0, -1) : rawEntity;
       const lower = entity.toLowerCase();
@@ -346,7 +350,136 @@ function collapseWhitespace(input) {
     .trim();
 }
 
-const AD_CHROME_ATTR_RE = /(?:(?:class|id)\s*=\s*(?:["'][^"']*\b(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b[^"']*["']|(?:ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad)\b)|style\s*=\s*(?:["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?=\s*;|\s*$|\s*["'])|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*!important)?(?=\s*;|\s*$|\s*["']))[^"']*["']|(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=\s*;|\s*$)|font-size\s*:\s*0(?:px|em|rem|%)?(?=\s*;|\s*$)))|(?:^|\s)hidden(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=\s|$)|aria-hidden\s*=\s*(?:["']\s*true\s*["']|true\b))/i;
+function isSafeHttpUrl(rawDest) {
+  if (typeof rawDest !== 'string') return false;
+  let trimmed = stripControlAndInvisible(rawDest).trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('<')) {
+    const closeIdx = trimmed.indexOf('>');
+    if (closeIdx === -1) return false;
+    trimmed = trimmed.slice(1, closeIdx).trim();
+  } else {
+    const wsIdx = trimmed.search(/\s/);
+    if (wsIdx !== -1) {
+      trimmed = trimmed.slice(0, wsIdx);
+    }
+  }
+  if (!trimmed) return false;
+  const compact = trimmed.replace(/[\u0000-\u0020]+/g, '');
+  try {
+    const parsed = new URL(compact);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Replaces non-HTTP(S) Markdown links `[label](dest)` and `![label](dest)` with plain label text,
+ * while preserving escaped brackets (`\[`, `\]`, `\\`) inside valid HTTP(S) links in linear time.
+ * @param {string} input
+ * @returns {string}
+ */
+function sanitizeMarkdownLinks(input) {
+  if (typeof input !== 'string' || !input.includes(']')) return typeof input === 'string' ? input : '';
+  const len = input.length;
+  // Precompute matching ')' offset for each '(' in O(n) so an unclosed earlier '('
+  // never skips sanitizing later links and never causes quadratic rescanning.
+  const matchingClose = new Int32Array(len);
+  matchingClose.fill(-1);
+  const parenStack = [];
+  for (let k = 0; k < len; k++) {
+    const c = input[k];
+    if (c === '\\' && k + 1 < len) {
+      k += 1;
+      continue;
+    }
+    if (c === '(') parenStack.push(k);
+    else if (c === ')' && parenStack.length > 0) {
+      matchingClose[parenStack.pop()] = k;
+    }
+  }
+
+  let out = '';
+  const stack = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+    if (ch === '\\' && i + 1 < len) {
+      out += ch + input[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === '!' && i + 1 < len && input[i + 1] === '[') {
+      stack.push({ start: out.length, labelStart: out.length + 2, isImage: true });
+      out += '![';
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push({ start: out.length, labelStart: out.length + 1, isImage: false });
+      out += '[';
+      i += 1;
+      continue;
+    }
+    if (ch === ']' && stack.length > 0) {
+      const entry = stack.pop();
+      if (i + 1 < len && input[i + 1] === '(') {
+        const closeIdx = matchingClose[i + 1];
+        if (closeIdx !== -1) {
+          const destRaw = input.slice(i + 2, closeIdx);
+          if (isSafeHttpUrl(destRaw)) {
+            out += input.slice(i, closeIdx + 1);
+          } else {
+            const label = out.slice(entry.labelStart);
+            out = out.slice(0, entry.start) + label;
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      out += ']';
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+const AD_CHROME_CLASS_ID_TOKENS = 'ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad';
+const HIDDEN_STYLE_DECL_PATTERN = [
+  '(?<![a-z-])display\\s*:\\s*none',
+  '(?<![a-z-])visibility\\s*:\\s*hidden',
+  '(?<![a-z-])opacity\\s*:\\s*(?:0(?:\\.0+)?|\\.0+)(?:\\s*!important)?(?=\\s*;|\\s*$|\\s*["\'])',
+  '(?<![a-z-])font-size\\s*:\\s*(?:0(?:\\.0+)?|\\.0+)(?:px|em|rem|pt|%|vh|vw)?(?:\\s*!important)?(?=\\s*;|\\s*$|\\s*["\'])',
+  '(?<![a-z-])clip-path\\s*:\\s*inset\\(\\s*100%(?:\\s+[^)]*)?\\)',
+  '(?<![a-z-])color\\s*:\\s*transparent(?:\\s*!important)?(?=\\s*;|\\s*$|\\s*["\'])',
+  '(?<![a-z-])transform\\s*:\\s*scale(?:[xyz3d]*)?\\(\\s*(?:0(?:\\.0+)?|\\.0+)(?:\\s*,\\s*(?:0(?:\\.0+)?|\\.0+))*\\s*\\)'
+].join('|');
+
+const AD_CHROME_ATTR_RE = new RegExp(
+  `(?:(?:class|id)\\s*=\\s*(?:["'][^"']*\\b(?:${AD_CHROME_CLASS_ID_TOKENS})\\b[^"']*["']|(?:${AD_CHROME_CLASS_ID_TOKENS})\\b)|style\\s*=\\s*(?:["'][^"']*(?:${HIDDEN_STYLE_DECL_PATTERN})[^"']*["']|(?:${HIDDEN_STYLE_DECL_PATTERN}))|(?:^|\\s)hidden(?:\\s*=\\s*(?:["'][^"']*["']|[^\\s>]+))?(?=\\s|$)|aria-hidden\\s*=\\s*(?:["']\\s*true\\s*["']|true\\b))`,
+  'i'
+);
+
+const VOID_HTML_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr'
+]);
+
+function isAdOrHiddenAttrs(attrs) {
+  if (!attrs) return false;
+  if (AD_CHROME_ATTR_RE.test(attrs)) return true;
+  if (attrs.includes('&')) {
+    const decoded = stripControlAndInvisible(decodeHrefEntities(attrs));
+    if (AD_CHROME_ATTR_RE.test(decoded)) return true;
+  }
+  return false;
+}
 
 const HTML_TAG_NAMES_PATTERN = [
   'html', 'head', 'body', 'title', 'base', 'link', 'meta', 'style',
@@ -366,7 +499,7 @@ const HTML_TAG_NAMES_PATTERN = [
 ].join('|');
 
 const HTML_LIKE_RE = new RegExp(
-  `<!doctype\\b|<!--[\\s\\S]*?--!?>|<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/>]|$)|<[a-z][a-z0-9:-]*[\\s/][^<>]*\\bon[a-z]+\\s*=`,
+  `<!doctype\\b|<!--|<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/>]|$)|<[a-z][a-z0-9:-]*[\\s/][^<>]*\\bon[a-z]+\\s*=`,
   'i'
 );
 
@@ -388,6 +521,132 @@ function looksLikeHtml(str) {
 
 const TAG_ATTRS_PATTERN = '(?:[^<>"\']|"[^"]*"|\'[^\']*\')*';
 
+function stripHiddenElements(text) {
+  if (typeof text !== 'string' || !text.includes('<')) return text;
+  const len = text.length;
+  let out = '';
+  let i = 0;
+  let noMoreDoubleQuote = false;
+  let noMoreSingleQuote = false;
+  const unclosedTags = new Set();
+
+  function findTagEnd(startIdx) {
+    let j = startIdx;
+    let quote = null;
+    let firstGt = -1;
+    while (j < len) {
+      const ch = text[j];
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        } else if (ch === '>' && firstGt === -1) {
+          firstGt = j;
+        }
+      } else {
+        if (ch === '>' ) return j;
+        if (ch === '"' && !noMoreDoubleQuote) {
+          quote = '"';
+        } else if (ch === "'" && !noMoreSingleQuote) {
+          quote = "'";
+        }
+      }
+      j += 1;
+    }
+    if (quote === '"') noMoreDoubleQuote = true;
+    else if (quote === "'") noMoreSingleQuote = true;
+    return firstGt;
+  }
+
+  while (i < len) {
+    const ltIdx = text.indexOf('<', i);
+    if (ltIdx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, ltIdx);
+    const openMatch = text.slice(ltIdx, ltIdx + 64).match(/^<([a-z][a-z0-9:-]*)(?=[\s/>])/i);
+    if (!openMatch) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const tagName = openMatch[1];
+    const tagLower = tagName.toLowerCase();
+    const afterNameIdx = ltIdx + 1 + tagName.length;
+    const gtIdx = findTagEnd(afterNameIdx);
+    if (gtIdx === -1) {
+      out += text.slice(ltIdx);
+      break;
+    }
+    const rawAttrs = text.slice(afterNameIdx, gtIdx);
+    const isSelfClosing = /\/\s*$/.test(rawAttrs);
+    const attrs = isSelfClosing ? rawAttrs.replace(/\/\s*$/, '') : rawAttrs;
+
+    if (!isAdOrHiddenAttrs(attrs)) {
+      out += text.slice(ltIdx, gtIdx + 1);
+      i = gtIdx + 1;
+      continue;
+    }
+
+    if (isSelfClosing || VOID_HTML_TAGS.has(tagLower)) {
+      out += ' ';
+      i = gtIdx + 1;
+      continue;
+    }
+
+    if (unclosedTags.has(tagLower)) {
+      out += ' ';
+      i = gtIdx + 1;
+      continue;
+    }
+
+    // Walk forward to find matching closing tag for this hidden element
+    let depth = 1;
+    let scan = gtIdx + 1;
+    let matchedEnd = -1;
+    while (scan < len && depth > 0) {
+      const nextLt = text.indexOf('<', scan);
+      if (nextLt === -1) break;
+      const head = text.slice(nextLt, nextLt + tagName.length + 4);
+      const closeRe = new RegExp(`^<\\/${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|>)`, 'i');
+      if (closeRe.test(head)) {
+        const closeGt = text.indexOf('>', nextLt + 2 + tagName.length);
+        if (closeGt === -1) break;
+        depth -= 1;
+        scan = closeGt + 1;
+        if (depth === 0) {
+          matchedEnd = scan;
+          break;
+        }
+        continue;
+      }
+      const sameOpenRe = new RegExp(`^<${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\s/>])`, 'i');
+      if (sameOpenRe.test(head)) {
+        const innerGt = findTagEnd(nextLt + 1 + tagName.length);
+        if (innerGt === -1) break;
+        const innerRawAttrs = text.slice(nextLt + 1 + tagName.length, innerGt);
+        if (!/\/\s*$/.test(innerRawAttrs)) {
+          depth += 1;
+        }
+        scan = innerGt + 1;
+        continue;
+      }
+      scan = nextLt + 1;
+    }
+
+    if (matchedEnd !== -1) {
+      out += ' ';
+      i = matchedEnd;
+    } else {
+      unclosedTags.add(tagLower);
+      out += ' ';
+      i = gtIdx + 1;
+    }
+  }
+
+  return out;
+}
+
 function stripExecutableAndChromeBlocks(text) {
   let out = text;
   const strippedBlockTags = [
@@ -395,14 +654,20 @@ function stripExecutableAndChromeBlocks(text) {
     'iframe', 'object', 'embed', 'canvas'
   ];
   for (const tag of strippedBlockTags) {
+    // 1. Strip quote-aware self-closing executable tags first so they never truncate trailing content
+    const selfCloseRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}\\/>`, 'gi');
+    out = out.replace(selfCloseRegex, ' ');
+    // 2. Strip closed executable blocks before fallback self-close matching so quoted "/>" in attributes cannot defeat block removal
     const blockRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}>[\\s\\S]*?<\\/${tag}(?:\\s${TAG_ATTRS_PATTERN})?>`, 'gi');
     out = out.replace(blockRegex, ' ');
     const fallbackBlockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s[^>]*)?>`, 'gi');
     out = out.replace(fallbackBlockRegex, ' ');
-    const selfCloseRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}\\/?>`, 'gi');
-    out = out.replace(selfCloseRegex, ' ');
-    const fallbackSelfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
+    // 3. Fallback for malformed self-closing tags without a closing tag
+    const fallbackSelfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/>`, 'gi');
     out = out.replace(fallbackSelfCloseRegex, ' ');
+    // 4. Truncate any remaining unclosed opening block tag through the end of input
+    const unclosedOpenRegex = new RegExp(`<${tag}\\b(?:[\\s/>][\\s\\S]*|$)`, 'gi');
+    out = out.replace(unclosedOpenRegex, ' ');
   }
 
   // Strip balanced layout chrome tags innermost-first (bounded passes, linear per match)
@@ -416,18 +681,8 @@ function stripExecutableAndChromeBlocks(text) {
     }
   }
 
-  // Strip hidden/ad/tracking containers safely without nested attribute backtracking
-  for (const tag of ['div', 'section', 'span', 'p', 'ul', 'li', 'article']) {
-    const re = new RegExp(`<${tag}\\b(${TAG_ATTRS_PATTERN})>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
-    let prev;
-    for (let pass = 0; pass < 5; pass++) {
-      prev = out;
-      out = out.replace(re, (full, attrs) => (AD_CHROME_ATTR_RE.test(attrs) ? ' ' : full));
-      if (out === prev) break;
-    }
-    const fallbackRe = new RegExp(`<${tag}\\b([^>]*)>((?:(?!<${tag}\\b)[\\s\\S])*?)<\\/${tag}\\s*>`, 'gi');
-    out = out.replace(fallbackRe, (full, attrs) => (AD_CHROME_ATTR_RE.test(attrs) ? ' ' : full));
-  }
+  // Strip hidden/ad/tracking elements across all HTML tag names
+  out = stripHiddenElements(out);
   return out;
 }
 
@@ -442,8 +697,8 @@ function purifyHtmlInternal(rawHtml) {
 
   let text = stripControlAndInvisible(rawHtml);
 
-  // 1. Strip HTML comments (including HTML5 --!> comment closers)
-  text = text.replace(/<!--[\s\S]*?--!?>/g, ' ');
+  // 1. Strip HTML comments (including HTML5 --!> comment closers and unclosed <!-- tails)
+  text = text.replace(/<!--[\s\S]*?--!?>/g, ' ').replace(/<!--[\s\S]*$/g, ' ');
 
   // 2-3. Strip executable, styling, media-chrome, layout boilerplate, and ad/hidden containers
   text = stripExecutableAndChromeBlocks(text);
@@ -470,7 +725,8 @@ function purifyHtmlInternal(rawHtml) {
     }
     const cleanedHref = stripTrackingParamsFromText(compactHref)
       .replace(/\(/g, '%28')
-      .replace(/\)/g, '%29');
+      .replace(/\)/g, '%29')
+      .replace(/&/g, '&amp;');
     if (!label) return cleanedHref;
     const escapedLabel = label
       .replace(/&(?:#0*(?:91|92|93)|#x0*(?:5b|5c|5d));/gi, (m) => decodeHtmlEntities(m))
@@ -495,10 +751,10 @@ function purifyHtmlInternal(rawHtml) {
   text = decodeHtmlEntities(text);
   text = stripControlAndInvisible(text);
   if (/<!--/.test(text)) {
-    text = text.replace(/<!--[\s\S]*?--!?>/g, ' ');
+    text = text.replace(/<!--[\s\S]*?--!?>/g, ' ').replace(/<!--[\s\S]*$/g, ' ');
   }
   if (text.includes('<')) {
-    if (DECODED_EXEC_OR_CHROME_RE.test(text)) {
+    if (DECODED_EXEC_OR_CHROME_RE.test(text) || isAdOrHiddenAttrs(text)) {
       text = stripExecutableAndChromeBlocks(text);
     }
     text = text
@@ -508,6 +764,7 @@ function purifyHtmlInternal(rawHtml) {
       .replace(DECODED_DANGEROUS_ATTR_TAG_RE, ' ');
     text = stripControlAndInvisible(text);
   }
+  text = sanitizeMarkdownLinks(text);
   text = stripTrackingParamsFromText(text);
   const inj = stripPromptInjections(text);
   return {
@@ -585,6 +842,7 @@ function purifyContent(rawInput, options = {}) {
   }
 
   let text = stripControlAndInvisible(decodeHtmlEntities(str));
+  text = sanitizeMarkdownLinks(text);
   text = stripTrackingParamsFromText(text);
   const inj = stripPromptInjections(text);
   const content = collapseWhitespace(inj.text);
@@ -599,22 +857,26 @@ function purifyStringValue(str) {
     return { value: res.content, strippedInjections: res.strippedInjections };
   }
   let text = stripControlAndInvisible(decodeHtmlEntities(str));
+  text = sanitizeMarkdownLinks(text);
   text = stripTrackingParamsFromText(text);
   const inj = stripPromptInjections(text);
   return { value: collapseWhitespace(inj.text), strippedInjections: inj.strippedCount };
 }
 
-function purifyJsonValue(value, seen = new WeakSet()) {
+const MAX_JSON_PURIFY_DEPTH = 64;
+
+function purifyJsonValue(value, seen = new WeakSet(), depth = 0) {
   let strippedInjections = 0;
   if (typeof value === 'string') {
     return purifyStringValue(value);
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) return { value: '[Circular]', strippedInjections: 0 };
+    if (depth >= MAX_JSON_PURIFY_DEPTH) return { value: '[MaxDepth]', strippedInjections: 0 };
     seen.add(value);
     const out = [];
     for (const item of value) {
-      const res = purifyJsonValue(item, seen);
+      const res = purifyJsonValue(item, seen, depth + 1);
       strippedInjections += res.strippedInjections;
       out.push(res.value);
     }
@@ -622,6 +884,7 @@ function purifyJsonValue(value, seen = new WeakSet()) {
   }
   if (value && typeof value === 'object') {
     if (seen.has(value)) return { value: '[Circular]', strippedInjections: 0 };
+    if (depth >= MAX_JSON_PURIFY_DEPTH) return { value: '[MaxDepth]', strippedInjections: 0 };
     seen.add(value);
     const out = {};
     for (const [k, v] of Object.entries(value)) {
@@ -631,7 +894,7 @@ function purifyJsonValue(value, seen = new WeakSet()) {
       if (!cleanKey || cleanKey === '__proto__' || cleanKey === 'constructor' || cleanKey === 'prototype') {
         continue;
       }
-      const res = purifyJsonValue(v, seen);
+      const res = purifyJsonValue(v, seen, depth + 1);
       strippedInjections += res.strippedInjections;
       out[cleanKey] = res.value;
     }
@@ -1634,15 +1897,26 @@ async function scrapeUrl(url, options = {}) {
   }
 
   if (res.json !== undefined) {
-    const purified = purifyContent(res.json, { format: 'json', withStats: true });
-    return {
-      ok: true,
-      url,
-      format: 'json',
-      content: purified.content,
-      json: JSON.parse(purified.content),
-      strippedInjections: purified.stats.strippedInjections
-    };
+    try {
+      const purified = purifyContent(res.json, { format: 'json', withStats: true });
+      return {
+        ok: true,
+        url,
+        format: 'json',
+        content: purified.content,
+        json: JSON.parse(purified.content),
+        strippedInjections: purified.stats.strippedInjections
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        url,
+        format: 'json',
+        content: '',
+        strippedInjections: 0,
+        error: err?.message || 'JSON purification failed'
+      };
+    }
   }
 
   const purified = purifyContent(res.bodyText, { format: 'auto', withStats: true });
