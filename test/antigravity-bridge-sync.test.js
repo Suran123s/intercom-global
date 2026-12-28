@@ -336,7 +336,7 @@ test('Cross-workspace readAntigravityInboxSync and Python check_inbox omit tombs
     'msgs = mod.check_inbox("antigravity")',
     'print(json.dumps([m.get("id") for m in msgs]))'
   ].join('\n');
-  const pyOut = execFileSync('python3', ['-c', pyCode], {
+  const pyOut = execFileSync('python3', ['-B', '-c', pyCode], {
     cwd: workspaceA,
     env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
     encoding: 'utf8'
@@ -892,7 +892,7 @@ test('readAntigravityInboxSync (fresh & cached) and Python check_inbox filter re
     'msgs = mod.check_inbox("antigravity")',
     'print(json.dumps([m.get("id") for m in msgs]))'
   ].join('\n');
-  const pyOut = execFileSync('python3', ['-c', pyCode], {
+  const pyOut = execFileSync('python3', ['-B', '-c', pyCode], {
     cwd: workspaceRoot,
     env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
     encoding: 'utf8'

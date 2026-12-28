@@ -13,6 +13,10 @@ Thumbs.db
 # Logs
 *.log
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Mesh runtime mailboxes (keep directory, ignore transient user messages)
 mesh/*.json
 mesh/*.pid
