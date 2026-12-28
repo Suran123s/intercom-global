@@ -36,7 +36,7 @@ const {
   safeAtomicWriteFileSync,
   isActiveTempFile
 } = require('./safe-fs');
-const { metrics } = require('./metrics');
+const { metrics, logStructuredError } = require('./metrics');
 
 function sleepSyncSafe(ms) {
   return safeFsSleepSyncSafe(ms);
@@ -1221,7 +1221,14 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
         invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
-        console.error(`[intercom-mesh] legacy mailbox sync migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`);
+        metrics.recordBackgroundError('compaction');
+        logStructuredError({
+          event: 'legacy_mailbox_migration_error',
+          subsystem: 'compaction',
+          operation: 'migrate_legacy_mailbox_sync',
+          err,
+          message: `Legacy mailbox sync migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`
+        });
       }
       return count;
     }, lockOpts);
@@ -1296,7 +1303,14 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
         invalidateInboxCache(inboxDir);
       } catch (err) {
         if (err instanceof SecurityError) throw err;
-        console.error(`[intercom-mesh] legacy mailbox async migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`);
+        metrics.recordBackgroundError('compaction');
+        logStructuredError({
+          event: 'legacy_mailbox_migration_error',
+          subsystem: 'compaction',
+          operation: 'migrate_legacy_mailbox_async',
+          err,
+          message: `Legacy mailbox async migration failed for "${clean}": ${err && err.message ? err.message : String(err)}`
+        });
       }
       return count;
     }, lockOpts);
@@ -1874,11 +1888,25 @@ async function compactDlqStoreAsync({
           });
         } catch (err) {
           if (err instanceof SecurityError) {
-            console.error(`[compactDlqStoreAsync] Skipping unsafe entry ${fullFilePath}: ${err.message}`);
+            metrics.recordBackgroundError('compaction');
+            logStructuredError({
+              event: 'compaction_security_error',
+              subsystem: 'compaction',
+              operation: 'compact_dlq_scan',
+              err,
+              message: `Skipping unsafe DLQ entry ${fullFilePath}: ${err.message}`
+            });
             return;
           }
           if (err && err.code !== 'ENOENT') {
-            console.error(`[compactDlqStoreAsync] Failed scanning ${fullFilePath}: ${err.message}`);
+            metrics.recordBackgroundError('compaction');
+            logStructuredError({
+              event: 'compaction_error',
+              subsystem: 'compaction',
+              operation: 'compact_dlq_scan',
+              err,
+              message: `Failed scanning DLQ entry ${fullFilePath}: ${err.message}`
+            });
           }
         }
       })
@@ -2311,7 +2339,14 @@ async function compactMailboxes(options = {}) {
                       }
                     } catch (err) {
                       if (err instanceof SecurityError) throw err;
-                      console.error(`[compactMailboxes] Failed archiving expired terminal envelope ${fullFilePath}: ${err.message}`);
+                      metrics.recordBackgroundError('compaction');
+                      logStructuredError({
+                        event: 'compaction_error',
+                        subsystem: 'compaction',
+                        operation: 'archive_expired_envelope',
+                        err,
+                        message: `Failed archiving expired terminal envelope ${fullFilePath}: ${err.message}`
+                      });
                     }
                   }
                 }
@@ -2370,7 +2405,14 @@ async function compactMailboxes(options = {}) {
                           } catch (err) {
                             if (err instanceof SecurityError) throw err;
                             // Leave inbox file intact if DLQ write or unlink fails
-                            console.error(`[compactMailboxes] Failed moving expired envelope ${fullFilePath} to DLQ: ${err.message}`);
+                            metrics.recordBackgroundError('compaction');
+                            logStructuredError({
+                              event: 'compaction_error',
+                              subsystem: 'compaction',
+                              operation: 'move_expired_to_dlq',
+                              err,
+                              message: `Failed moving expired envelope ${fullFilePath} to DLQ: ${err.message}`
+                            });
                           }
                         }
                       }, { ttlMs: lockTtlMs, timeoutMs: 2000, meshDir });
@@ -2554,7 +2596,14 @@ async function compactMailboxes(options = {}) {
               if (st.isFile()) jsonlStat = st;
             } catch (err) {
               if (err instanceof SecurityError) {
-                console.error(`[compactSingleChannel] Skipping unsafe channel file ${jsonlFile}: ${err.message}`);
+                metrics.recordBackgroundError('compaction');
+                logStructuredError({
+                  event: 'compaction_security_error',
+                  subsystem: 'compaction',
+                  operation: 'compact_channel_stat',
+                  err,
+                  message: `Skipping unsafe channel file ${jsonlFile}: ${err.message}`
+                });
                 return;
               }
             }
@@ -2565,7 +2614,14 @@ async function compactMailboxes(options = {}) {
               if (st.isFile()) legacyStat = st;
             } catch (err) {
               if (err instanceof SecurityError) {
-                console.error(`[compactSingleChannel] Skipping unsafe channel file ${legacyFile}: ${err.message}`);
+                metrics.recordBackgroundError('compaction');
+                logStructuredError({
+                  event: 'compaction_security_error',
+                  subsystem: 'compaction',
+                  operation: 'compact_channel_stat',
+                  err,
+                  message: `Skipping unsafe channel file ${legacyFile}: ${err.message}`
+                });
                 return;
               }
             }
@@ -2589,10 +2645,24 @@ async function compactMailboxes(options = {}) {
               }
             } catch (err) {
               if (err instanceof SecurityError) {
-                console.error(`[compactSingleChannel] Skipping unsafe channel read for #${clean}: ${err.message}`);
+                metrics.recordBackgroundError('compaction');
+                logStructuredError({
+                  event: 'compaction_security_error',
+                  subsystem: 'compaction',
+                  operation: 'compact_channel_read',
+                  err,
+                  message: `Skipping unsafe channel read for #${clean}: ${err.message}`
+                });
                 return;
               }
-              console.error(`[compactSingleChannel] Failed reading channel #${clean}: ${err.message}`);
+              metrics.recordBackgroundError('compaction');
+              logStructuredError({
+                event: 'compaction_error',
+                subsystem: 'compaction',
+                operation: 'compact_channel_read',
+                err,
+                message: `Failed reading channel #${clean}: ${err.message}`
+              });
               return;
             }
 

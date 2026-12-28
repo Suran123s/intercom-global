@@ -1006,6 +1006,13 @@ class IntercomDaemon {
       safeWriteFileSync(this.pidFile, payload, { encoding: 'utf8', mode: FILE_MODE, baseDir: meshDir });
     } catch (err) {
       if (err instanceof SecurityError) throw err;
+      metrics.recordBackgroundError('daemon');
+      logStructuredError({
+        event: 'daemon_pid_write_error',
+        subsystem: 'daemon',
+        operation: 'write_pid_file',
+        err
+      });
     }
   }
 

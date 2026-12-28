@@ -20,13 +20,26 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { spawn } = require('child_process');
+const net = require('net');
 const { EventEmitter } = require('events');
 
 const { IntercomDaemon } = require('../src/core/daemon');
 const { createServer } = require('../src/core/server');
 const { FastQueue } = require('../src/core/fast-queue');
+const { enqueueDlq } = require('../src/core/dlq');
 const { DlqRetryDaemon } = require('../src/core/dlq-retry');
-const { acquireLock, acquireLockSync, releaseLock, releaseLockSync, LockTimeoutError } = require('../src/core/mesh');
+const {
+  acquireLock,
+  acquireLockSync,
+  releaseLock,
+  releaseLockSync,
+  LockTimeoutError,
+  migrateLegacyMailboxSync,
+  migrateLegacyMailboxAsync,
+  compactMailboxes
+} = require('../src/core/mesh');
+const { SecurityError } = require('../src/core/safe-fs');
 const { metrics, logStructuredError } = require('../src/core/metrics');
 const { handleRequest, parseJsonBody, routes } = require('../src/routes/router');
 const {
@@ -653,6 +666,357 @@ describe('Prometheus Telemetry & Structured Error Observability', () => {
       await sse.close();
       await closeServer(legacyServer);
       await daemon.stop();
+    }
+  });
+
+  test('logStructuredError serializes bounded redacted stack when includeStack is true and omits it by default', () => {
+    const stderr = captureStderr();
+    const origDevinKey = process.env.DEVIN_API_KEY;
+    process.env.DEVIN_API_KEY = 'devin-secret-key-987654';
+    try {
+      const err = new TypeError('Boom with Bearer secret-jwt-token and Authorization: Basic abc123 and devin-secret-key-987654');
+      err.stack = `TypeError: Boom with Bearer secret-jwt-token and Authorization: Basic abc123 and devin-secret-key-987654\n${'    at frame (/app/file.js:10:5)\n'.repeat(120)}`;
+
+      // Default omits stack
+      logStructuredError({ event: 'default_error', subsystem: 'daemon', err });
+      // includeStack: true includes bounded, redacted stack
+      logStructuredError({ event: 'fatal_error', subsystem: 'daemon_process', err, includeStack: true });
+
+      const records = stderr.lines.map((l) => JSON.parse(l.trim()));
+      assert.equal(records.length, 2);
+      assert.equal(records[0].stack, undefined);
+      assert.equal(typeof records[1].stack, 'string');
+      assert.ok(records[1].stack.length > 0 && records[1].stack.length <= 2048);
+      assert.ok(records[1].stack.includes('Bearer [REDACTED]'));
+      assert.ok(records[1].stack.includes('Authorization: [REDACTED]'));
+      assert.ok(!records[1].stack.includes('secret-jwt-token'));
+      assert.ok(!records[1].stack.includes('devin-secret-key-987654'));
+    } finally {
+      if (origDevinKey === undefined) delete process.env.DEVIN_API_KEY;
+      else process.env.DEVIN_API_KEY = origDevinKey;
+      stderr.restore();
+    }
+  });
+
+  test('handleFatalDaemonError emits structured JSON with stack before exiting with code 1', async () => {
+    const blocker = net.createServer();
+    await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    const occupiedPort = blocker.address().port;
+
+    try {
+      const cliPath = path.resolve(__dirname, '..', 'bin', 'intercom.js');
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [cliPath, '__daemon_run', '--port', String(occupiedPort)], {
+          env: {
+            ...process.env,
+            INTERCOM_MESH_DIR: iso.meshDir,
+            INTERCOM_LOG_LEVEL: 'info'
+          },
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let stderrText = '';
+        child.stderr.on('data', (chunk) => { stderrText += chunk.toString('utf8'); });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stderrText }));
+      });
+
+      assert.equal(result.code, 1);
+      const records = result.stderrText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      const fatalRec = records.find((r) => r.event === 'daemon_startup_error' && r.subsystem === 'daemon_process');
+      assert.ok(fatalRec, `Expected daemon_startup_error record in stderr: ${result.stderrText}`);
+      assert.equal(typeof fatalRec.stack, 'string');
+      assert.ok(fatalRec.stack.length > 0 && fatalRec.stack.length <= 2048);
+    } finally {
+      blocker.close();
+    }
+  });
+
+  test('Compaction and legacy migration failures increment compaction counter and emit structured JSON logs', async () => {
+    const stderr = captureStderr();
+    const origConsoleError = console.error;
+    let consoleErrorCalls = 0;
+    console.error = () => { consoleErrorCalls++; };
+
+    try {
+      const getCompactionErrors = async () => {
+        const prom = await metrics.formatPrometheusAsync();
+        const m = prom.match(/intercom_background_errors_total\{subsystem="compaction"\} (\d+)/);
+        return m ? Number(m[1]) : 0;
+      };
+      const beforeCount = await getCompactionErrors();
+
+      // 1. migrateLegacyMailboxSync failure (corrupt JSON)
+      fs.writeFileSync(path.join(iso.meshDir, 'mig-sync-agent.json'), '{not-valid-json', 'utf8');
+      migrateLegacyMailboxSync('mig-sync-agent', { meshDir: iso.meshDir });
+
+      // 2. migrateLegacyMailboxAsync failure (corrupt JSON)
+      fs.writeFileSync(path.join(iso.meshDir, 'mig-async-agent.json'), '{not-valid-json', 'utf8');
+      await migrateLegacyMailboxAsync('mig-async-agent', { meshDir: iso.meshDir });
+
+      // 3. compactDlqStoreAsync SecurityError skip (symlink inside dlq/)
+      const dlqDir = path.join(iso.meshDir, 'dlq');
+      const outsideFile = path.join(iso.meshDir, 'outside-secret.json');
+      fs.mkdirSync(dlqDir, { recursive: true });
+      fs.writeFileSync(outsideFile, '{"secret":true}', 'utf8');
+      fs.symlinkSync(outsideFile, path.join(dlqDir, 'unsafe-dlq.json'));
+
+      // 4. compactSingleChannel SecurityError skip (symlink inside channels/)
+      const channelsDir = path.join(iso.meshDir, 'channels');
+      fs.mkdirSync(channelsDir, { recursive: true });
+      fs.symlinkSync(outsideFile, path.join(channelsDir, 'unsafe-chan.jsonl'));
+
+      // 5. compactMailboxes expired non-terminal envelope failure (simulated unlink error)
+      const expDir = path.join(iso.meshDir, 'inbox', 'exp-fail-agent');
+      fs.mkdirSync(expDir, { recursive: true });
+      const expFile = path.join(expDir, '1700000000000_exp-msg-1.json');
+      fs.writeFileSync(expFile, JSON.stringify({
+        id: 'exp-msg-1',
+        from: 'sender',
+        to: 'exp-fail-agent',
+        recipient: 'exp-fail-agent',
+        type: 'task_dispatch',
+        timestamp: new Date(Date.now() - 120000).toISOString(),
+        ttlMs: 1000,
+        payload: { message: 'expired' }
+      }), 'utf8');
+
+      const origUnlink = fs.promises.unlink;
+      fs.promises.unlink = async (targetPath, ...args) => {
+        if (String(targetPath).includes('exp-msg-1.json')) {
+          const e = new Error('Simulated compaction unlink failure');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return origUnlink.call(fs.promises, targetPath, ...args);
+      };
+      try {
+        await compactMailboxes({ meshDir: iso.meshDir });
+      } finally {
+        fs.promises.unlink = origUnlink;
+      }
+
+      const afterCount = await getCompactionErrors();
+      assert.ok(afterCount >= beforeCount + 5, `Expected at least 5 compaction errors, got ${afterCount - beforeCount}`);
+      assert.equal(consoleErrorCalls, 0, 'Compaction and migration handlers must not call console.error');
+
+      const records = stderr.lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((r) => r.subsystem === 'compaction');
+      const ops = new Set(records.map((r) => r.operation));
+      assert.ok(ops.has('migrate_legacy_mailbox_sync'), 'Expected migrate_legacy_mailbox_sync structured log');
+      assert.ok(ops.has('migrate_legacy_mailbox_async'), 'Expected migrate_legacy_mailbox_async structured log');
+      assert.ok(ops.has('compact_dlq_scan'), 'Expected compact_dlq_scan structured log');
+      assert.ok(ops.has('compact_channel_stat'), 'Expected compact_channel_stat structured log');
+      assert.ok(ops.has('move_expired_to_dlq'), 'Expected move_expired_to_dlq structured log');
+    } finally {
+      console.error = origConsoleError;
+      stderr.restore();
+    }
+  });
+
+  test('writePidFile and daemon log rotation failures increment daemon background error counter and emit structured JSON logs', async () => {
+    const stderr = captureStderr();
+    try {
+      const getDaemonErrors = async () => {
+        const prom = await metrics.formatPrometheusAsync();
+        const m = prom.match(/intercom_background_errors_total\{subsystem="daemon"\} (\d+)/);
+        return m ? Number(m[1]) : 0;
+      };
+      const beforeCount = await getDaemonErrors();
+
+      // 1. writePidFile non-SecurityError (directory obstructing PID file -> EISDIR)
+      const daemon = new IntercomDaemon({ port: 49123 });
+      fs.mkdirSync(path.join(iso.meshDir, 'daemon.49123.pid'), { recursive: true });
+      daemon.writePidFile();
+
+      const afterCount = await getDaemonErrors();
+      assert.ok(afterCount >= beforeCount + 1, 'Expected writePidFile failure to increment daemon background errors');
+      const pidLogs = stderr.lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((r) => r.event === 'daemon_pid_write_error' && r.subsystem === 'daemon');
+      assert.ok(pidLogs.length >= 1, 'Expected daemon_pid_write_error structured log');
+
+      // 2. writePidFile preserves SecurityError rethrow on symlink
+      const secDaemon = new IntercomDaemon({ port: 49124 });
+      const outsideTarget = path.join(iso.meshDir, 'outside-pid-target');
+      fs.writeFileSync(outsideTarget, 'x', 'utf8');
+      fs.symlinkSync(outsideTarget, path.join(iso.meshDir, 'daemon.49124.pid'));
+      assert.throws(() => secDaemon.writePidFile(), SecurityError);
+
+      // 3. Daemon log rotation failure inside __daemon_run increments daemon counter and logs JSON
+      const freeSrv = net.createServer();
+      await new Promise((resolve) => freeSrv.listen(0, '127.0.0.1', resolve));
+      const rotPort = freeSrv.address().port;
+      await new Promise((resolve) => freeSrv.close(resolve));
+
+      // Plant a symlink at daemon.<rotPort>.log so rotateDaemonLogIfNeededSync throws SecurityError
+      fs.symlinkSync(outsideTarget, path.join(iso.meshDir, `daemon.${rotPort}.log`));
+      const cliPath = path.resolve(__dirname, '..', 'bin', 'intercom.js');
+      const child = spawn(process.execPath, [cliPath, '__daemon_run', '--port', String(rotPort)], {
+        env: {
+          ...process.env,
+          INTERCOM_MESH_DIR: iso.meshDir,
+          INTERCOM_LOG_LEVEL: 'info',
+          INTERCOM_DAEMON_LOG_ROTATE_INTERVAL_MS: '50'
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let childStderr = '';
+      child.stderr.on('data', (chunk) => { childStderr += chunk.toString('utf8'); });
+
+      try {
+        // Wait for rotation error record on child stderr
+        const deadline = Date.now() + 5000;
+        let rotateRec = null;
+        while (Date.now() < deadline) {
+          const lines = childStderr.split('\n').map((l) => l.trim()).filter(Boolean);
+          for (const line of lines) {
+            try {
+              const rec = JSON.parse(line);
+              if (rec.event === 'daemon_log_rotate_security_error' && rec.subsystem === 'daemon') {
+                rotateRec = rec;
+                break;
+              }
+            } catch {}
+          }
+          if (rotateRec) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.ok(rotateRec, `Expected daemon_log_rotate_security_error on stderr, got: ${childStderr}`);
+
+        // Read daemon auth token and scrape /metrics to verify daemon background error counter
+        const tokenPath = path.join(iso.meshDir, `daemon.${rotPort}.token`);
+        const token = fs.readFileSync(tokenPath, 'utf8').trim();
+        const scrape = await httpRequest(rotPort, 'GET', '/metrics', null, token);
+        assert.equal(scrape.statusCode, 200);
+        assert.match(scrape.body, /intercom_background_errors_total\{subsystem="daemon"\} [1-9]\d*/);
+      } finally {
+        child.kill('SIGTERM');
+        await new Promise((resolve) => {
+          child.once('exit', resolve);
+          setTimeout(resolve, 1500);
+        });
+      }
+    } finally {
+      stderr.restore();
+    }
+  });
+
+  test('dlq.js enqueueDlq and dlq-retry.js claim_write/unlink/reschedule_write emit structured JSON logs and honor INTERCOM_LOG_LEVEL=silent', async () => {
+    const stderr = captureStderr();
+    const origConsoleError = console.error;
+    let consoleErrorCalls = 0;
+    console.error = () => { consoleErrorCalls++; };
+
+    try {
+      // 1. enqueueDlq emits structured JSON without console.error
+      enqueueDlq({ id: 'dlq-json-1', to: 'agent-dlq', message: 'fail' }, 'ETIMEDOUT: timeout');
+      assert.equal(consoleErrorCalls, 0, 'enqueueDlq must not call console.error');
+      const enqueueRecs = stderr.lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((r) => r.event === 'dlq_enqueued' && r.subsystem === 'dlq');
+      assert.equal(enqueueRecs.length, 1);
+
+      // 2. INTERCOM_LOG_LEVEL=silent suppresses enqueueDlq log
+      const countBeforeSilent = stderr.lines.length;
+      process.env.INTERCOM_LOG_LEVEL = 'silent';
+      enqueueDlq({ id: 'dlq-json-silent', to: 'agent-dlq', message: 'silent' }, 'ETIMEDOUT: timeout');
+      assert.equal(stderr.lines.length, countBeforeSilent);
+      delete process.env.INTERCOM_LOG_LEVEL;
+
+      // 3. dlq-retry.js claim_write, unlink, and reschedule_write emit structured JSON + metrics
+      const dlqDir = path.join(iso.meshDir, 'dlq');
+      // Remove files from step 1/2 so retry daemon only sees controlled items
+      for (const f of fs.readdirSync(dlqDir)) {
+        if (f.endsWith('.json')) fs.unlinkSync(path.join(dlqDir, f));
+      }
+
+      const dlqDaemon = new DlqRetryDaemon(iso.meshDir, { maxRetries: 5, baseDelayMs: 1, maxDelayMs: 5 });
+
+      // 3a. claim_write failure (inject failure on fs.promises.open for .tmp file during claim write)
+      dlqDaemon.enqueueDeadLetter({ id: 'dlq-claim-fail', recipient: 'agent-c', lastError: 'ETIMEDOUT: claim' });
+      const origOpen = fs.promises.open;
+      fs.promises.open = async (targetPath, ...args) => {
+        if (String(targetPath).includes('dlq-claim-fail') && String(targetPath).includes('.tmp')) {
+          const e = new Error('Simulated claim_write failure');
+          e.code = 'ENOSPC';
+          throw e;
+        }
+        return origOpen.call(fs.promises, targetPath, ...args);
+      };
+      try {
+        await dlqDaemon.processDlqOnce(async () => {});
+      } finally {
+        fs.promises.open = origOpen;
+      }
+
+      // 3b. unlink failure after successful delivery
+      const origUnlink = fs.promises.unlink;
+      fs.promises.unlink = async (targetPath, ...args) => {
+        if (String(targetPath).includes('dlq-claim-fail')) {
+          const e = new Error('Simulated unlink failure');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return origUnlink.call(fs.promises, targetPath, ...args);
+      };
+      try {
+        await dlqDaemon.processDlqOnce(async () => {});
+      } finally {
+        fs.promises.unlink = origUnlink;
+      }
+      // Clean up the delivered file that failed to unlink
+      try { fs.unlinkSync(path.join(dlqDir, 'dlq-claim-fail.json')); } catch {}
+
+      // 3c. reschedule_write failure (allow claim_write, fail second atomicWriteFile for reschedule)
+      dlqDaemon.enqueueDeadLetter({ id: 'dlq-resched-fail', recipient: 'agent-r', lastError: 'ETIMEDOUT: resched' });
+      let tmpWritesForResched = 0;
+      fs.promises.open = async (targetPath, ...args) => {
+        if (String(targetPath).includes('dlq-resched-fail') && String(targetPath).includes('.tmp')) {
+          tmpWritesForResched++;
+          if (tmpWritesForResched >= 2) {
+            const e = new Error('Simulated reschedule_write failure');
+            e.code = 'ENOSPC';
+            throw e;
+          }
+        }
+        return origOpen.call(fs.promises, targetPath, ...args);
+      };
+      try {
+        await dlqDaemon.processDlqOnce(async () => {
+          throw new Error('ETIMEDOUT: still failing');
+        });
+      } finally {
+        fs.promises.open = origOpen;
+      }
+
+      const ioLogs = stderr.lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((r) => r.event === 'dlq_io_error' && r.subsystem === 'dlq_retry');
+      const ioOps = new Set(ioLogs.map((r) => r.operation));
+      assert.ok(ioOps.has('claim_write'), 'Expected claim_write structured error log');
+      assert.ok(ioOps.has('unlink'), 'Expected unlink structured error log');
+      assert.ok(ioOps.has('reschedule_write'), 'Expected reschedule_write structured error log');
+
+      const prom = await metrics.formatPrometheusAsync();
+      assert.match(prom, /intercom_dlq_io_errors_total\{operation="claim_write"\} [1-9]\d*/);
+      assert.match(prom, /intercom_dlq_io_errors_total\{operation="unlink"\} [1-9]\d*/);
+      assert.match(prom, /intercom_dlq_io_errors_total\{operation="reschedule_write"\} [1-9]\d*/);
+    } finally {
+      console.error = origConsoleError;
+      stderr.restore();
     }
   });
 });

@@ -32,7 +32,7 @@ const { runDoctorDiagnostics } = require('./core/doctor');
 const { fetchLoopbackDaemon, METRICS_MAX_DAEMON_RESPONSE_BYTES } = require('./core/daemon-client');
 const { getAgentAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
-const { logStructuredError } = require('./core/metrics');
+const { metrics, logStructuredError } = require('./core/metrics');
 const {
   normalizePort,
   getDaemonLogPath,
@@ -229,7 +229,8 @@ async function run(rawArgv = process.argv.slice(2)) {
       logStructuredError({
         event,
         subsystem: 'daemon_process',
-        err
+        err,
+        includeStack: true
       });
       const exitNow = () => process.exit(1);
       try {
@@ -264,6 +265,7 @@ async function run(rawArgv = process.argv.slice(2)) {
       rotateDaemonLogIfNeeded(logPath, { meshDir, inPlace: true })
         .catch((err) => {
           if (shuttingDown) return;
+          metrics.recordBackgroundError('daemon');
           logStructuredError({
             event: err instanceof SecurityError ? 'daemon_log_rotate_security_error' : 'daemon_log_rotate_error',
             subsystem: 'daemon',

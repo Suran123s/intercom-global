@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getMeshDir } = require('../config');
-const { metrics } = require('./metrics');
+const { metrics, logStructuredError } = require('./metrics');
 const {
   readInbox,
   readInboxAsync,
@@ -396,7 +396,12 @@ function enqueueDlq(msgObj, failureReason) {
     atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2), { baseDir: dlqDir });
     metrics.recordDlqEnqueue(entry.failureReason);
 
-    console.error(`[DLQ ENQUEUED] Message #${entry.id} to "${entry.to || entry.recipient}" added to Dead Letter Queue (${entry.failureReason})`);
+    logStructuredError({
+      event: 'dlq_enqueued',
+      subsystem: 'dlq',
+      operation: 'enqueue',
+      message: `Message #${entry.id} to "${entry.to || entry.recipient}" added to Dead Letter Queue (${entry.failureReason})`
+    });
     return entry;
   });
 }

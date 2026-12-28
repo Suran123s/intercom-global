@@ -412,8 +412,16 @@ class DlqRetryDaemon {
               claimedUntil
             }, null, 2), { baseDir: this.dlqDir, fsync: false });
             ready.push({ file, filePath, item: cleanItem, retryCount, claimToken });
-          } catch {
+          } catch (claimErr) {
+            if (claimErr instanceof SecurityError) throw claimErr;
             try { metrics.recordDlqIoError('claim_write'); } catch {}
+            logStructuredError({
+              event: 'dlq_io_error',
+              subsystem: 'dlq_retry',
+              operation: 'claim_write',
+              err: claimErr,
+              message: `Failed writing DLQ claim lease for ${file}`
+            });
           }
         }
 
@@ -535,8 +543,16 @@ class DlqRetryDaemon {
           if (delivered) {
             try {
               await retryNtfsOperation(() => fs.promises.unlink(filePath));
-            } catch {
+            } catch (unlinkErr) {
+              if (unlinkErr instanceof SecurityError) throw unlinkErr;
               try { metrics.recordDlqIoError('unlink'); } catch {}
+              logStructuredError({
+                event: 'dlq_io_error',
+                subsystem: 'dlq_retry',
+                operation: 'unlink',
+                err: unlinkErr,
+                message: `Failed unlinking delivered DLQ file ${file}`
+              });
             }
             this.stats.retried++;
             try {
@@ -596,8 +612,16 @@ class DlqRetryDaemon {
                 baseDir: this.dlqDir,
                 fsync: true
               });
-            } catch {
+            } catch (rescheduleErr) {
+              if (rescheduleErr instanceof SecurityError) throw rescheduleErr;
               try { metrics.recordDlqIoError('reschedule_write'); } catch {}
+              logStructuredError({
+                event: 'dlq_io_error',
+                subsystem: 'dlq_retry',
+                operation: 'reschedule_write',
+                err: rescheduleErr,
+                message: `Failed rescheduling DLQ file ${file}`
+              });
             }
           }
         }
