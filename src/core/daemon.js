@@ -14,10 +14,12 @@ const {
   safeMkdirSync,
   safeWriteFileSync,
   safeReadFileSync,
+  safeUnlinkSync,
   DIR_MODE,
   FILE_MODE,
   SecurityError
 } = require('./mesh');
+const { normalizePort } = require('./daemon-log');
 const { metrics, logStructuredError } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
@@ -81,18 +83,19 @@ function parseCompactIntervalOption(optionValue, envName, fallback) {
 }
 
 function getPortPidPath(port, meshDir = getMeshDir()) {
-  return path.join(meshDir, `daemon.${port}.pid`);
+  const normalizedPort = normalizePort(port);
+  return path.join(meshDir, `daemon.${normalizedPort}.pid`);
 }
 
 function getDefaultPidPath(meshDir = getMeshDir()) {
   return path.join(meshDir, 'daemon.pid');
 }
 
-function unlinkIgnoreEnoent(filePath) {
+function unlinkIgnoreEnoent(filePath, meshDir = getMeshDir()) {
   try {
-    fs.unlinkSync(filePath);
+    safeUnlinkSync(filePath, { baseDir: meshDir });
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (!err || err.code !== 'ENOENT') throw err;
   }
 }
 
@@ -1004,24 +1007,20 @@ class IntercomDaemon {
 
   removePidFile() {
     const meshDir = getMeshDir();
-    const portPidFile = getPortPidPath(this.port, meshDir);
-    const defaultPidFile = getDefaultPidPath(meshDir);
-    try { unlinkIgnoreEnoent(portPidFile); } catch {}
+    let normalizedPort = null;
+    let portPidFile = null;
     try {
-      if (fs.existsSync(defaultPidFile)) {
-        const raw = safeReadFileSync(defaultPidFile, 'utf8', { baseDir: meshDir }).trim();
-        let pid = parseInt(raw, 10);
-        let pidPort = null;
-        if (isNaN(pid)) {
-          try {
-            const parsed = JSON.parse(raw);
-            pid = parsed.pid;
-            pidPort = parsed.port;
-          } catch {}
-        }
-        if (pid === process.pid || pidPort === this.port) {
-          unlinkIgnoreEnoent(defaultPidFile);
-        }
+      normalizedPort = normalizePort(this.port);
+      portPidFile = getPortPidPath(normalizedPort, meshDir);
+    } catch {}
+    const defaultPidFile = getDefaultPidPath(meshDir);
+    if (portPidFile) {
+      try { unlinkIgnoreEnoent(portPidFile, meshDir); } catch {}
+    }
+    try {
+      const defaultData = readPidData(defaultPidFile, meshDir);
+      if (defaultData && (defaultData.pid === process.pid || (normalizedPort !== null && defaultData.port === normalizedPort))) {
+        unlinkIgnoreEnoent(defaultPidFile, meshDir);
       }
     } catch {}
   }
@@ -1049,16 +1048,21 @@ async function startDaemon(port = getPort()) {
   return daemon;
 }
 
-function readPidData(filePath) {
+function readPidData(filePath, meshDir = getMeshDir()) {
   try {
-    const content = safeReadFileSync(filePath, 'utf8').trim();
+    const content = safeReadFileSync(filePath, 'utf8', { baseDir: meshDir }).trim();
     if (!content) return null;
     if (/^\d+$/.test(content)) {
-      return { pid: parseInt(content, 10), port: null };
+      const pid = parseInt(content, 10);
+      return Number.isInteger(pid) && pid > 0 ? { pid, port: null } : null;
     }
     const parsed = JSON.parse(content);
-    if (parsed && Number.isInteger(parsed.pid)) {
-      return { pid: parsed.pid, port: parsed.port || null };
+    if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      let parsedPort = null;
+      if (parsed.port !== null && parsed.port !== undefined) {
+        parsedPort = normalizePort(parsed.port);
+      }
+      return { pid: parsed.pid, port: parsedPort };
     }
   } catch {}
   return null;
@@ -1084,7 +1088,7 @@ function requestHttpShutdown(port, timeoutMs = 1500) {
 }
 
 function isPidAlive(pid) {
-  if (!pid || !Number.isInteger(pid)) return false;
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -1097,15 +1101,16 @@ function isPidAlive(pid) {
  * Stops running daemon cleanly via HTTP shutdown before SIGTERM, respecting port argument
  */
 async function stopDaemon(port = getPort()) {
+  const normalizedPort = normalizePort(port);
   const meshDir = getMeshDir();
-  const portPidFile = getPortPidPath(port, meshDir);
+  const portPidFile = getPortPidPath(normalizedPort, meshDir);
   const defaultPidFile = getDefaultPidPath(meshDir);
 
-  const portData = readPidData(portPidFile);
-  const defaultData = readPidData(defaultPidFile);
-  const matchingDefault = defaultData && (!defaultData.port || defaultData.port === port) ? defaultData : null;
+  const portData = readPidData(portPidFile, meshDir);
+  const defaultData = readPidData(defaultPidFile, meshDir);
+  const matchingDefault = defaultData && (!defaultData.port || defaultData.port === normalizedPort) ? defaultData : null;
   const pidData = portData || matchingDefault;
-  const targetPort = (pidData && pidData.port) || port;
+  const targetPort = (pidData && pidData.port) || normalizedPort;
 
   // 1. Attempt graceful HTTP shutdown first (critical on Windows where SIGTERM is hard TerminateProcess)
   const gracefulSent = targetPort ? await requestHttpShutdown(targetPort, 1500) : false;
@@ -1127,9 +1132,9 @@ async function stopDaemon(port = getPort()) {
     } catch {}
   }
 
-  try { unlinkIgnoreEnoent(portPidFile); } catch {}
+  try { unlinkIgnoreEnoent(portPidFile, meshDir); } catch {}
   if (matchingDefault) {
-    try { unlinkIgnoreEnoent(defaultPidFile); } catch {}
+    try { unlinkIgnoreEnoent(defaultPidFile, meshDir); } catch {}
   }
 
   return Boolean(gracefulSent || killed || pidData);
