@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // src/core/daemon-manager.js
 // Manages the intercom HTTP daemon as a persistent background process with port-aware PID tracking
-const { spawn, execFileSync } = require('child_process');
+const childProcess = require('child_process');
 const path = require('path');
 const { getMeshDir } = require('../config');
 const { loadAuthToken } = require('./auth');
 const { logStructuredError } = require('./metrics');
+const { MAX_HEALTH_RESPONSE_BYTES, isValidIntercomHealthPayload } = require('./daemon');
 const {
   safeMkdirSync,
   safeReadFileSync,
@@ -129,16 +130,92 @@ function probeHealthSync(port) {
   let normalizedPort;
   try {
     normalizedPort = normalizePort(port);
-  } catch {
-    return false;
+  } catch (err) {
+    return { status: 'offline', pid: null, reason: err.message };
   }
+
+  let rawOutput = '';
   try {
-    const script = `const h=require('http');const r=h.get('http://127.0.0.1:${normalizedPort}/api/intercom/health',{timeout:400},res=>{process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1);});`;
-    execFileSync(process.execPath, ['-e', script], { timeout: 800, stdio: 'ignore', windowsHide: true });
-    return true;
-  } catch {
-    return false;
+    const script = [
+      "const h=require('http');",
+      `const maxBytes=${MAX_HEALTH_RESPONSE_BYTES};`,
+      'let settled=false;',
+      'const finish=(obj)=>{if(settled)return;settled=true;process.stdout.write(JSON.stringify(obj));process.exit(0);};',
+      `const r=h.get('http://127.0.0.1:${normalizedPort}/api/intercom/health',{timeout:400},res=>{`,
+      '  const statusCode=res.statusCode||0;',
+      '  const chunks=[];let totalBytes=0;',
+      "  res.on('data',chunk=>{",
+      '    if(settled)return;',
+      '    const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);',
+      '    totalBytes+=buf.length;',
+      '    if(totalBytes>maxBytes){res.destroy();r.destroy();finish({kind:"oversized",statusCode});return;}',
+      '    chunks.push(buf);',
+      '  });',
+      "  res.on('end',()=>{finish({kind:'response',statusCode,body:Buffer.concat(chunks).toString('utf8')});});",
+      "  res.on('error',err=>{finish({kind:'error',reason:(err&&(err.code||err.message))||'response stream error'});});",
+      "  res.on('close',()=>{if(!settled&&!res.complete)finish({kind:'error',reason:'connection closed before health response completed'});});",
+      '});',
+      "r.on('error',err=>{finish({kind:'error',reason:(err&&(err.code||err.message))||'connection failed'});});",
+      "r.on('timeout',()=>{r.destroy();finish({kind:'error',reason:'request timed out'});});"
+    ].join('');
+    rawOutput = childProcess.execFileSync(process.execPath, ['-e', script], {
+      timeout: 800,
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+  } catch (err) {
+    return {
+      status: 'offline',
+      pid: null,
+      reason: (err && (err.code || err.message)) || 'health probe failed'
+    };
   }
+
+  let probe;
+  try {
+    probe = JSON.parse(rawOutput);
+  } catch {
+    return { status: 'offline', pid: null, reason: 'invalid health probe output' };
+  }
+
+  if (probe.kind === 'oversized') {
+    return { status: 'port_conflict', pid: null, reason: 'oversized non-Intercom HTTP response' };
+  }
+
+  if (probe.kind !== 'response') {
+    return { status: 'offline', pid: null, reason: probe.reason || 'connection failed' };
+  }
+
+  if (probe.statusCode !== 200) {
+    return {
+      status: 'port_conflict',
+      pid: null,
+      reason: `HTTP ${probe.statusCode} from non-Intercom server`
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(probe.body);
+  } catch {
+    return {
+      status: 'port_conflict',
+      pid: null,
+      reason: 'non-JSON response from non-Intercom server'
+    };
+  }
+
+  if (!isValidIntercomHealthPayload(parsed)) {
+    return {
+      status: 'port_conflict',
+      pid: null,
+      reason: 'unexpected JSON payload on /api/intercom/health'
+    };
+  }
+
+  return { status: 'online', pid: parsed.pid, reason: null };
 }
 
 function sendGracefulShutdownSync(port) {
@@ -151,7 +228,7 @@ function sendGracefulShutdownSync(port) {
   try {
     const token = loadAuthToken(normalizedPort) || '';
     const script = `const h=require('http');const t=process.env.INTERCOM_SHUTDOWN_TOKEN;const headers=t?{Authorization:'Bearer '+t}:{};const r=h.request({hostname:'127.0.0.1',port:${normalizedPort},path:'/api/intercom/shutdown',method:'POST',headers,timeout:800},res=>{res.resume();process.exit(res.statusCode>=200&&res.statusCode<300?0:1)});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1);});r.end();`;
-    execFileSync(process.execPath, ['-e', script], {
+    childProcess.execFileSync(process.execPath, ['-e', script], {
       timeout: 1200,
       stdio: 'ignore',
       windowsHide: true,
@@ -173,7 +250,18 @@ function startDaemon(port = 4150) {
 
   const existing = readPidRecord(normalizedPort);
   if (existing && isRunning(existing.pid)) {
-    return { status: 'already_running', pid: existing.pid, port: existing.port || normalizedPort };
+    const existingHealth = probeHealthSync(normalizedPort);
+    if (existingHealth.status === 'online' && existingHealth.pid === existing.pid) {
+      return { status: 'already_running', pid: existing.pid, port: existing.port || normalizedPort };
+    }
+    if (existingHealth.status === 'port_conflict') {
+      return {
+        status: 'error',
+        error: `Port conflict on 127.0.0.1:${normalizedPort}: another non-Intercom server is occupying this port (${existingHealth.reason})`,
+        reason: 'port_conflict',
+        port: normalizedPort
+      };
+    }
   }
 
   const meshDir = getMeshDir();
@@ -182,7 +270,7 @@ function startDaemon(port = 4150) {
   const { fd: logFd, logPath, startOffset } = openDaemonLogFdSync(normalizedPort, { meshDir });
   let child;
   try {
-    child = spawn(process.execPath, [BIN_FILE, '__daemon_run', `--port=${normalizedPort}`], {
+    child = childProcess.spawn(process.execPath, [BIN_FILE, '__daemon_run', `--port=${normalizedPort}`], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
       windowsHide: true
@@ -195,11 +283,18 @@ function startDaemon(port = 4150) {
   // Child writes its port-aware PID file after server.listen() succeeds; poll until bound & healthy
   const deadline = Date.now() + 3000;
   let bound = false;
+  let lastHealth = null;
   while (Date.now() < deadline) {
     const rec = readPidRecord(normalizedPort);
     if (rec && rec.pid === child.pid) {
-      bound = true;
-      break;
+      lastHealth = probeHealthSync(normalizedPort);
+      if (lastHealth.status === 'online' && lastHealth.pid === child.pid) {
+        bound = true;
+        break;
+      }
+      if (lastHealth.status === 'port_conflict') {
+        break;
+      }
     }
     if (!isRunning(child.pid)) {
       break;
@@ -207,16 +302,45 @@ function startDaemon(port = 4150) {
     sleepSync(50);
   }
 
-  if (!bound && isRunning(child.pid)) {
-    // Check health endpoint once in case PID file write was delayed
-    if (probeHealthSync(normalizedPort)) {
+  if (!bound) {
+    if (!lastHealth || lastHealth.status !== 'port_conflict') {
+      lastHealth = probeHealthSync(normalizedPort);
+    }
+    if (lastHealth.status === 'online' && lastHealth.pid === child.pid && isRunning(child.pid)) {
       bound = true;
     }
   }
 
-  if (!bound && !isRunning(child.pid)) {
+  if (!bound) {
+    const childRunningAtFailure = isRunning(child.pid);
+    if (childRunningAtFailure) {
+      try {
+        process.kill(child.pid, 'SIGTERM');
+      } catch {}
+      const termDeadline = Date.now() + 500;
+      while (Date.now() < termDeadline && isRunning(child.pid)) {
+        sleepSync(25);
+      }
+      if (isRunning(child.pid)) {
+        try {
+          process.kill(child.pid, 'SIGKILL');
+        } catch {}
+      }
+    }
+    if (lastHealth && lastHealth.status === 'port_conflict') {
+      return {
+        status: 'error',
+        error: `Port conflict on 127.0.0.1:${normalizedPort}: another non-Intercom server is occupying this port (${lastHealth.reason})`,
+        reason: 'port_conflict',
+        logPath,
+        port: normalizedPort
+      };
+    }
+
     const tail = readDaemonLogTailSync(logPath, { meshDir, fromOffset: startOffset });
-    const baseError = `Daemon process exited before binding port ${normalizedPort}`;
+    const baseError = !childRunningAtFailure
+      ? `Daemon process exited before binding port ${normalizedPort}`
+      : `Timed out waiting for daemon to bind and pass health check on port ${normalizedPort}`;
     const error = tail
       ? `${baseError}: ${tail} (see ${logPath})`
       : `${baseError} (see ${logPath})`;
@@ -309,19 +433,51 @@ function stopDaemon(port = null) {
       }
     }
 
+    if (isRunning(rec.pid)) {
+      return {
+        status: 'error',
+        error: `Daemon process ${rec.pid} did not exit after shutdown and SIGTERM`,
+        pid: rec.pid
+      };
+    }
+
     cleanupPidFiles();
     return { status: 'stopped', pid: rec.pid };
   } catch (e) {
-    return { status: 'error', error: e.message };
+    return { status: 'error', error: e.message, pid: rec.pid };
   }
 }
 
 function daemonStatus(port = null) {
-  const rec = readPidRecord(port);
+  const normalizedPort = (port !== null && port !== undefined) ? normalizePort(port) : null;
+  const rec = readPidRecord(normalizedPort);
   if (!rec || !isRunning(rec.pid)) {
     return { status: 'offline', pid: null };
   }
+
+  const targetPort = normalizedPort !== null ? normalizedPort : rec.port;
+  if (targetPort === null || targetPort === undefined) {
+    return { status: 'offline', pid: null, reason: 'PID record missing daemon port' };
+  }
+
+  const health = probeHealthSync(targetPort);
+  if (health.status !== 'online') {
+    return {
+      status: health.status === 'port_conflict' ? 'port_conflict' : 'offline',
+      pid: null,
+      reason: health.reason || 'health probe failed'
+    };
+  }
+
+  if (health.pid !== rec.pid) {
+    return {
+      status: 'offline',
+      pid: null,
+      reason: `health probe pid ${health.pid} does not match tracked pid ${rec.pid}`
+    };
+  }
+
   return { status: 'online', pid: rec.pid };
 }
 
-module.exports = { startDaemon, stopDaemon, daemonStatus, readPid, normalizePort };
+module.exports = { startDaemon, stopDaemon, daemonStatus, readPid, normalizePort, probeHealthSync };

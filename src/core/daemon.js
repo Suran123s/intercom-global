@@ -1312,5 +1312,6 @@ module.exports = {
   startDaemon,
   stopDaemon,
   getDaemonStatus,
-  isValidIntercomHealthPayload
+  isValidIntercomHealthPayload,
+  MAX_HEALTH_RESPONSE_BYTES
 };
