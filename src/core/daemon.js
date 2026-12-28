@@ -404,7 +404,7 @@ class IntercomDaemon {
         }
         return this.handleSseConnect(agentName, rq, rs, principal);
       },
-      handleInterrupt: (body) => this.handleInterrupt(body),
+      handleInterrupt: (body, principal) => this.handleInterrupt(body, principal),
       onShutdown: () => this.stop(),
       broadcastEvent: (type, payload) => this.broadcastEvent(type, payload),
       dispatchMessage: async (from, to, message) => {

@@ -15,7 +15,7 @@ const {
   safeRename,
   DIR_MODE
 } = require('./mesh');
-const { getAuthHeaders } = require('./auth');
+const { getAgentAuthHeaders } = require('./auth');
 const { metrics, logStructuredError } = require('./metrics');
 
 const MAX_HTTP_RESPONSE_BYTES = 64 * 1024; // 64 KB bounded daemon response cap
@@ -161,6 +161,7 @@ class Interrupter {
 
     // Out-of-band HTTP Daemon Interruption
     let httpSuccess = false;
+    let httpAuthDenied = false;
     if (!options.skipHttp && (mode === 'auto' || mode === 'jsonrpc')) {
       details.tiersAttempted.push('out_of_band_http_daemon');
       metrics.recordInterruptOutcome('out_of_band_http_daemon', 'attempted');
@@ -176,6 +177,12 @@ class Interrupter {
         }
       } else if (httpResult && httpResult.unreachable) {
         details.httpDaemonNotice = 'Daemon offline or unreachable; Safe-Path file-mesh will deliver interrupt';
+      } else if (httpResult && (httpResult.statusCode === 401 || httpResult.statusCode === 403)) {
+        httpAuthDenied = true;
+        const errMsg = httpResult.error || `HTTP ${httpResult.statusCode}`;
+        details.httpError = errMsg;
+        details.httpStatusCode = httpResult.statusCode;
+        details.httpDaemonNotice = `Daemon HTTP interrupt rejected with HTTP ${httpResult.statusCode} (${errMsg}); refusing Safe-Path file-mesh fallback`;
       } else {
         const errMsg = (httpResult && httpResult.error) ||
           (httpResult && httpResult.statusCode ? `HTTP ${httpResult.statusCode}` : 'Daemon HTTP interrupt failed');
@@ -189,7 +196,7 @@ class Interrupter {
 
     // --- Tier 3: Safe-Path File-Mesh Interrupt Flag (Zero-Loss Guarantee) ---
     const jsonRpcFallbackNeeded = mode === 'jsonrpc' && !hasLiveStream;
-    if (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh) {
+    if (!httpAuthDenied && (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh)) {
       details.tiersAttempted.push('mesh');
       metrics.recordInterruptOutcome('mesh', 'attempted');
       try {
@@ -309,7 +316,7 @@ class Interrupter {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
-          ...getAuthHeaders(this.port, this._explicitMeshDir)
+          ...getAgentAuthHeaders(this.port, this._explicitMeshDir)
         },
         timeout: Number.isFinite(options.httpTimeoutMs) && options.httpTimeoutMs > 0 ? options.httpTimeoutMs : 1500
       }, (res) => {
