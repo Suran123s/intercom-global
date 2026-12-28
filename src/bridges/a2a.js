@@ -1876,6 +1876,7 @@ module.exports = {
   getA2AMeshIndexDir,
   getTaskLockKey,
   sanitizeTaskId,
+  extractA2AText,
   pruneExpiredTaskFiles,
   pruneExpiredTaskFilesAsync,
   clearA2ATaskCache,

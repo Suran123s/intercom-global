@@ -379,4 +379,125 @@ describe(`HTTP & Parser Fuzzing Suite (FUZZ_SEED=${FUZZ_SEED})`, () => {
       assert.throws(() => validateMessageStatus(`BAD_${i}`), (err) => err.statusCode === 400);
     }
   });
+
+  test('Fuzz /a2a/sendMessage and /a2a/jsonrpc payloads with deterministic seeded inputs', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-fuzz-a2a-');
+    const rng = createPrng(FUZZ_SEED + 2);
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const authHeader = { Authorization: `Bearer ${daemon.authToken}` };
+    const jsonAuthHeaders = { ...authHeader, 'Content-Type': 'application/json' };
+    const validRecipient = 'a2a_fuzz_target';
+
+    // 1. Deterministic flat /a2a/sendMessage payloads exercising all extractA2AText variants + adversarial shapes
+    const flatPayloads = [
+      { recipient: validRecipient, text: 'fuzz-text-' + rng.string(8, 'abcdef0123') },
+      { recipient: validRecipient, prompt: 'fuzz-prompt-' + rng.string(8, 'abcdef0123') },
+      { recipient: validRecipient, message: 'fuzz-string-msg-' + rng.string(8, 'abcdef0123') },
+      { recipient: validRecipient, message: { content: { text: 'fuzz-content-text' } } },
+      { recipient: validRecipient, message: { content: 'fuzz-string-content' } },
+      { recipient: validRecipient, message: { text: 'fuzz-msg-text' } },
+      { recipient: validRecipient, message: { parts: ['p1', { text: 'p2' }, { content: 'p3' }, { ignored: 1 }] } },
+      { recipient: validRecipient, message: { content: { nested: rng.int(1, 999) } } },
+      { recipient: validRecipient, message: { customKey: rng.string(10, 'xyz123') } },
+      { recipient: validRecipient, message: {} },
+      { recipient: validRecipient, message: [] },
+      { recipient: '../evil', text: 'traversal' },
+      { recipient: 'CON', prompt: 'dos-device' },
+      { sender: '__proto__', recipient: validRecipient, text: 'proto-sender' },
+      {}
+    ];
+
+    const allowedA2AStatuses = new Set([200, 400, 404, 413, 415]);
+    for (let i = 0; i < flatPayloads.length; i++) {
+      const res = await sendRawHttp({
+        port: daemon.port,
+        method: 'POST',
+        reqPath: '/a2a/sendMessage',
+        headers: jsonAuthHeaders,
+        body: JSON.stringify(flatPayloads[i])
+      });
+      assert.ok(
+        allowedA2AStatuses.has(res.status),
+        `[FUZZ_SEED=${FUZZ_SEED}] /a2a/sendMessage flat[${i}] unexpected status ${res.status}`
+      );
+    }
+
+    // 2. Deterministic JSON-RPC 2.0 payloads on /a2a/sendMessage and /a2a/jsonrpc
+    const rpcPayloads = [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'message/send',
+        params: { recipient: validRecipient, prompt: 'rpc-prompt-' + rng.string(6, 'abc123') }
+      },
+      {
+        jsonrpc: '2.0',
+        id: 'rpc-2',
+        method: 'message/send',
+        params: {
+          recipient: validRecipient,
+          message: { parts: [{ content: 'rpc-part-content' }, 'rpc-raw'] }
+        }
+      },
+      { jsonrpc: '2.0', id: 3, method: 'tasks/get', params: { taskId: '../etc/passwd' } },
+      { jsonrpc: '2.0', id: 4, method: 'tasks/cancel', params: { taskId: 'CON' } },
+      { jsonrpc: '2.0', id: 5, method: 'unknown/' + rng.string(8, 'abc123'), params: {} },
+      { jsonrpc: '1.0', id: 6, method: 'message/send', params: { recipient: validRecipient, text: 'bad-ver' } },
+      { jsonrpc: '2.0', id: 7, method: 'message/send', params: 'not-an-object' },
+      { jsonrpc: '2.0', id: null, method: 12345, params: [] }
+    ];
+
+    for (const endpoint of ['/a2a/sendMessage', '/a2a/jsonrpc']) {
+      for (let i = 0; i < rpcPayloads.length; i++) {
+        const res = await sendRawHttp({
+          port: daemon.port,
+          method: 'POST',
+          reqPath: endpoint,
+          headers: jsonAuthHeaders,
+          body: JSON.stringify(rpcPayloads[i])
+        });
+        assert.ok(
+          allowedA2AStatuses.has(res.status),
+          `[FUZZ_SEED=${FUZZ_SEED}] POST ${endpoint} rpc[${i}] unexpected status ${res.status}`
+        );
+        if (endpoint === '/a2a/sendMessage' && res.status === 200) {
+          const parsed = JSON.parse(res.body);
+          assert.equal(parsed.jsonrpc, '2.0', `[FUZZ_SEED=${FUZZ_SEED}] Expected JSON-RPC 2.0 envelope`);
+        }
+      }
+
+      // Randomized malformed & fuzzed JSON bodies per endpoint
+      for (let i = 0; i < 12; i++) {
+        const rawBody = i % 3 === 0
+          ? '{"jsonrpc":"2.0","method":' + rng.string(rng.int(1, 20), '{}[]":,abc123\\/\0')
+          : JSON.stringify({
+              jsonrpc: rng.pick(['2.0', '1.0', null, 2]),
+              id: rng.pick([0, 1, 'id', null]),
+              method: rng.pick(['message/send', 'tasks/get', 'tasks/cancel', rng.pick(ADVERSARIAL_STRINGS)]),
+              params: rng.pick([
+                { recipient: rng.pick([validRecipient, ...ADVERSARIAL_STRINGS.slice(0, 6)]), message: rng.pick(ADVERSARIAL_STRINGS) },
+                { recipient: validRecipient, message: { parts: [rng.pick(ADVERSARIAL_STRINGS), { content: 'ok' }] } },
+                null,
+                []
+              ])
+            });
+        const res = await sendRawHttp({
+          port: daemon.port,
+          method: 'POST',
+          reqPath: endpoint,
+          headers: { ...authHeader, 'Content-Type': i % 5 === 0 ? 'text/plain' : 'application/json' },
+          body: rawBody
+        });
+        assert.ok(
+          allowedA2AStatuses.has(res.status),
+          `[FUZZ_SEED=${FUZZ_SEED}] POST ${endpoint} fuzz[${i}] unexpected status ${res.status}`
+        );
+      }
+    }
+
+    assert.equal(({}).polluted, undefined);
+  });
 });
