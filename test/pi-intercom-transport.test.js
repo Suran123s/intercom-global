@@ -460,3 +460,260 @@ test('PiIntercomClient.syncOnce performs legacy inbox fallback acking under file
   assert.ok(leg2 && leg2.read === false, 'pi: sender message should remain untouched and unread');
   assert.ok(leg3 && leg3.read === true, 'Already read message should preserve read=true');
 });
+
+function createSafePiBrokerFixture(t, options = {}) {
+  const { includeSharedTsx = true, includeLocalTsx = false } = options;
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-spawn-test-'));
+  const agentDir = path.join(rootDir, 'agent');
+  const npmDir = path.join(agentDir, 'npm');
+  const nodeModulesDir = path.join(npmDir, 'node_modules');
+  const extensionDir = path.join(nodeModulesDir, 'pi-intercom');
+  const brokerDir = path.join(extensionDir, 'broker');
+  const brokerPath = path.join(brokerDir, 'broker.ts');
+  const tsxCliDir = path.join(nodeModulesDir, 'tsx', 'dist');
+  const tsxCli = path.join(tsxCliDir, 'cli.mjs');
+  const tsxLocalDir = path.join(extensionDir, 'node_modules', 'tsx', 'dist');
+  const tsxLocal = path.join(tsxLocalDir, 'cli.mjs');
+
+  const mkdirSafe = (dir) => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      // Ensure every segment from agentDir down has owner-only permissions regardless of umask
+      let cur = rootDir;
+      const rel = path.relative(rootDir, dir);
+      for (const seg of rel.split(path.sep).filter(Boolean)) {
+        cur = path.join(cur, seg);
+        fs.chmodSync(cur, 0o700);
+      }
+    }
+  };
+
+  mkdirSafe(brokerDir);
+  fs.writeFileSync(brokerPath, '// stub broker\n', { mode: 0o600 });
+  if (process.platform !== 'win32') fs.chmodSync(brokerPath, 0o600);
+
+  if (includeSharedTsx) {
+    mkdirSafe(tsxCliDir);
+    fs.writeFileSync(tsxCli, '// stub tsx cli\n', { mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(tsxCli, 0o600);
+  }
+
+  if (includeLocalTsx) {
+    mkdirSafe(tsxLocalDir);
+    fs.writeFileSync(tsxLocal, '// stub local tsx cli\n', { mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(tsxLocal, 0o600);
+  }
+
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    try { fs.rmSync(rootDir, { recursive: true, force: true }); } catch {}
+  });
+
+  return {
+    rootDir,
+    agentDir,
+    npmDir,
+    nodeModulesDir,
+    extensionDir,
+    brokerDir,
+    brokerPath,
+    tsxCli,
+    tsxLocal
+  };
+}
+
+function stubSpawnAndWarn(t) {
+  const childProcess = require('child_process');
+  const origSpawn = childProcess.spawn;
+  const origWarn = console.warn;
+  const spawnCalls = [];
+  const warnings = [];
+
+  childProcess.spawn = (cmd, args, opts) => {
+    spawnCalls.push({ cmd, args, opts });
+    return { unref() {} };
+  };
+  console.warn = (...args) => {
+    warnings.push(args.map(String).join(' '));
+  };
+
+  t.after(() => {
+    childProcess.spawn = origSpawn;
+    console.warn = origWarn;
+  });
+
+  return { spawnCalls, warnings };
+}
+
+test('tryAutoSpawnPiBroker spawns cleanly on valid owner-only layout and falls back to tsxLocal only on ENOENT', (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true, includeLocalTsx: false });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), true);
+  assert.strictEqual(spawnCalls.length, 1);
+  assert.strictEqual(spawnCalls[0].cmd, process.execPath);
+  assert.deepStrictEqual(spawnCalls[0].args, [fixture.tsxCli, fixture.brokerPath]);
+  assert.strictEqual(spawnCalls[0].opts.cwd, fixture.extensionDir);
+  assert.strictEqual(warnings.length, 0);
+
+  // Fallback to tsxLocal when tsxCli is missing (ENOENT)
+  const localFixture = createSafePiBrokerFixture(t, { includeSharedTsx: false, includeLocalTsx: true });
+  assert.strictEqual(tryAutoSpawnPiBroker(), true);
+  assert.strictEqual(spawnCalls.length, 2);
+  assert.deepStrictEqual(spawnCalls[1].args, [localFixture.tsxLocal, localFixture.brokerPath]);
+  assert.strictEqual(warnings.length, 0);
+});
+
+test('tryAutoSpawnPiBroker rejects symlinked PI_CODING_AGENT_DIR and symlinked extensionDir', (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  // Symlinked PI_CODING_AGENT_DIR
+  const agentLink = path.join(fixture.rootDir, 'agent-link');
+  fs.symlinkSync(fixture.agentDir, agentLink, 'dir');
+  process.env.PI_CODING_AGENT_DIR = agentLink;
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /symlink/i.test(w)), 'Expected symlink warning for PI_CODING_AGENT_DIR');
+
+  // Symlinked extensionDir
+  warnings.length = 0;
+  process.env.PI_CODING_AGENT_DIR = fixture.agentDir;
+  const realExtTarget = path.join(fixture.rootDir, 'external-pi-intercom');
+  fs.renameSync(fixture.extensionDir, realExtTarget);
+  fs.symlinkSync(realExtTarget, fixture.extensionDir, 'dir');
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /symlink/i.test(w)), 'Expected symlink warning for extensionDir');
+});
+
+test('tryAutoSpawnPiBroker rejects symlinked broker.ts or cli.mjs without falling back to tsxLocal', (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true, includeLocalTsx: true });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  // Symlinked broker.ts
+  const externalBroker = path.join(fixture.rootDir, 'evil-broker.ts');
+  fs.writeFileSync(externalBroker, '// external\n', { mode: 0o600 });
+  fs.unlinkSync(fixture.brokerPath);
+  fs.symlinkSync(externalBroker, fixture.brokerPath);
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /symlink/i.test(w)), 'Expected symlink warning for broker.ts');
+
+  // Restore valid broker.ts and symlink tsxCli; must NOT fall back to valid tsxLocal
+  warnings.length = 0;
+  fs.unlinkSync(fixture.brokerPath);
+  fs.writeFileSync(fixture.brokerPath, '// valid broker\n', { mode: 0o600 });
+  if (process.platform !== 'win32') fs.chmodSync(fixture.brokerPath, 0o600);
+
+  const externalTsx = path.join(fixture.rootDir, 'evil-cli.mjs');
+  fs.writeFileSync(externalTsx, '// external tsx\n', { mode: 0o600 });
+  fs.unlinkSync(fixture.tsxCli);
+  fs.symlinkSync(externalTsx, fixture.tsxCli);
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /symlink/i.test(w)), 'Expected symlink warning for tsx cli.mjs');
+});
+
+test('tryAutoSpawnPiBroker rejects non-regular broker.ts and cli.mjs files', (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true, includeLocalTsx: true });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  // Replace broker.ts with a directory
+  fs.unlinkSync(fixture.brokerPath);
+  fs.mkdirSync(fixture.brokerPath, { mode: 0o700 });
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /regular file/i.test(w)), 'Expected regular-file warning for broker.ts');
+
+  // Restore broker.ts and replace tsxCli with a directory
+  warnings.length = 0;
+  fs.rmSync(fixture.brokerPath, { recursive: true, force: true });
+  fs.writeFileSync(fixture.brokerPath, '// valid broker\n', { mode: 0o600 });
+  if (process.platform !== 'win32') fs.chmodSync(fixture.brokerPath, 0o600);
+
+  fs.unlinkSync(fixture.tsxCli);
+  fs.mkdirSync(fixture.tsxCli, { mode: 0o700 });
+
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /regular file/i.test(w)), 'Expected regular-file warning for cli.mjs');
+});
+
+test('tryAutoSpawnPiBroker rejects group-writable and world-writable directories and scripts on POSIX', { skip: process.platform === 'win32' }, (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  // Group-writable extensionDir
+  fs.chmodSync(fixture.extensionDir, 0o770);
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /writable/i.test(w)), 'Expected writable warning for group-writable extensionDir');
+  fs.chmodSync(fixture.extensionDir, 0o700);
+
+  // World-writable agentDir
+  warnings.length = 0;
+  fs.chmodSync(fixture.agentDir, 0o777);
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /writable/i.test(w)), 'Expected writable warning for world-writable agentDir');
+  fs.chmodSync(fixture.agentDir, 0o700);
+
+  // Group-writable broker.ts
+  warnings.length = 0;
+  fs.chmodSync(fixture.brokerPath, 0o660);
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /group-writable/i.test(w)), 'Expected group-writable warning for broker.ts');
+  fs.chmodSync(fixture.brokerPath, 0o600);
+
+  // World-writable tsx cli.mjs
+  warnings.length = 0;
+  fs.chmodSync(fixture.tsxCli, 0o666);
+  assert.strictEqual(tryAutoSpawnPiBroker(), false);
+  assert.strictEqual(spawnCalls.length, 0);
+  assert.ok(warnings.some((w) => /world-writable/i.test(w)), 'Expected world-writable warning for cli.mjs');
+  fs.chmodSync(fixture.tsxCli, 0o600);
+});
+
+test('tryAutoSpawnPiBroker rejects control characters in PI_CODING_AGENT_DIR and invalid process.execPath', (t) => {
+  const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true });
+  const { spawnCalls, warnings } = stubSpawnAndWarn(t);
+
+  // Control characters in PI_CODING_AGENT_DIR (POSIX setenv truncates NUL bytes, so test LF, CR, ESC)
+  for (const badDir of [`${fixture.agentDir}\ninjected`, `${fixture.agentDir}\rinjected`, `${fixture.agentDir}\x1binjected`]) {
+    warnings.length = 0;
+    process.env.PI_CODING_AGENT_DIR = badDir;
+    assert.strictEqual(tryAutoSpawnPiBroker(), false);
+    assert.strictEqual(spawnCalls.length, 0);
+    assert.ok(warnings.some((w) => /control characters/i.test(w)), 'Expected control-character warning');
+  }
+
+  // Invalid process.execPath (empty or control character including NUL)
+  process.env.PI_CODING_AGENT_DIR = fixture.agentDir;
+  const origExecPathDesc = Object.getOwnPropertyDescriptor(process, 'execPath');
+  t.after(() => {
+    if (origExecPathDesc) Object.defineProperty(process, 'execPath', origExecPathDesc);
+  });
+
+  for (const badExecPath of ['', '   ', '/usr/bin/node\n--eval=1', '/usr/bin/node\0evil']) {
+    warnings.length = 0;
+    Object.defineProperty(process, 'execPath', {
+      value: badExecPath,
+      configurable: true,
+      writable: true
+    });
+    assert.strictEqual(tryAutoSpawnPiBroker(), false);
+    assert.strictEqual(spawnCalls.length, 0);
+    assert.ok(warnings.some((w) => /execPath/i.test(w)), 'Expected invalid process.execPath warning');
+  }
+});
+

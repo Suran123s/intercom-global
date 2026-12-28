@@ -25,12 +25,14 @@ const {
 } = require('../core/mesh');
 const { MessageEnvelope } = require('../core/message');
 const { verifyBearerToken } = require('../core/auth');
-const { safeReadFileSync, safeAtomicWriteFileSync } = require('../core/safe-fs');
+const { safeReadFileSync, safeAtomicWriteFileSync, assertNoSymlinkPathSync } = require('../core/safe-fs');
+const { assertSafeConfigFile, validateSpawnArgs } = require('../core/policy');
 const { metrics, createErrorLogThrottler } = require('../core/metrics');
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MiB strict frame cap
 const DEFAULT_REPLY_TTL_MS = 5 * 60 * 1000;
 const SESSION_LIST_TTL_MS = 30 * 1000;
+const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 
 function resolveBrokerSecretPath(options = {}) {
   if (typeof options.secretFile === 'string' && options.secretFile.trim()) {
@@ -173,21 +175,163 @@ function parseAllowedPeers(rawPeers) {
   return peers;
 }
 
+function validatePiBrokerDirectoryChain(agentDir, extensionDir) {
+  const resolvedAgentDir = path.resolve(agentDir);
+  const resolvedExtensionDir = path.resolve(extensionDir);
+  const rel = path.relative(resolvedAgentDir, resolvedExtensionDir);
+  const segments = rel && rel !== '.' ? rel.split(path.sep).filter(Boolean) : [];
+  const expectedUid = process.platform !== 'win32' && typeof process.geteuid === 'function'
+    ? process.geteuid()
+    : null;
+
+  let current = resolvedAgentDir;
+  const chain = [current];
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    chain.push(current);
+  }
+
+  for (const dirPath of chain) {
+    let st;
+    try {
+      st = fs.lstatSync(dirPath);
+    } catch (err) {
+      return {
+        ok: false,
+        code: err && err.code,
+        reason: `Unable to stat Pi broker directory "${dirPath}": ${err.message}`
+      };
+    }
+    if (st.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: `Unsafe Pi broker directory "${dirPath}": symlinks are rejected`
+      };
+    }
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        reason: `Unsafe Pi broker directory "${dirPath}": must be a directory`
+      };
+    }
+    if (process.platform !== 'win32') {
+      if (expectedUid !== null && typeof st.uid === 'number' && st.uid !== expectedUid) {
+        return {
+          ok: false,
+          code: 'EACCES',
+          reason: `Unsafe Pi broker directory "${dirPath}": owned by uid ${st.uid}, expected ${expectedUid}`
+        };
+      }
+      const mode = st.mode & 0o777;
+      if ((mode & 0o022) !== 0) {
+        return {
+          ok: false,
+          reason: `Unsafe Pi broker directory "${dirPath}": directory is group/world-writable (mode ${mode.toString(8)})`
+        };
+      }
+    }
+  }
+
+  try {
+    assertNoSymlinkPathSync(resolvedExtensionDir, resolvedAgentDir);
+  } catch (err) {
+    return {
+      ok: false,
+      code: err && err.code,
+      reason: err && err.message ? err.message : `Unsafe Pi broker directory containment for "${resolvedExtensionDir}"`
+    };
+  }
+
+  return { ok: true, resolvedAgentDir, resolvedExtensionDir };
+}
+
 function tryAutoSpawnPiBroker() {
+  const rawAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+  if (typeof rawAgentDirEnv === 'string' && CONTROL_CHAR_REGEX.test(rawAgentDirEnv)) {
+    console.warn('[Pi Broker] Refusing to auto-spawn: PI_CODING_AGENT_DIR contains control characters');
+    return false;
+  }
+
   const agentDir = getAgentDirPath();
-  const extensionDir = path.join(agentDir, 'npm', 'node_modules', 'pi-intercom');
+  if (typeof agentDir !== 'string' || !agentDir.trim() || CONTROL_CHAR_REGEX.test(agentDir)) {
+    console.warn('[Pi Broker] Refusing to auto-spawn: invalid Pi agent directory path');
+    return false;
+  }
+
+  const resolvedAgentDir = path.resolve(agentDir);
+  const extensionDir = path.join(resolvedAgentDir, 'npm', 'node_modules', 'pi-intercom');
+  const dirCheck = validatePiBrokerDirectoryChain(resolvedAgentDir, extensionDir);
+  if (!dirCheck.ok) {
+    if (dirCheck.code !== 'ENOENT') {
+      console.warn(`[Pi Broker] Refusing to auto-spawn: ${dirCheck.reason}`);
+    }
+    return false;
+  }
+
   const brokerPath = path.join(extensionDir, 'broker', 'broker.ts');
-  if (!fs.existsSync(brokerPath)) return false;
+  const brokerCheck = assertSafeConfigFile(brokerPath, { baseDir: resolvedAgentDir });
+  if (!brokerCheck.ok) {
+    if (brokerCheck.code !== 'ENOENT') {
+      console.warn(`[Pi Broker] Refusing to auto-spawn: ${brokerCheck.reason}`);
+    }
+    return false;
+  }
+  try {
+    assertNoSymlinkPathSync(brokerPath, resolvedAgentDir);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      console.warn(`[Pi Broker] Refusing to auto-spawn: ${err && err.message ? err.message : String(err)}`);
+    }
+    return false;
+  }
 
   try {
     const tsxCli = path.join(extensionDir, '..', '..', 'node_modules', 'tsx', 'dist', 'cli.mjs');
     const tsxLocal = path.join(extensionDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-    const targetTsx = fs.existsSync(tsxCli) ? tsxCli : (fs.existsSync(tsxLocal) ? tsxLocal : null);
-    if (!targetTsx) return false;
+
+    let targetTsx = null;
+    const tsxCliCheck = assertSafeConfigFile(tsxCli, { baseDir: resolvedAgentDir });
+    if (tsxCliCheck.ok) {
+      targetTsx = tsxCli;
+    } else if (tsxCliCheck.code === 'ENOENT') {
+      const tsxLocalCheck = assertSafeConfigFile(tsxLocal, { baseDir: resolvedAgentDir });
+      if (tsxLocalCheck.ok) {
+        targetTsx = tsxLocal;
+      } else {
+        if (tsxLocalCheck.code !== 'ENOENT') {
+          console.warn(`[Pi Broker] Refusing to auto-spawn: ${tsxLocalCheck.reason}`);
+        }
+        return false;
+      }
+    } else {
+      console.warn(`[Pi Broker] Refusing to auto-spawn: ${tsxCliCheck.reason}`);
+      return false;
+    }
+
+    try {
+      assertNoSymlinkPathSync(targetTsx, resolvedAgentDir);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        console.warn(`[Pi Broker] Refusing to auto-spawn: ${err && err.message ? err.message : String(err)}`);
+      }
+      return false;
+    }
+
+    const execPath = process.execPath;
+    if (typeof execPath !== 'string' || !execPath.trim() || CONTROL_CHAR_REGEX.test(execPath)) {
+      console.warn('[Pi Broker] Refusing to auto-spawn: invalid process.execPath');
+      return false;
+    }
+
+    const argCheck = validateSpawnArgs([targetTsx, brokerPath], { command: 'node' });
+    if (!argCheck.ok) {
+      console.warn(`[Pi Broker] Refusing to auto-spawn: ${argCheck.reason}`);
+      return false;
+    }
 
     const child = require('child_process').spawn(
-      process.execPath,
-      [targetTsx, brokerPath],
+      execPath,
+      argCheck.args,
       {
         detached: true,
         stdio: 'ignore',
