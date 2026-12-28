@@ -7,7 +7,7 @@ const { MessageEnvelope, UUID_REGEX } = require('./message');
 const {
   writeMessage,
   readInboxAsync,
-  isEnvelopeRead,
+  isSuppressedEnvelope,
   listActiveMailboxes,
   compactMailboxes,
   validateAgentName,
@@ -837,12 +837,16 @@ class IntercomDaemon {
       return;
     }
 
-    // Drain bounded pending discrete inbox messages (unread only)
+    // Drain bounded pending discrete inbox messages (deliverable unread only)
     try {
-      const pending = await readInboxAsync(agentName, { limit: this.maxSseBacklog, unreadOnly: true });
+      const pending = await readInboxAsync(agentName, {
+        limit: this.maxSseBacklog,
+        unreadOnly: true,
+        deliverableOnly: true
+      });
       for (const env of pending) {
         if (cleaned) break;
-        if (isEnvelopeRead(env)) continue;
+        if (isSuppressedEnvelope(env)) continue;
         const ok = this._writeSsePacket(
           agentName,
           res,

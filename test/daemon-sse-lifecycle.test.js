@@ -1037,4 +1037,65 @@ describe('IntercomDaemon — lifecycle, port collision, shutdown frames, and mod
       'Warm inboxDirCache must serve subsequent unreadOnly reads'
     );
   });
+
+  test('handleSseConnect skips expired and terminal unread envelopes without starving live backlog messages', async (t) => {
+    const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-sse-ttl-backlog-');
+    const daemon = new IntercomDaemon({ port: 0, maxSseBacklog: 2 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const agent = 'worker_ttl_backlog';
+    const now = Date.now();
+
+    const expired1 = MessageEnvelope.create({
+      sender: 'lead',
+      recipient: agent,
+      epochMs: now - 120_000,
+      ttl: 1000,
+      payload: { message: 'expired-backlog-1' }
+    });
+    const expired2 = MessageEnvelope.create({
+      sender: 'lead',
+      recipient: agent,
+      epochMs: now - 110_000,
+      ttl: 1000,
+      payload: { message: 'expired-backlog-2' }
+    });
+    const completed = MessageEnvelope.create({
+      sender: 'lead',
+      recipient: agent,
+      epochMs: now - 100_000,
+      status: 'COMPLETED',
+      payload: { message: 'completed-backlog' }
+    });
+    const live = MessageEnvelope.create({
+      sender: 'lead',
+      recipient: agent,
+      epochMs: now - 1_000,
+      ttl: 300_000,
+      payload: { message: 'live-backlog-msg' }
+    });
+
+    for (const env of [expired1, expired2, completed, live]) {
+      await writeMessage(agent, env, { meshDir });
+    }
+
+    const stream = await openSseStream({
+      port: daemon.port,
+      path: `/api/intercom/events?agent=${agent}`,
+      token: daemon.authToken
+    });
+    t.after(() => stream.close());
+
+    await waitForCondition(
+      () => stream.events.some((e) => e.event === 'message' && e.data?.id === live.id),
+      { label: 'live message delivered on SSE connect despite expired backlog' }
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const deliveredIds = stream.events
+      .filter((e) => e.event === 'message')
+      .map((e) => e.data?.id);
+    assert.deepEqual(deliveredIds, [live.id], 'SSE backlog must deliver only the live message and zero expired/terminal frames');
+  });
 });

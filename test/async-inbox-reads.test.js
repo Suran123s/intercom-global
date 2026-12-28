@@ -8,11 +8,15 @@ const {
   readInboxSync,
   readInboxAsync,
   waitForUnread,
+  writeMessage,
+  writeInbox,
+  getInboxFile,
   clearMeshCache,
   getMeshCacheStats,
   safeReadFile,
   SecurityError
 } = require('../src/core/mesh');
+const { MessageEnvelope } = require('../src/core/message');
 const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 function seedDiscreteInbox(meshDir, agentName, count, baseTs = 1700000000000) {
@@ -269,6 +273,135 @@ describe('Async Inbox Reads Regression Suite', () => {
     await assert.rejects(
       () => readInboxAsync('legacy_symlink_victim', { meshDir: iso.meshDir }),
       (err) => err instanceof SecurityError
+    );
+  });
+
+  test('waitForUnread skips redundant readInboxAsync scans on idle backup polls while still waking on discrete, legacy, and stat-error paths', async (t) => {
+    const iso = createIsolatedMeshEnv('intercom-wait-idle-mtime-');
+    t.after(() => iso.cleanup());
+
+    const agent = 'idle_mtime_worker';
+    const inboxDir = path.join(iso.meshDir, 'inbox', agent);
+    fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+    const baseTs = Date.now() - 60_000;
+    for (let i = 0; i < 20; i++) {
+      const ts = baseTs + i * 10;
+      const id = `read-msg-${String(i).padStart(3, '0')}`;
+      fs.writeFileSync(
+        path.join(inboxDir, `${ts}_${id}.json`),
+        JSON.stringify({
+          id,
+          sender: 'coordinator',
+          recipient: agent,
+          type: 'task_dispatch',
+          read: true,
+          timestamp: new Date(ts).toISOString(),
+          payload: { message: `Already read #${i}` }
+        }),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+    }
+    clearMeshCache();
+
+    const legacyFile = getInboxFile(agent, iso.meshDir);
+    const origAccess = fs.promises.access;
+    const origLstat = fs.promises.lstat;
+    const origStat = fs.promises.stat;
+    let legacyAccessCalls = 0;
+    let inboxDirLstatCalls = 0;
+
+    fs.promises.access = async (targetPath, ...rest) => {
+      if (path.resolve(String(targetPath)) === path.resolve(legacyFile)) {
+        legacyAccessCalls++;
+      }
+      return origAccess.call(fs.promises, targetPath, ...rest);
+    };
+    fs.promises.lstat = async (targetPath, ...rest) => {
+      if (path.resolve(String(targetPath)) === path.resolve(inboxDir)) {
+        inboxDirLstatCalls++;
+      }
+      return origLstat.call(fs.promises, targetPath, ...rest);
+    };
+    t.after(() => {
+      fs.promises.access = origAccess;
+      fs.promises.lstat = origLstat;
+      fs.promises.stat = origStat;
+    });
+
+    // 1. Idle wait spanning multiple 250ms backup polls must not re-run readInboxAsync
+    const timedOut = await waitForUnread(agent, 720);
+    assert.deepStrictEqual(timedOut, []);
+    assert.equal(
+      legacyAccessCalls,
+      1,
+      `Expected exactly 1 initial readInboxAsync access check on idle waitForUnread, got ${legacyAccessCalls}`
+    );
+    assert.ok(
+      inboxDirLstatCalls <= 3,
+      `Expected no repeated inboxDir lstat scans during idle waitForUnread, got ${inboxDirLstatCalls}`
+    );
+
+    // 2. Discrete message arrival after an idle backup poll still wakes waitForUnread promptly
+    const discreteEnv = MessageEnvelope.create({
+      sender: 'coordinator',
+      recipient: agent,
+      payload: { message: 'discrete-arrival' }
+    });
+    const discretePromise = waitForUnread(agent, 3000);
+    setTimeout(() => {
+      writeMessage(agent, discreteEnv, { meshDir: iso.meshDir }).catch(() => {});
+    }, 320);
+    const discreteMsgs = await discretePromise;
+    assert.equal(discreteMsgs.length, 1);
+    assert.equal(discreteMsgs[0].id, discreteEnv.id);
+
+    // 3. Delayed legacy writeInbox arrival after an idle backup poll still wakes waitForUnread
+    const legacyAgent = 'idle_legacy_worker';
+    const legacyPromise = waitForUnread(legacyAgent, 3000);
+    setTimeout(() => {
+      writeInbox(legacyAgent, [{
+        id: 'wake-legacy-1',
+        from: 'coordinator',
+        to: legacyAgent,
+        message: 'legacy-arrival',
+        read: false
+      }]);
+    }, 320);
+    const legacyMsgs = await legacyPromise;
+    assert.equal(legacyMsgs.length, 1);
+    assert.equal(legacyMsgs[0].id, 'wake-legacy-1');
+
+    // 4. Transient stat error on inboxDir falls through to readInboxAsync rather than skipping
+    const errorAgent = 'idle_stat_err_worker';
+    const errorInboxDir = path.join(iso.meshDir, 'inbox', errorAgent);
+    const errorLegacyFile = getInboxFile(errorAgent, iso.meshDir);
+    fs.mkdirSync(errorInboxDir, { recursive: true, mode: 0o700 });
+    let errorLegacyAccessCalls = 0;
+    let statCallsForErrorDir = 0;
+
+    fs.promises.access = async (targetPath, ...rest) => {
+      if (path.resolve(String(targetPath)) === path.resolve(errorLegacyFile)) {
+        errorLegacyAccessCalls++;
+      }
+      return origAccess.call(fs.promises, targetPath, ...rest);
+    };
+    fs.promises.stat = async (targetPath, ...rest) => {
+      if (path.resolve(String(targetPath)) === path.resolve(errorInboxDir)) {
+        statCallsForErrorDir++;
+        if (statCallsForErrorDir >= 2) {
+          const err = new Error('transient stat error');
+          err.code = 'EIO';
+          throw err;
+        }
+      }
+      return origStat.call(fs.promises, targetPath, ...rest);
+    };
+
+    const errWait = await waitForUnread(errorAgent, 620);
+    assert.deepStrictEqual(errWait, []);
+    assert.ok(
+      errorLegacyAccessCalls >= 2,
+      `Expected transient stat error to fall through to readInboxAsync, got ${errorLegacyAccessCalls} access calls`
     );
   });
 });
