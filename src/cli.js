@@ -35,7 +35,7 @@ const {
   normalizePort,
   getDaemonLogPath,
   getDaemonLogRotateIntervalMs,
-  rotateDaemonLogIfNeededSync,
+  rotateDaemonLogIfNeeded,
   openDaemonLogFdSync,
   closeFdSafe,
   readDaemonLogTailSync
@@ -254,25 +254,35 @@ async function run(rawArgv = process.argv.slice(2)) {
     }
 
     const rotateIntervalMs = getDaemonLogRotateIntervalMs();
+    let rotationInFlight = false;
+    let shuttingDown = false;
     const rotateTimer = setInterval(() => {
-      try {
-        rotateDaemonLogIfNeededSync(logPath, { meshDir, inPlace: true });
-      } catch (err) {
-        logStructuredError({
-          event: err instanceof SecurityError ? 'daemon_log_rotate_security_error' : 'daemon_log_rotate_error',
-          subsystem: 'daemon',
-          err,
-          message: `Daemon log rotation failed for ${logPath}: ${err && err.message ? err.message : String(err)}`
+      if (rotationInFlight || shuttingDown) return;
+      rotationInFlight = true;
+      rotateDaemonLogIfNeeded(logPath, { meshDir, inPlace: true })
+        .catch((err) => {
+          if (shuttingDown) return;
+          logStructuredError({
+            event: err instanceof SecurityError ? 'daemon_log_rotate_security_error' : 'daemon_log_rotate_error',
+            subsystem: 'daemon',
+            err,
+            message: `Daemon log rotation failed for ${logPath}: ${err && err.message ? err.message : String(err)}`
+          });
+        })
+        .finally(() => {
+          rotationInFlight = false;
         });
-      }
     }, rotateIntervalMs);
     rotateTimer.unref();
 
     await new Promise((resolve) => {
-      const shutdown = async () => {
+      let shutdownPromise = null;
+      const shutdown = () => {
+        if (shutdownPromise) return shutdownPromise;
+        shuttingDown = true;
         clearInterval(rotateTimer);
-        await daemon.stop();
-        resolve();
+        shutdownPromise = daemon.stop().then(() => resolve());
+        return shutdownPromise;
       };
       process.on('SIGTERM', shutdown);
       process.on('SIGINT', shutdown);

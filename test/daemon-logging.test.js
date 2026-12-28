@@ -4,10 +4,15 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { monitorEventLoopDelay } = require('perf_hooks');
 const { startDaemon, stopDaemon } = require('../src/core/daemon-manager');
 const { getAuthHeaders } = require('../src/core/auth');
 const { SecurityError } = require('../src/core/safe-fs');
-const { getDaemonLogPath } = require('../src/core/daemon-log');
+const {
+  getDaemonLogPath,
+  rotateDaemonLogIfNeeded,
+  DAEMON_LOG_COPY_CHUNK_BYTES
+} = require('../src/core/daemon-log');
 const { withIsolatedMeshEnv, getFreePort, waitForCondition } = require('./helpers/isolated-env');
 
 const CLI_BIN = path.join(__dirname, '../bin/intercom.js');
@@ -272,4 +277,239 @@ test('__daemon_run emits structured JSON crash records on uncaughtException and 
   assert.match(rejectRecord.message, /simulated_unhandled_daemon_rejection/);
   try { stopDaemon(port2); } catch {}
   assert.ok(meshDir);
+});
+
+test('rotateDaemonLogIfNeeded performs async chunked copy-truncate, enforces 0o600, and supports inPlace: false', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-log-async-');
+  const port = await getFreePort();
+  const logPath = getDaemonLogPath(port, meshDir);
+  const backupPath = `${logPath}.1`;
+
+  // 1. Missing file returns rotated: false
+  const missingRes = await rotateDaemonLogIfNeeded(logPath, { meshDir, maxBytes: 1024, inPlace: true });
+  assert.strictEqual(missingRes.rotated, false);
+
+  // 2. Below threshold returns rotated: false with current size
+  fs.writeFileSync(logPath, 'small-log\n', { mode: 0o600 });
+  const belowRes = await rotateDaemonLogIfNeeded(logPath, { meshDir, maxBytes: 1024, inPlace: true });
+  assert.strictEqual(belowRes.rotated, false);
+  assert.strictEqual(belowRes.size, 10);
+
+  // 3. Multi-chunk (> 64 KiB) trailing-bytes copy-truncate with mode tightening
+  const maxBytes = DAEMON_LOG_COPY_CHUNK_BYTES * 2 + 12345; // ~143 KiB (> 2 chunks)
+  const prefixBytes = 50000;
+  const prefix = Buffer.alloc(prefixBytes, 0x41); // 'A'
+  const trailing = Buffer.alloc(maxBytes);
+  for (let i = 0; i < trailing.length; i++) {
+    trailing[i] = (i % 251) + 1;
+  }
+  fs.writeFileSync(logPath, Buffer.concat([prefix, trailing]), { mode: 0o644 });
+  fs.writeFileSync(backupPath, 'stale-backup', { mode: 0o644 });
+  if (!IS_WIN) {
+    fs.chmodSync(logPath, 0o644);
+    fs.chmodSync(backupPath, 0o644);
+  }
+
+  const rotatedRes = await rotateDaemonLogIfNeeded(logPath, { meshDir, maxBytes, inPlace: true });
+  assert.strictEqual(rotatedRes.rotated, true);
+  assert.strictEqual(rotatedRes.previousSize, prefixBytes + maxBytes);
+  assert.strictEqual(fs.statSync(logPath).size, 0, 'Active log must be truncated to 0 bytes');
+  assert.deepStrictEqual(
+    fs.readFileSync(backupPath),
+    trailing,
+    'Backup must contain exact trailing maxBytes copied across multiple 64 KiB chunks'
+  );
+  if (!IS_WIN) {
+    assert.strictEqual(fs.statSync(backupPath).mode & 0o777, 0o600, 'Backup must be tightened to 0o600');
+    assert.strictEqual(fs.statSync(logPath).mode & 0o777, 0o600, 'Active log must be tightened to 0o600');
+  }
+
+  // 4. Async rename path (inPlace: false)
+  const renamePayload = 'R'.repeat(2048);
+  fs.writeFileSync(logPath, renamePayload, { mode: 0o600 });
+  const renameRes = await rotateDaemonLogIfNeeded(logPath, { meshDir, maxBytes: 1024, inPlace: false });
+  assert.strictEqual(renameRes.rotated, true);
+  assert.strictEqual(fs.existsSync(logPath), false, 'inPlace: false should rename active log to .1');
+  assert.strictEqual(fs.readFileSync(backupPath, 'utf8'), renamePayload);
+});
+
+test('rotateDaemonLogIfNeeded rejects symlinks, non-regular files, and path escapes with SecurityError', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-log-async-sec-');
+  const externalTarget = path.join(root, 'outside-target.txt');
+  fs.writeFileSync(externalTarget, 'untouched', 'utf8');
+
+  // 1. Path escape outside meshDir
+  await assert.rejects(
+    () => rotateDaemonLogIfNeeded(externalTarget, { meshDir, maxBytes: 4, inPlace: true }),
+    (err) => err instanceof SecurityError
+  );
+
+  // 2. Non-regular file (directory) at logPath
+  const dirPort = await getFreePort();
+  const dirLogPath = getDaemonLogPath(dirPort, meshDir);
+  fs.mkdirSync(dirLogPath, { recursive: true });
+  await assert.rejects(
+    () => rotateDaemonLogIfNeeded(dirLogPath, { meshDir, maxBytes: 4, inPlace: true }),
+    (err) => err instanceof SecurityError
+  );
+
+  // 3. Symlink at logPath and symlink at backupPath
+  const symPort1 = await getFreePort();
+  const symLogPath1 = getDaemonLogPath(symPort1, meshDir);
+  try {
+    fs.symlinkSync(externalTarget, symLogPath1);
+  } catch (err) {
+    if (IS_WIN && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      t.skip('Symlink creation requires elevated privileges on Windows');
+      return;
+    }
+    throw err;
+  }
+
+  await assert.rejects(
+    () => rotateDaemonLogIfNeeded(symLogPath1, { meshDir, maxBytes: 4, inPlace: true }),
+    (err) => err instanceof SecurityError
+  );
+  assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), 'untouched');
+
+  const symPort2 = await getFreePort();
+  const symLogPath2 = getDaemonLogPath(symPort2, meshDir);
+  fs.writeFileSync(symLogPath2, 'X'.repeat(64), { mode: 0o600 });
+  fs.symlinkSync(externalTarget, `${symLogPath2}.1`);
+
+  await assert.rejects(
+    () => rotateDaemonLogIfNeeded(symLogPath2, { meshDir, maxBytes: 32, inPlace: true }),
+    (err) => err instanceof SecurityError
+  );
+  assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), 'untouched');
+});
+
+test('rotateDaemonLogIfNeeded keeps event-loop lag well below sync baselines for 5 MiB and 20 MiB logs', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-log-lag-');
+  const isCIOrCoverage = Boolean(process.env.CI || process.env.NODE_V8_COVERAGE);
+
+  const cases = [
+    {
+      label: '5 MiB',
+      maxBytes: 5 * 1024 * 1024,
+      extraBytes: 64 * 1024,
+      // Sync baseline at commit 9595c22: 31.78 ms block / 26.91 ms max lag
+      maxAllowedLagMs: isCIOrCoverage ? 20 : 12
+    },
+    {
+      label: '20 MiB',
+      maxBytes: 20 * 1024 * 1024,
+      extraBytes: 64 * 1024,
+      // Sync baseline at commit 9595c22: 145.92 ms block / 141.04 ms max lag
+      maxAllowedLagMs: isCIOrCoverage ? 40 : 25
+    }
+  ];
+
+  for (const c of cases) {
+    const port = await getFreePort();
+    const logPath = getDaemonLogPath(port, meshDir);
+    const backupPath = `${logPath}.1`;
+
+    // Build file of size (maxBytes + extraBytes) with distinct head and tail markers
+    const headMarker = Buffer.from('HEAD_MARKER_');
+    const tailMarker = Buffer.from('_TAIL_MARKER');
+    const fillBuf = Buffer.alloc(c.maxBytes + c.extraBytes, 0x78); // 'x'
+    headMarker.copy(fillBuf, c.extraBytes);
+    tailMarker.copy(fillBuf, fillBuf.length - tailMarker.length);
+    fs.writeFileSync(logPath, fillBuf, { mode: 0o600 });
+
+    const histogram = monitorEventLoopDelay({ resolution: 1 });
+    let timerTicks = 0;
+    const probe = setInterval(() => {
+      timerTicks++;
+    }, 1);
+
+    histogram.enable();
+    let res;
+    try {
+      res = await rotateDaemonLogIfNeeded(logPath, { meshDir, maxBytes: c.maxBytes, inPlace: true });
+    } finally {
+      clearInterval(probe);
+      histogram.disable();
+    }
+
+    const maxLagMs = histogram.max / 1e6;
+    assert.strictEqual(res.rotated, true, `${c.label}: expected rotation to occur`);
+    assert.strictEqual(fs.statSync(logPath).size, 0, `${c.label}: active log should be truncated to 0 bytes`);
+    assert.strictEqual(fs.statSync(backupPath).size, c.maxBytes, `${c.label}: backup should equal maxBytes`);
+
+    // Verify exact trailing slice boundaries without reading entire 20 MiB into a string
+    const fd = fs.openSync(backupPath, 'r');
+    try {
+      const firstBytes = Buffer.alloc(headMarker.length);
+      const lastBytes = Buffer.alloc(tailMarker.length);
+      fs.readSync(fd, firstBytes, 0, headMarker.length, 0);
+      fs.readSync(fd, lastBytes, 0, tailMarker.length, c.maxBytes - tailMarker.length);
+      assert.deepStrictEqual(firstBytes, headMarker, `${c.label}: backup start mismatch`);
+      assert.deepStrictEqual(lastBytes, tailMarker, `${c.label}: backup end mismatch`);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    assert.ok(
+      maxLagMs < c.maxAllowedLagMs,
+      `${c.label}: expected event-loop max lag < ${c.maxAllowedLagMs}ms, got ${maxLagMs.toFixed(2)}ms (ticks=${timerTicks})`
+    );
+    assert.ok(timerTicks >= 1, `${c.label}: expected concurrent timer ticks during async chunked rotation`);
+  }
+});
+
+test('__daemon_run logs async rotation SecurityError without crashing and shuts down cleanly', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-log-async-err-');
+  const port = await getFreePort();
+  const prevRotateMs = process.env.INTERCOM_DAEMON_LOG_ROTATE_INTERVAL_MS;
+  process.env.INTERCOM_DAEMON_LOG_ROTATE_INTERVAL_MS = '80';
+
+  t.after(() => {
+    try { stopDaemon(port); } catch {}
+    if (prevRotateMs === undefined) delete process.env.INTERCOM_DAEMON_LOG_ROTATE_INTERVAL_MS;
+    else process.env.INTERCOM_DAEMON_LOG_ROTATE_INTERVAL_MS = prevRotateMs;
+  });
+
+  const externalTarget = path.join(root, 'outside-backup.txt');
+  fs.writeFileSync(externalTarget, 'untouched', 'utf8');
+
+  const startRes = startDaemon(port);
+  assert.strictEqual(startRes.status, 'started');
+  const logPath = startRes.logPath;
+  const backupPath = `${logPath}.1`;
+
+  try {
+    fs.symlinkSync(externalTarget, backupPath);
+  } catch (err) {
+    if (IS_WIN && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      t.skip('Symlink creation requires elevated privileges on Windows');
+      return;
+    }
+    throw err;
+  }
+
+  const securityRecord = await waitForCondition(() => {
+    if (!fs.existsSync(logPath)) return null;
+    const records = parseJsonLines(fs.readFileSync(logPath, 'utf8'));
+    return records.find((r) => r.event === 'daemon_log_rotate_security_error');
+  }, { timeoutMs: 3000, intervalMs: 50, label: 'daemon_log_rotate_security_error in daemon log' });
+
+  assert.strictEqual(securityRecord.event, 'daemon_log_rotate_security_error');
+  assert.strictEqual(securityRecord.subsystem, 'daemon');
+  assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), 'untouched');
+
+  // Daemon must still be alive and serving /health (no unhandledRejection crash)
+  const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+  assert.strictEqual(healthRes.status, 200);
+
+  // Stop daemon cleanly and verify no unhandled_rejection was logged
+  const stopRes = stopDaemon(port);
+  assert.strictEqual(stopRes.status, 'stopped');
+  const allRecords = parseJsonLines(fs.readFileSync(logPath, 'utf8'));
+  assert.strictEqual(
+    allRecords.some((r) => r.event === 'unhandled_rejection'),
+    false,
+    'Daemon must not emit unhandled_rejection during async rotation or shutdown'
+  );
 });
