@@ -6,6 +6,7 @@ const http = require('http');
 
 const { IntercomDaemon, getDaemonStatus } = require('../src/core/daemon');
 const { run, runDoctor } = require('../src/cli');
+const { diagnoseMesh } = require('../src/controllers/autowake');
 const { withIsolatedMeshEnv, getFreePort, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
 function captureConsole(t) {
@@ -239,6 +240,11 @@ test('CLI doctor reports port conflicts and quarantined mesh/dlq/poison/ message
   assert.doesNotMatch(cap.out(), /ONLINE \(PID undefined/);
   assert.match(cap.out(), /Result: DEGRADED/);
 
+  const conflictDiag = await diagnoseMesh({ port: foreignPort });
+  assert.equal(conflictDiag.status, 'DEGRADED');
+  assert.equal(conflictDiag.services.intercomDaemon.status, 'PORT_CONFLICT');
+  assert.ok(conflictDiag.issues.some((i) => /port conflict/i.test(i)));
+
   // 2. Healthy daemon + quarantined poison-pill messages in mesh/dlq/poison/ -> DEGRADED
   const daemon = new IntercomDaemon({ port: 0, compactIntervalMs: 0 });
   await daemon.start();
@@ -257,6 +263,17 @@ test('CLI doctor reports port conflicts and quarantined mesh/dlq/poison/ message
   assert.match(cap.out(), /Result: DEGRADED/);
   assert.doesNotMatch(cap.out(), /Result: HEALTHY/);
 
+  const httpDegradedRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/doctor`, {
+    headers: { Authorization: `Bearer ${daemon.authToken}` }
+  });
+  assert.equal(httpDegradedRes.status, 200);
+  const httpDegraded = await httpDegradedRes.json();
+  assert.equal(httpDegraded.status, 'DEGRADED');
+  assert.equal(httpDegraded.services.intercomDaemon.status, 'ONLINE');
+  assert.equal(httpDegraded.dlqCount, 0);
+  assert.equal(httpDegraded.dlqPoisonCount, 2);
+  assert.ok(httpDegraded.issues.some((i) => /2 quarantined poison-pill message\(s\)/.test(i)));
+
   // 3. Remove poison-pill files -> HEALTHY with exit code 0
   fs.unlinkSync(path.join(poisonDir, 'poison-1.json'));
   fs.unlinkSync(path.join(poisonDir, 'poison-2.json'));
@@ -266,4 +283,14 @@ test('CLI doctor reports port conflicts and quarantined mesh/dlq/poison/ message
   assert.match(cap.out(), /CLEAN \(0 failed messages, 0 poison-pill quarantined\)/);
   assert.match(cap.out(), /Result: HEALTHY/);
   assert.ok(!process.exitCode || process.exitCode === 0);
+
+  const httpHealthyRes = await fetch(`http://127.0.0.1:${daemon.port}/api/intercom/doctor`, {
+    headers: { Authorization: `Bearer ${daemon.authToken}` }
+  });
+  assert.equal(httpHealthyRes.status, 200);
+  const httpHealthy = await httpHealthyRes.json();
+  assert.equal(httpHealthy.status, 'HEALTHY');
+  assert.equal(httpHealthy.dlqCount, 0);
+  assert.equal(httpHealthy.dlqPoisonCount, 0);
+  assert.deepEqual(httpHealthy.issues, []);
 });

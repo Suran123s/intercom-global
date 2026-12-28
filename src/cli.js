@@ -28,6 +28,7 @@ const {
 } = require('./core/registry');
 const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
+const { runDoctorDiagnostics } = require('./core/doctor');
 const { getAgentAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 const { logStructuredError } = require('./core/metrics');
@@ -1769,75 +1770,58 @@ async function probeBrokerIpc(target, timeoutMs = 400) {
 }
 
 async function runDoctor() {
-  const port = getPort();
-  const meshDir = getMeshDir();
+  const diag = await runDoctorDiagnostics({
+    port: getPort(),
+    meshDir: getMeshDir(),
+    brokerTimeoutMs: 400,
+    includeRegistry: true,
+    includeMailboxes: true,
+    mailboxMode: 'totals'
+  });
+  const { port, meshDir, storage, activeLocks, dlqCount, dlqPoisonCount, issues } = diag;
+  const daemon = diag.services.intercomDaemon;
+  const piBroker = diag.services.piBroker;
+
   console.log(`================================================================================`);
   console.log(`             INTERCOM GLOBAL MESH HEALTH & CONNECTIVITY DIAGNOSTICS             `);
   console.log(`================================================================================`);
-  console.log(`Timestamp: ${new Date().toISOString()}`);
+  console.log(`Timestamp: ${diag.timestamp}`);
   console.log(`Platform : ${process.platform} (${process.arch}) | Node.js ${process.version}\n`);
 
   // 1. Daemon & Network Status
   console.log(`[DAEMON & NETWORK STATUS]`);
-  const status = await getDaemonStatus(port);
-  if (status.running) {
-    console.log(`  Local HTTP Daemon (:${port})    : ONLINE (PID ${status.details?.pid}, Uptime: ${Math.floor(status.details?.uptime || 0)}s)`);
-    console.log(`  SSE Event Stream             : READY (http://127.0.0.1:${port}/api/intercom/events)`);
-  } else if (status.conflict) {
-    console.log(`  Local HTTP Daemon (:${port})    : PORT CONFLICT (Non-Intercom server on port ${port}: ${status.reason || 'unexpected HTTP response'})`);
+  if (daemon.status === 'ONLINE') {
+    console.log(`  Local HTTP Daemon (:${port})    : ONLINE (PID ${daemon.pid}, Uptime: ${Math.floor(daemon.uptime || 0)}s)`);
+    console.log(`  SSE Event Stream             : READY (${daemon.sseUrl || `http://127.0.0.1:${port}/api/intercom/events`})`);
+  } else if (daemon.status === 'PORT_CONFLICT') {
+    console.log(`  Local HTTP Daemon (:${port})    : PORT CONFLICT (Non-Intercom server on port ${port}: ${daemon.reason || 'unexpected HTTP response'})`);
   } else {
     console.log(`  Local HTTP Daemon (:${port})    : OFFLINE (Start via 'intercom daemon start')`);
   }
-  const brokerTarget = getBrokerConnectTarget();
-  const brokerLabel = typeof brokerTarget === 'object' ? `${brokerTarget.host}:${brokerTarget.port}` : brokerTarget;
-  const brokerProbe = await probeBrokerIpc(brokerTarget);
-  console.log(`  Pi Broker IPC                : ${brokerProbe.online ? 'ONLINE' : 'OFFLINE'} (${brokerLabel}${brokerProbe.reason ? ` - ${brokerProbe.reason}` : ''})\n`);
+  const brokerOnline = piBroker && piBroker.status === 'ONLINE';
+  const brokerLabel = piBroker ? piBroker.target : '';
+  const brokerReason = piBroker && piBroker.reason ? ` - ${piBroker.reason}` : '';
+  console.log(`  Pi Broker IPC                : ${brokerOnline ? 'ONLINE' : 'OFFLINE'} (${brokerLabel}${brokerReason})\n`);
 
   // 2. Discrete File-Mesh Storage
   console.log(`[DISCRETE FILE-MESH STORAGE]`);
   console.log(`  Mesh Directory               : ${meshDir}`);
-  let meshWritable = false;
-  let meshSecurityError = null;
-  try {
-    safeMkdirSync(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-    fs.accessSync(meshDir, fs.constants.R_OK | fs.constants.W_OK);
-    meshWritable = true;
-  } catch (err) {
-    if (err instanceof SecurityError || (err && err.name === 'SecurityError')) {
-      meshSecurityError = err;
-    }
-  }
-  const meshPermStatus = meshSecurityError
-    ? `REJECTED (SECURITY: ${meshSecurityError.message})`
-    : (meshWritable ? 'READ/WRITE OK' : 'UNAVAILABLE / READ-ONLY');
-  console.log(`  Mesh Storage Permissions     : ${meshPermStatus}`);
+  console.log(`  Mesh Storage Permissions     : ${storage.status}`);
 
-  let activeLocks = 0;
-  let dlqCount = 0;
-  let dlqPoisonCount = 0;
-  if (meshSecurityError) {
+  if (!storage.securityOk) {
     console.log(`  Registry Active Agents       : SKIPPED (unsafe mesh directory rejected)`);
     console.log(`  Inbox Queues                 : SKIPPED (unsafe mesh directory rejected)`);
     console.log(`  CAS Locks                    : SKIPPED (unsafe mesh directory rejected)`);
     console.log(`  Dead Letter Queue (DLQ)      : SKIPPED (unsafe mesh directory rejected)\n`);
   } else {
-    const regAgents = await listActiveAgents();
+    const regAgents = diag.agents || [];
     console.log(`  Registry Active Agents       : ${regAgents.length} agents registered`);
     for (const a of regAgents.slice(0, 5)) {
       console.log(`    - ${a.name.padEnd(16)} (IDE: ${a.ide.padEnd(10)}, PID: ${String(a.pid).padEnd(6)}, Status: ${a.status})`);
     }
-    const mailboxes = await listActiveMailboxes({ mode: 'totals' });
+    const mailboxes = diag.mailboxes || [];
     const totalPending = mailboxes.reduce((acc, m) => acc + m.total, 0);
     console.log(`  Inbox Queues                 : ${totalPending} pending messages across ${mailboxes.length} mailboxes`);
-
-    const { metrics } = require('./core/metrics');
-    const fsGauges = await metrics.gatherFilesystemGauges(meshDir, {
-      includeMailboxCounts: false,
-      forceRefresh: true
-    });
-    activeLocks = fsGauges.activeLocks;
-    dlqCount = fsGauges.dlqCount;
-    dlqPoisonCount = fsGauges.dlqPoisonCount;
 
     console.log(`  CAS Locks                    : ${activeLocks === 0 ? 'CLEAN (0 active locks)' : `${activeLocks} active locks`}`);
     if (dlqCount === 0 && dlqPoisonCount === 0) {
@@ -1863,26 +1847,11 @@ async function runDoctor() {
   console.log(`  Path Traversal Sandboxing    : SECURE (Strict rejection of .. / \\ %2e)`);
   console.log(`  DOS Device Protection        : ENABLED (CON, PRN, AUX, NUL, COM, LPT, CONIN$, CONOUT$)`);
 
-  const issues = [];
-  if (meshSecurityError) {
-    issues.push(`mesh directory security check failed (${meshSecurityError.message})`);
-  } else if (!meshWritable) {
-    issues.push('mesh directory not writable');
-  }
-  if (status.conflict) {
-    issues.push(`HTTP daemon port conflict on :${port} (${status.reason || 'non-Intercom server'})`);
-  } else if (!status.running) {
-    issues.push('HTTP daemon offline');
-  }
-  if (activeLocks > 0) issues.push(`${activeLocks} active CAS lock(s)`);
-  if (dlqCount > 0) issues.push(`${dlqCount} DLQ message(s)`);
-  if (dlqPoisonCount > 0) issues.push(`${dlqPoisonCount} quarantined poison-pill message(s)`);
-
   let resultLine;
-  if (!meshWritable) {
+  if (diag.status === 'UNHEALTHY') {
     resultLine = `Result: UNHEALTHY - ${issues.join('; ')}`;
     process.exitCode = 1;
-  } else if (status.running && activeLocks === 0 && dlqCount === 0 && dlqPoisonCount === 0) {
+  } else if (diag.status === 'HEALTHY') {
     resultLine = 'Result: HEALTHY - HTTP Daemon and Discrete File-Mesh operating normally.';
   } else {
     resultLine = `Result: DEGRADED - File-Mesh ready; notices: ${issues.join(', ')}.`;

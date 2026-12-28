@@ -17,6 +17,7 @@ const {
 } = require('../src/controllers/autowake');
 const piIntercom = require('../src/bridges/pi-intercom');
 const { readInbox } = require('../src/core/mesh');
+const { IntercomDaemon } = require('../src/core/daemon');
 const { withIsolatedMeshEnv, getFreePort, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
 let originalConsoleLog;
@@ -381,8 +382,12 @@ test('diagnoseMesh probes online services, non-2xx responses, and Pi broker time
       res.writeHead(500, { 'Connection': 'close' });
       return res.end('daemon err');
     }
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
-    res.end(JSON.stringify({ name: 'Intercom Test Daemon' }));
+    if (req.url === '/api/intercom/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+      return res.end(JSON.stringify({ status: 'ONLINE', pid: process.pid, uptime: 42, version: '2.0.0' }));
+    }
+    res.writeHead(404, { 'Connection': 'close' });
+    res.end();
   });
 
   const ocPort = await listenEphemeral(opencodeServer);
@@ -415,27 +420,36 @@ test('diagnoseMesh probes online services, non-2xx responses, and Pi broker time
 
   // 1. All services ONLINE
   const onlineReport = await diagnoseMesh();
+  assert.strictEqual(onlineReport.status, 'HEALTHY');
+  assert.deepStrictEqual(onlineReport.issues, []);
+  assert.strictEqual(onlineReport.storage.writable, true);
+  assert.strictEqual(onlineReport.storage.securityOk, true);
+  assert.strictEqual(onlineReport.activeLocks, 0);
+  assert.strictEqual(onlineReport.dlqCount, 0);
+  assert.strictEqual(onlineReport.dlqPoisonCount, 0);
   assert.strictEqual(onlineReport.services.piBroker.status, 'ONLINE');
   assert.strictEqual(onlineReport.services.opencodeApi.status, 'ONLINE');
   assert.strictEqual(onlineReport.services.opencodeApi.activeSessions, 2);
   assert.strictEqual(onlineReport.services.hermesGateway.status, 'ONLINE');
   assert.strictEqual(onlineReport.services.intercomDaemon.status, 'ONLINE');
   assert.strictEqual(onlineReport.services.intercomDaemon.port, daemonPort);
-  assert.strictEqual(onlineReport.services.intercomDaemon.agentCard, 'Intercom Test Daemon');
+  assert.strictEqual(onlineReport.services.intercomDaemon.url, `http://127.0.0.1:${daemonPort}`);
+  assert.strictEqual(onlineReport.services.intercomDaemon.pid, process.pid);
 
   // 1b. Invalid port override falls back to getPort()
   const invalidPortReport = await diagnoseMesh({ port: 99999 });
   assert.strictEqual(invalidPortReport.services.intercomDaemon.status, 'ONLINE');
   assert.strictEqual(invalidPortReport.services.intercomDaemon.port, daemonPort);
 
-  // 2. Non-2xx HTTP responses report OFFLINE with HTTP status reason and port
+  // 2. Non-2xx HTTP responses report OFFLINE for wake services and PORT_CONFLICT for daemon port
   returnError = true;
   const errorReport = await diagnoseMesh();
+  assert.strictEqual(errorReport.status, 'DEGRADED');
   assert.strictEqual(errorReport.services.opencodeApi.status, 'OFFLINE');
   assert.match(errorReport.services.opencodeApi.reason, /HTTP 500/);
   assert.strictEqual(errorReport.services.hermesGateway.status, 'OFFLINE');
   assert.match(errorReport.services.hermesGateway.reason, /HTTP 502/);
-  assert.strictEqual(errorReport.services.intercomDaemon.status, 'OFFLINE');
+  assert.strictEqual(errorReport.services.intercomDaemon.status, 'PORT_CONFLICT');
   assert.strictEqual(errorReport.services.intercomDaemon.port, daemonPort);
   assert.match(errorReport.services.intercomDaemon.reason, /HTTP 500/);
 
@@ -460,4 +474,54 @@ test('diagnoseMesh probes online services, non-2xx responses, and Pi broker time
     else piIntercom.connectSocket = origConnectSocket;
     require.cache[autowakePath] = origCached;
   }
+});
+
+test('diagnoseMesh handles mismatched bearer token, non-Intercom PORT_CONFLICT, and offline intercom daemon start remediation', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-autowake-diag-edge-');
+
+  // 1. Healthy IntercomDaemon with mismatched bearer token still reports ONLINE and HEALTHY
+  const daemon = new IntercomDaemon({ port: 0, compactIntervalMs: 0 });
+  await daemon.start();
+  t.after(() => daemon.stop());
+
+  const mismatchReport = await diagnoseMesh({
+    port: daemon.port,
+    authToken: 'intentionally-wrong-bearer-token'
+  });
+  assert.strictEqual(mismatchReport.services.intercomDaemon.status, 'ONLINE');
+  assert.strictEqual(mismatchReport.services.intercomDaemon.port, daemon.port);
+  assert.strictEqual(mismatchReport.services.intercomDaemon.url, `http://127.0.0.1:${daemon.port}`);
+  assert.strictEqual(mismatchReport.status, 'HEALTHY');
+
+  // 2. Non-Intercom HTTP servers (200 text/plain and 200 {}) report PORT_CONFLICT
+  const textServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain', 'Connection': 'close' });
+    res.end('plain text from foreign server');
+  });
+  const jsonServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+    res.end(JSON.stringify({}));
+  });
+  const textPort = await listenEphemeral(textServer);
+  const jsonPort = await listenEphemeral(jsonServer);
+  t.after(async () => {
+    await Promise.all([closeServer(textServer), closeServer(jsonServer)]);
+  });
+
+  const textConflict = await diagnoseMesh({ port: textPort });
+  assert.strictEqual(textConflict.services.intercomDaemon.status, 'PORT_CONFLICT');
+  assert.strictEqual(textConflict.status, 'DEGRADED');
+  assert.ok(textConflict.issues.some((i) => /port conflict/i.test(i)));
+
+  const jsonConflict = await diagnoseMesh({ port: jsonPort });
+  assert.strictEqual(jsonConflict.services.intercomDaemon.status, 'PORT_CONFLICT');
+  assert.strictEqual(jsonConflict.status, 'DEGRADED');
+
+  // 3. Offline port reports OFFLINE with 'intercom daemon start' remediation (not 'intercom server')
+  const freePort = await getFreePort();
+  const offlineReport = await diagnoseMesh({ port: freePort });
+  assert.strictEqual(offlineReport.services.intercomDaemon.status, 'OFFLINE');
+  assert.match(offlineReport.services.intercomDaemon.remediation, /intercom daemon start/);
+  assert.doesNotMatch(offlineReport.services.intercomDaemon.remediation, /intercom server/);
+  assert.strictEqual(offlineReport.status, 'DEGRADED');
 });

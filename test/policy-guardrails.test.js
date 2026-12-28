@@ -919,9 +919,9 @@ test('wakeOpenCodeAgent, wakeHermesAgent, and diagnoseMesh reject HTTP redirects
   assert.match(diag.services.opencodeApi.reason, /redirects are not permitted/i);
   assert.strictEqual(diag.services.hermesGateway.status, 'OFFLINE');
   assert.match(diag.services.hermesGateway.reason, /redirects are not permitted/i);
-  assert.strictEqual(diag.services.intercomDaemon.status, 'OFFLINE');
+  assert.strictEqual(diag.services.intercomDaemon.status, 'PORT_CONFLICT');
   assert.strictEqual(diag.services.intercomDaemon.port, redirectPort);
-  assert.match(diag.services.intercomDaemon.reason, /redirects are not permitted/i);
+  assert.match(diag.services.intercomDaemon.reason, /HTTP 302/);
 
   assert.strictEqual(targetRequests.length, 0, 'Redirect target must never receive any request or payload');
 });

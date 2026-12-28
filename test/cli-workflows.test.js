@@ -942,6 +942,16 @@ test('runDoctor covers DEGRADED (offline daemon, active lock, DLQ) and HEALTHY (
   assert.match(cap.out(), /Pi Broker IPC\s*:\s*ONLINE/);
   assert.match(cap.out(), /Google Jules CLI\s*:\s*DETECTED \(jules 2\.0\.0\)/);
   assert.match(cap.out(), /doc-agent/);
+
+  const { runDoctorDiagnostics } = require('../src/core/doctor');
+  const sharedHealthy = await runDoctorDiagnostics({ port: daemonPort, meshDir });
+  assert.strictEqual(sharedHealthy.status, 'HEALTHY');
+  assert.strictEqual(sharedHealthy.services.intercomDaemon.status, 'ONLINE');
+  assert.strictEqual(sharedHealthy.storage.writable, true);
+  assert.strictEqual(sharedHealthy.storage.securityOk, true);
+  assert.strictEqual(sharedHealthy.activeLocks, 0);
+  assert.strictEqual(sharedHealthy.dlqCount, 0);
+  assert.strictEqual(sharedHealthy.dlqPoisonCount, 0);
 });
 
 test('bin/intercom.js metrics queries live daemon in a separate process and falls back cleanly when offline', async (t) => {

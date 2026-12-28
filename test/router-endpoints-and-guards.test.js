@@ -341,6 +341,16 @@ describe('router.js — all REST endpoint handlers', () => {
 
     const doctor = await rawRequest({ port, path: '/api/intercom/doctor', headers: { Authorization: `Bearer ${token}` } });
     assert.equal(doctor.status, 200);
+    const doctorBody = JSON.parse(doctor.body);
+    assert.ok(['HEALTHY', 'DEGRADED', 'UNHEALTHY'].includes(doctorBody.status));
+    assert.ok(Array.isArray(doctorBody.issues));
+    assert.equal(typeof doctorBody.storage.writable, 'boolean');
+    assert.equal(typeof doctorBody.storage.securityOk, 'boolean');
+    assert.equal(typeof doctorBody.activeLocks, 'number');
+    assert.equal(typeof doctorBody.dlqCount, 'number');
+    assert.equal(typeof doctorBody.dlqPoisonCount, 'number');
+    assert.ok(doctorBody.services && doctorBody.services.intercomDaemon);
+    assert.ok(Array.isArray(doctorBody.mailboxes));
 
     // 4. GET /api/intercom/events (default router SSE fallback when ctx.handleSseConnect is absent)
     await new Promise((resolve, reject) => {
