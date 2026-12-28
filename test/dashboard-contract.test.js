@@ -7,6 +7,7 @@ const http = require('http');
 const path = require('path');
 const vm = require('vm');
 const { IntercomDaemon } = require('../src/core/daemon');
+const { issueScopedToken } = require('../src/core/auth');
 const { withIsolatedMeshEnv, waitForCondition } = require('./helpers/isolated-env');
 
 const DASHBOARD_JS_PATH = path.join(__dirname, '..', 'examples', 'live-mesh-dashboard.js');
@@ -110,14 +111,16 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
   const elements = new Map();
   const ids = [
     'conn-badge', 'sse-url-display', 'btn-token-toggle', 'token-panel', 'token-input',
-    'btn-token-save', 'btn-token-clear', 'btn-refresh-all', 'btn-open-send',
+    'btn-token-save', 'btn-token-clear', 'btn-refresh-all', 'btn-open-send', 'btn-clear-dlq',
     'agent-count', 'agent-list', 'inbox-title', 'refresh-inbox-btn', 'read-btn', 'clear-btn',
     'message-list', 'channels-list', 'health-list', 'dlq-list', 'activity-log',
-    'sr-status', 'toast-container', 's-to', 'w-to', 'tab-inbox', 'tab-channels', 'tab-send'
+    'sr-status', 'toast-container', 's-from', 's-to', 's-msg', 'c-from', 'c-chan', 'c-msg',
+    'w-to', 'w-msg', 'w-autospawn', 'tab-inbox', 'tab-channels', 'tab-send'
   ];
   for (const id of ids) {
     elements.set(id, createMockElement('div', id));
   }
+  elements.get('w-autospawn').checked = false;
   elements.get('token-panel').classList.add('hidden');
   elements.get('refresh-inbox-btn').classList.add('hidden');
   elements.get('read-btn').classList.add('hidden');
@@ -1017,12 +1020,18 @@ test('Dashboard refreshes channels from refreshAll when Channels tab is active, 
     'channel_message SSE event must trigger channel refresh via refreshAll({ includeChannels: true })'
   );
 
-  // 4. Post-401 recovery on Channels tab clears "Cannot load channels" after setAuthToken()
+  // 4. Post-401 recovery on Channels tab renders auth-required notice (no unauthenticated fetch or daemon-start hint) and recovers after setAuthToken()
   harness.api.clearAuthToken();
+  requestedUrls.length = 0;
   harness.api.switchTab('channels');
-  await waitForCondition(
-    () => collectText(harness.elements.get('channels-list')).includes('Cannot load channels'),
-    { timeoutMs: 2000, intervalMs: 20 }
+  const channelsAuthText = collectText(harness.elements.get('channels-list'));
+  assert.match(channelsAuthText, /Authentication required/i);
+  assert.equal(channelsAuthText.includes('Cannot load channels'), false);
+  assert.equal(channelsAuthText.includes('intercom daemon start'), false);
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/channels')),
+    false,
+    'switchTab("channels") must not fetch /api/intercom/channels while auth is required'
   );
 
   harness.api.setAuthToken(daemon.authToken);
@@ -1032,7 +1041,7 @@ test('Dashboard refreshes channels from refreshAll when Channels tab is active, 
   );
 });
 
-test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peers without Fix buttons', async () => {
+test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channels, and inbox panels', async () => {
   let mode = '401';
   const requests = [];
 
@@ -1041,6 +1050,14 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
     requests.push(u);
     if (mode === '401') {
       return { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) };
+    }
+    if (mode === 'channel-msg-401') {
+      if (u.includes('/api/intercom/channels/')) {
+        return { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) };
+      }
+      if (u.includes('/api/intercom/channels')) {
+        return { ok: true, status: 200, json: async () => [{ name: 'general', total: 1 }] };
+      }
     }
     if (mode === '503') {
       return { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
@@ -1068,10 +1085,30 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
     if (u.includes('/api/intercom/dlq')) {
       return { ok: true, status: 200, json: async () => [] };
     }
+    if (u.includes('/api/intercom/channels/')) {
+      return { ok: true, status: 200, json: async () => [{ from: 'operator', message: 'Recovered channel msg' }] };
+    }
+    if (u.includes('/api/intercom/channels')) {
+      return { ok: true, status: 200, json: async () => [{ name: 'general', total: 1 }] };
+    }
+    if (u.includes('/api/intercom/inbox')) {
+      return { ok: true, status: 200, json: async () => [{ sender: 'operator', payload: { message: 'Recovered inbox msg' } }] };
+    }
     return { ok: true, status: 200, json: async () => [] };
   };
 
   const harness = createDashboardHarness({ fetchImpl: mockFetch });
+  // Seed initial HTML placeholders mirroring live-mesh-dashboard.html
+  const dlqInit = createMockElement('div');
+  dlqInit.className = 'muted-note';
+  dlqInit.textContent = 'Loading...';
+  harness.elements.get('dlq-list').replaceChildren(dlqInit);
+
+  const msgInit = createMockElement('div');
+  msgInit.className = 'empty-state';
+  msgInit.textContent = 'Select an agent from the left panel';
+  harness.elements.get('message-list').replaceChildren(msgInit);
+
   // Trigger boot so the 10-second polling interval is registered
   harness.sandbox._onDomReady();
 
@@ -1086,12 +1123,33 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
   assert.match(harness.elements.get('conn-badge').textContent, /Auth Required/);
   assert.equal(harness.elements.get('btn-token-toggle').classList.contains('btn-auth-needed'), true);
 
+  // Verify #dlq-list replaced initial "Loading..." with auth-required notice and unselected #message-list preserved prompt
+  const dlqList = harness.elements.get('dlq-list');
+  const channelsList = harness.elements.get('channels-list');
+  const messageList = harness.elements.get('message-list');
+  assert.match(collectText(dlqList), /Authentication required/i);
+  assert.equal(collectText(dlqList).includes('Loading...'), false);
+  assert.match(collectText(channelsList), /Authentication required/i);
+  assert.match(collectText(messageList), /Select an agent from the left panel/);
+
   // 1. 10-second interval ticks send ZERO requests while auth is required
   requests.length = 0;
   pollTick();
   pollTick();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(requests.length, 0, 'Interval ticks must send zero requests after HTTP 401');
+
+  // 1b. switchTab('channels') and selectAgent('bob') skip fetches and show auth-required notices
+  requests.length = 0;
+  harness.api.switchTab('channels');
+  assert.equal(requests.length, 0, 'switchTab("channels") must send zero requests while auth is required');
+  assert.match(collectText(channelsList), /Authentication required/i);
+  assert.equal(collectText(channelsList).includes('Cannot load channels'), false);
+
+  harness.api.selectAgent('bob');
+  assert.equal(requests.length, 0, 'selectAgent() must send zero requests while auth is required');
+  assert.match(collectText(messageList), /Authentication required/i);
+  assert.equal(collectText(messageList).includes('intercom daemon start'), false);
 
   // 2. #health-list shows auth-required notice with zero .health-offline and zero Fix buttons
   await harness.api.loadHealth();
@@ -1100,16 +1158,33 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 0);
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 0);
 
-  // 3. #agent-list shows auth-required alert without "intercom daemon start"
+  // 3. Direct loader 401s (peers, DLQ, channels list, per-channel messages, inbox) enter auth-required state cleanly
   await harness.api.loadPeersDirect();
   const agentList = harness.elements.get('agent-list');
   assert.match(collectText(agentList), /Authentication required/i);
   assert.equal(collectText(agentList).includes('intercom daemon start'), false);
 
-  // 4. Recovery via setAuthToken replaces auth-required health notice with live rows and avoids false transition announcement
+  await harness.api.loadDLQ();
+  assert.match(collectText(dlqList), /Authentication required/i);
+  assert.equal(collectText(dlqList).includes('DLQ unavailable'), false);
+
+  await harness.api.loadChannels();
+  assert.match(collectText(channelsList), /Authentication required/i);
+  assert.equal(collectText(channelsList).includes('Cannot load channels'), false);
+
+  await harness.api.loadMessages('bob');
+  assert.match(collectText(messageList), /Authentication required/i);
+  assert.equal(collectText(messageList).includes('intercom daemon start'), false);
+
+  // Mid-load per-channel 401 triggers auth-required instead of rendering empty channel cards
+  mode = 'channel-msg-401';
+  await harness.api.loadChannels();
+  assert.match(collectText(channelsList), /Authentication required/i);
+  assert.equal(collectElements(channelsList, (el) => el.classList && el.classList.contains('channel-card')).length, 0);
+
+  // 4. Recovery via setAuthToken replaces auth-required notices across all panels and avoids false health transition announcement
   mode = '200';
   harness.elements.get('sr-status').textContent = '';
-  // Note: mockFetch still returns 401 for /events, so test direct recovery via loadHealth first, then setAuthToken with healthy SSE
   const healthyFetch = async (url) => {
     const u = String(url);
     requests.push(u);
@@ -1128,29 +1203,48 @@ test('Dashboard pauses polling on HTTP 401 and renders auth-required health/peer
     return mockFetch(url);
   };
   harness.sandbox.fetch = healthyFetch;
+  harness.api.switchTab('channels');
   harness.api.setAuthToken('valid-token');
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 30));
 
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-ok')).length, 1);
+  assert.match(collectText(dlqList), /Clean — no failed messages/);
+  assert.match(collectText(channelsList), /Recovered channel msg/);
+  assert.match(collectText(messageList), /Recovered inbox msg/);
   assert.equal(
     harness.elements.get('sr-status').textContent.includes('Runtime health changed'),
     false,
     'Recovering from HTTP 401 must not emit a false Runtime health changed announcement'
   );
 
-  // 5. clearAuthToken() pauses subsequent interval ticks
+  // 5. clearAuthToken() pauses subsequent interval ticks and updates DLQ/Channels/Inbox to auth-required
   harness.api.clearAuthToken();
+  assert.match(collectText(dlqList), /Authentication required/i);
+  assert.match(collectText(channelsList), /Authentication required/i);
+  assert.match(collectText(messageList), /Authentication required/i);
   requests.length = 0;
   pollTick();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(requests.length, 0, 'Interval ticks must send zero requests after clearAuthToken()');
 
-  // 6. Non-401 health failures (network error and HTTP 503) still render offline rows with Fix buttons
+  // 5b. Clicking #btn-refresh-all from auth-required state resets sseAuthRequired and retries
+  requests.length = 0;
+  harness.elements.get('btn-refresh-all').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(requests.some((u) => u.includes('/api/intercom/events')), 'Manual refresh from auth-required must retry SSE');
+  assert.match(collectText(dlqList), /Clean — no failed messages/);
+  harness.api.disconnectSSE();
+
+  // 6. Non-401 failures (network error and HTTP 503) still render offline/error states
   harness.sandbox.fetch = mockFetch;
   mode = '503';
   await harness.api.loadHealth();
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 4);
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 4);
+  await harness.api.loadDLQ();
+  assert.match(collectText(dlqList), /DLQ unavailable/);
+  await harness.api.loadChannels();
+  assert.match(collectText(channelsList), /Cannot load channels/);
 
   mode = 'network';
   await harness.api.loadHealth();
@@ -1226,5 +1320,168 @@ test('Doctor probes active custom daemon port without INTERCOM_PORT and renderHe
   });
   const fallbackRow = findDaemonRow(fallbackHarness.elements.get('health-list'));
   assert.equal(fallbackRow.children[1].textContent, 'Daemon :4150');
+});
+
+test('Dashboard handles HTTP 403 scoped-token responses without SSE reconnect loops or daemon-offline hints', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-scoped-403-');
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const adminHeaders = { Authorization: `Bearer ${daemon.authToken}`, 'Content-Type': 'application/json' };
+
+  const agentIssued = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alpha' });
+  const observerIssued = issueScopedToken(daemon.authToken, { scope: 'observer' });
+
+  // Seed messages in alpha and beta inboxes
+  await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ from: 'operator', to: 'alpha', message: 'Alpha task' })
+  });
+  await fetch(`${baseUrl}/api/intercom/send`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ from: 'operator', to: 'beta', message: 'Beta secret' })
+  });
+
+  const requestedUrls = [];
+  const trackingFetch = async (url, opts = {}) => {
+    requestedUrls.push(String(url));
+    return fetch(url, opts);
+  };
+
+  const harness = createDashboardHarness({
+    baseUrl,
+    fetchImpl: trackingFetch,
+    initialToken: agentIssued.token
+  });
+
+  t.after(async () => {
+    harness.api.disconnectSSE();
+    await daemon.stop();
+  });
+
+  // Boot with agent-scoped token
+  harness.sandbox._onDomReady();
+
+  // 1. connectSSE receives HTTP 403 -> stops SSE retries, sets badge-warn polling label, announces restriction
+  await waitForCondition(
+    () => harness.elements.get('conn-badge').textContent.includes('Polling Only'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+  const badge = harness.elements.get('conn-badge');
+  assert.equal(badge.classList.contains('badge-warn'), true, 'Scoped-token 403 must set badge-warn');
+  assert.match(badge.textContent, /Polling Only \(Scoped Token\)/);
+  assert.equal(harness.elements.get('btn-token-toggle').classList.contains('btn-auth-needed'), false);
+  assert.match(harness.elements.get('sr-status').textContent, /SSE restricted/i);
+  assert.equal(
+    harness.timers.filter((tm) => !tm.cleared).length,
+    0,
+    'HTTP 403 on SSE must not schedule reconnect timers'
+  );
+
+  // 2. Polling remains active and clicking #btn-refresh-all does NOT retry /api/intercom/events while restricted
+  requestedUrls.length = 0;
+  harness.elements.get('btn-refresh-all').click();
+  await waitForCondition(
+    () => requestedUrls.some((u) => u.includes('/api/intercom/doctor')),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/events')),
+    false,
+    'btn-refresh-all must not retry SSE while sseScopeRestricted is true'
+  );
+  assert.equal(
+    requestedUrls.some((u) => u.includes('/api/intercom/peers')),
+    true,
+    'Polling must remain active while sseScopeRestricted is true'
+  );
+
+  // 3. Agent token can read its own inbox (alpha) but gets HTTP 403 permission message without daemon-start hint on beta
+  harness.api.selectAgent('alpha');
+  const msgEl = harness.elements.get('message-list');
+  await waitForCondition(
+    () => collectText(msgEl).includes('Alpha task'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+
+  harness.api.selectAgent('beta');
+  await waitForCondition(
+    () => collectText(msgEl).includes('Forbidden'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+  const forbiddenInboxText = collectText(msgEl);
+  assert.match(forbiddenInboxText, /Forbidden/i);
+  assert.equal(forbiddenInboxText.includes('intercom daemon start'), false, 'HTTP 403 inbox error must omit intercom daemon start hint');
+  assert.equal(msgEl.children[0].getAttribute('role'), 'alert');
+
+  // 4. Upgrading token via setAuthToken(observerToken) resets sseScopeRestricted and reconnects live SSE
+  harness.api.setAuthToken(observerIssued.token);
+  await waitForCondition(
+    () => harness.elements.get('conn-badge').textContent.includes('Mesh Online'),
+    { timeoutMs: 2500, intervalMs: 25 }
+  );
+  assert.equal(harness.elements.get('conn-badge').classList.contains('badge-online'), true);
+
+  // 5. Observer token write actions surface server HTTP 403 reasons in toasts (no "Failed — daemon offline?")
+  const toastContainer = harness.elements.get('toast-container');
+  const lastToastText = () => {
+    const last = toastContainer.children[toastContainer.children.length - 1];
+    return last ? collectText(last) : '';
+  };
+
+  await harness.api.clearDLQ();
+  assert.match(lastToastText(), /Forbidden: master admin token required/i);
+  assert.equal(lastToastText().includes('daemon offline'), false);
+
+  harness.elements.get('s-from').value = 'dashboard';
+  harness.elements.get('s-to').value = 'alpha';
+  harness.elements.get('s-msg').value = 'Should fail';
+  await harness.api.sendMsg();
+  assert.match(lastToastText(), /Forbidden: observer token is read-only/i);
+
+  harness.elements.get('c-from').value = 'dashboard';
+  harness.elements.get('c-chan').value = 'general';
+  harness.elements.get('c-msg').value = 'Should fail';
+  await harness.api.sendChannel();
+  assert.match(lastToastText(), /Forbidden: observer token is read-only/i);
+
+  harness.elements.get('w-to').value = 'alpha';
+  harness.elements.get('w-msg').value = 'Should fail';
+  await harness.api.wakeAgent();
+  assert.match(lastToastText(), /Forbidden: observer token is read-only/i);
+
+  harness.api.selectAgent('alpha');
+  await waitForCondition(() => collectText(msgEl).includes('Alpha task'), { timeoutMs: 2000, intervalMs: 20 });
+  await harness.api.clearSelectedInbox();
+  assert.match(lastToastText(), /Forbidden: observer token is read-only/i);
+
+  // 6. Non-JSON / empty HTTP 403 bodies fall back cleanly to "HTTP 403 Forbidden"
+  const fallbackHarness = createDashboardHarness({
+    baseUrl,
+    initialToken: agentIssued.token,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      }
+    })
+  });
+  await fallbackHarness.api.connectSSE();
+  assert.equal(fallbackHarness.elements.get('conn-badge').classList.contains('badge-warn'), true);
+  assert.match(fallbackHarness.elements.get('sr-status').textContent, /HTTP 403 Forbidden/);
+
+  fallbackHarness.api.selectAgent('beta');
+  await waitForCondition(
+    () => collectText(fallbackHarness.elements.get('message-list')).includes('HTTP 403 Forbidden'),
+    { timeoutMs: 2000, intervalMs: 20 }
+  );
+  assert.equal(collectText(fallbackHarness.elements.get('message-list')).includes('intercom daemon start'), false);
+
+  await fallbackHarness.api.clearDLQ();
+  const fallbackToasts = fallbackHarness.elements.get('toast-container').children;
+  assert.match(collectText(fallbackToasts[fallbackToasts.length - 1]), /HTTP 403 Forbidden/);
 });
 

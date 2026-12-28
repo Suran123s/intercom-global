@@ -42,6 +42,7 @@
   let sseAttempt = 0;
   let sseConnectionId = 0;
   let sseAuthRequired = false;
+  let sseScopeRestricted = false;
 
   let peersController = null;
   let messagesController = null;
@@ -103,6 +104,25 @@
       wrap.appendChild(small);
     }
     return wrap;
+  }
+
+  async function createApiError(res) {
+    const status = res && Number.isFinite(Number(res.status)) ? Number(res.status) : 0;
+    let message = '';
+    if (res && typeof res.json === 'function') {
+      try {
+        const body = await res.json();
+        if (body && typeof body.error === 'string' && body.error.trim()) {
+          message = body.error.trim();
+        }
+      } catch {}
+    }
+    if (!message) {
+      message = status === 403 ? 'HTTP 403 Forbidden' : `HTTP ${status || 'Error'}`;
+    }
+    const err = new Error(message);
+    err.status = status;
+    return err;
   }
 
   function setConnBadge(stateClass, text) {
@@ -387,15 +407,44 @@
     }
   }
 
+  function renderDlqAuthRequired() {
+    const el = document.getElementById('dlq-list');
+    if (!el) return;
+    if (lastRenderSnapshots.dlq === '__AUTH_REQUIRED__') return;
+    lastRenderSnapshots.dlq = '__AUTH_REQUIRED__';
+    el.replaceChildren(createEl('div', 'muted-note', 'Authentication required — enter Bearer token to inspect DLQ.'));
+  }
+
+  function renderChannelsAuthRequired() {
+    const el = document.getElementById('channels-list');
+    if (!el) return;
+    if (lastRenderSnapshots.channels === '__AUTH_REQUIRED__') return;
+    lastRenderSnapshots.channels = '__AUTH_REQUIRED__';
+    el.replaceChildren(createErrorState('Authentication required — enter Bearer token to load channels'));
+  }
+
+  function renderMessagesAuthRequired() {
+    if (!selectedAgent) return;
+    const el = document.getElementById('message-list');
+    if (!el) return;
+    if (lastRenderSnapshots.messages === '__AUTH_REQUIRED__') return;
+    lastRenderSnapshots.messages = '__AUTH_REQUIRED__';
+    el.replaceChildren(createErrorState('Authentication required — enter Bearer token to load messages'));
+  }
+
   function enterAuthRequiredState(announcement = null, excludeController = null) {
     const wasAuthRequired = sseAuthRequired;
     sseAuthRequired = true;
+    sseScopeRestricted = false;
     clearSseReconnectTimer();
     setConnBadge('badge-warn', '● Auth Required');
     setTokenToggleAttention(true);
     abortPanelControllers(excludeController);
     renderHealthAuthRequired();
     renderPeersAuthRequiredIfEmpty();
+    renderDlqAuthRequired();
+    renderChannelsAuthRequired();
+    renderMessagesAuthRequired();
     if (announcement && !wasAuthRequired) {
       announceStatus(announcement);
     }
@@ -428,7 +477,7 @@
   }
 
   function scheduleSseReconnect(overrideDelayMs = null, label = 'Daemon Offline') {
-    if (sseReconnectTimer || sseAuthRequired) return;
+    if (sseReconnectTimer || sseAuthRequired || sseScopeRestricted) return;
     let delay;
     if (Number.isFinite(overrideDelayMs) && overrideDelayMs > 0) {
       delay = overrideDelayMs;
@@ -451,6 +500,7 @@
     const controller = new AbortController();
     sseController = controller;
     sseAuthRequired = false;
+    sseScopeRestricted = false;
 
     try {
       const res = await apiFetch(`${BASE}/api/intercom/events`, {
@@ -464,6 +514,19 @@
       if (res.status === 401) {
         sseController = null;
         enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        return;
+      }
+
+      if (res.status === 403) {
+        const apiErr = await createApiError(res);
+        if (connId !== sseConnectionId) return;
+        sseController = null;
+        sseScopeRestricted = true;
+        sseAttempt = 0;
+        clearSseReconnectTimer();
+        setTokenToggleAttention(false);
+        setConnBadge('badge-warn', '● Polling Only (Scoped Token)');
+        announceStatus(`Live SSE restricted: ${apiErr.message}. Polling remains active.`);
         return;
       }
 
@@ -655,6 +718,11 @@
     const wTo = document.getElementById('w-to');
     if (wTo) wTo.value = name;
 
+    if (sseAuthRequired) {
+      renderMessagesAuthRequired();
+      return;
+    }
+
     loadMessages(name, { showLoading: true });
   }
 
@@ -684,7 +752,20 @@
       const res = await apiFetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(agent)}`, {
         signal: messagesController.signal
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', messagesController);
+        return;
+      }
+      if (res.status === 403) {
+        const apiErr = await createApiError(res);
+        if (agent !== selectedAgent) return;
+        const forbiddenKey = JSON.stringify({ agent, forbidden: apiErr.message });
+        if (lastRenderSnapshots.messages === forbiddenKey) return;
+        lastRenderSnapshots.messages = forbiddenKey;
+        el.replaceChildren(createErrorState(apiErr.message));
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       const msgs = await res.json();
       if (agent !== selectedAgent) return;
 
@@ -942,6 +1023,10 @@
 
     try {
       const res = await apiFetch(`${BASE}/api/intercom/channels`, { signal: channelsController.signal });
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', channelsController);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const channels = await res.json();
 
@@ -952,11 +1037,16 @@
         return;
       }
 
+      let sawUnauthorized = false;
       const chansWithMsgs = await Promise.all(channels.map(async (c) => {
         try {
           const r = await apiFetch(`${BASE}/api/intercom/channels/${encodeURIComponent(c.name)}`, {
             signal: channelsController.signal
           });
+          if (r.status === 401) {
+            sawUnauthorized = true;
+            return { ...c, msgs: [] };
+          }
           const msgs = r.ok ? await r.json() : [];
           return { ...c, msgs: Array.isArray(msgs) ? msgs : [] };
         } catch (err) {
@@ -964,6 +1054,10 @@
           return { ...c, msgs: [] };
         }
       }));
+      if (sawUnauthorized) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', channelsController);
+        return;
+      }
 
       const snapshotKey = JSON.stringify(chansWithMsgs.map((c) => ({
         name: String(c.name || '').replace(/^#+/, ''),
@@ -1019,6 +1113,10 @@
 
     try {
       const res = await apiFetch(`${BASE}/api/intercom/dlq`, { signal: dlqController.signal });
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', dlqController);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const dlq = await res.json();
 
@@ -1070,11 +1168,20 @@
   async function clearDLQ() {
     try {
       const res = await apiFetch(`${BASE}/api/intercom/dlq/clear`, { method: 'POST' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       showToast('DLQ cleared');
       loadDLQ();
-    } catch {
-      showToast('Failed — daemon offline?', true);
+    } catch (e) {
+      if (e && e.status === 403) {
+        showToast(e.message, true);
+        return;
+      }
+      showToast(e && e.status ? `Failed: ${e.message}` : 'Failed — daemon offline?', true);
     }
   }
 
@@ -1094,7 +1201,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from, to, message: msg })
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       showToast(`✔ Sent to ${to.toUpperCase()}`);
       document.getElementById('s-msg').value = '';
       addActivity(`Sent → ${to.toUpperCase()}: ${msg.slice(0, 40)}`);
@@ -1118,7 +1230,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel, from, message: msg })
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       showToast(`✔ Published to #${channel}`);
       document.getElementById('c-msg').value = '';
       setTimeout(loadChannels, 300);
@@ -1141,7 +1258,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: 'dashboard', to, message: `[AutoWake] ${msg}` })
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       if (autoSpawn) {
         apiFetch(`${BASE}/api/intercom/spawn`, {
           method: 'POST',
@@ -1163,7 +1285,12 @@
       const res = await apiFetch(`${BASE}/api/intercom/inbox?agent=${encodeURIComponent(selectedAgent)}`, {
         method: 'DELETE'
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
+      if (!res.ok) throw await createApiError(res);
       showToast(`✔ Cleared ${selectedAgent.toUpperCase()}'s inbox`);
       await Promise.all([loadPeersDirect(), loadMessages(selectedAgent)]);
     } catch (e) {
@@ -1240,6 +1367,7 @@
     setTokenToggleAttention(false);
     sseAttempt = 0;
     sseAuthRequired = false;
+    sseScopeRestricted = false;
     setConnBadge('badge-offline', '● Connecting...');
     announceStatus('Token saved. Connecting to daemon.');
     showToast('Token saved — connecting...');
@@ -1272,9 +1400,13 @@
         method: 'POST',
         body: JSON.stringify({ agent: selectedAgent })
       });
+      if (r.status === 401) {
+        enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+        showToast('Authentication required', true);
+        return;
+      }
       if (!r.ok) {
-        const e = await r.json().catch(() => ({}));
-        throw new Error(e.error || r.status);
+        throw await createApiError(r);
       }
       await Promise.all([loadPeersDirect(), loadMessages(selectedAgent)]);
       showToast(`Inbox for ${selectedAgent.toUpperCase()} marked read`);
@@ -1323,7 +1455,11 @@
     });
 
     if (name === 'channels') {
-      loadChannels();
+      if (sseAuthRequired) {
+        renderChannelsAuthRequired();
+      } else {
+        loadChannels();
+      }
     }
   }
 
@@ -1353,7 +1489,7 @@
     const btnRefreshAll = document.getElementById('btn-refresh-all');
     if (btnRefreshAll) {
       btnRefreshAll.addEventListener('click', () => {
-        if (sseAuthRequired || !sseController) {
+        if (sseAuthRequired || (!sseController && !sseScopeRestricted)) {
           sseAttempt = 0;
           sseAuthRequired = false;
           connectSSE();
@@ -1500,6 +1636,11 @@
     loadDLQ,
     renderHealth,
     renderAgents,
+    clearDLQ,
+    sendMsg,
+    sendChannel,
+    wakeAgent,
+    clearSelectedInbox,
     markAllRead,
     refreshAll,
     ALLOWED_STATUSES: Array.from(ALLOWED_STATUSES),
