@@ -3729,20 +3729,23 @@ async function readInboxAsync(recipient, options = {}) {
     let cacheHandled = false;
 
     if (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) {
-      if (unreadOnly && !hasDeliveryFilter) {
+      if (unreadOnly) {
         if (dirCached.allLoaded) {
           const list = resolvedOrder === 'desc' ? dirCached.allDesc : dirCached.allAsc;
           const unreadList = list.filter((env) => !isEnvelopeRead(env));
-          const sliced = effectiveDiscreteLimit !== null ? unreadList.slice(0, effectiveDiscreteLimit) : unreadList;
+          const candidateList = (!legacyStillExists && filterFn) ? unreadList.filter(filterFn) : unreadList;
+          const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
           envelopes.push(...sliced.map(cloneEnvelope));
           cacheHandled = true;
         } else if (dirCached.unread) {
           if (dirCached.unread.allLoaded) {
             const list = resolvedOrder === 'desc' ? dirCached.unread.allDesc : dirCached.unread.allAsc;
-            const sliced = effectiveDiscreteLimit !== null ? list.slice(0, effectiveDiscreteLimit) : list;
+            const candidateList = (!legacyStillExists && filterFn) ? list.filter(filterFn) : list;
+            const sliced = effectiveDiscreteLimit !== null ? candidateList.slice(0, effectiveDiscreteLimit) : candidateList;
             envelopes.push(...sliced.map(cloneEnvelope));
             cacheHandled = true;
           } else if (
+            !hasDeliveryFilter &&
             dirCached.unread.limit !== null &&
             effectiveDiscreteLimit !== null &&
             dirCached.unread.limit >= effectiveDiscreteLimit &&
@@ -3809,7 +3812,9 @@ async function readInboxAsync(recipient, options = {}) {
 
       if (unreadOnly) {
         const orderedFiles = resolvedOrder === 'desc' ? [...messageFiles].reverse() : messageFiles;
+        const applyDeliveryFilterInScan = !legacyStillExists && hasDeliveryFilter;
         const collectedUnread = [];
+        const unfilteredUnread = applyDeliveryFilterInScan ? [] : null;
         let stoppedEarly = false;
         let securityError = null;
 
@@ -3843,6 +3848,10 @@ async function readInboxAsync(recipient, options = {}) {
             for (let i = 0; i < batchResults.length; i++) {
               const env = batchResults[i];
               if (!env || isEnvelopeRead(env)) continue;
+              if (unfilteredUnread !== null) {
+                unfilteredUnread.push(env);
+              }
+              if (applyDeliveryFilterInScan && !filterFn(env)) continue;
               collectedUnread.push(env);
               if (effectiveDiscreteLimit !== null && collectedUnread.length >= effectiveDiscreteLimit) {
                 const hasMoreInBatch = i + 1 < batchResults.length;
@@ -3856,33 +3865,35 @@ async function readInboxAsync(recipient, options = {}) {
           }
         }
 
-        const existingEntry = (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) ? dirCached : null;
-        let unreadCacheEntry;
-        if (!stoppedEarly) {
-          const unreadAsc = resolvedOrder === 'desc' ? [...collectedUnread].reverse() : collectedUnread;
-          const unreadDesc = resolvedOrder === 'desc' ? collectedUnread : [...collectedUnread].reverse();
-          unreadCacheEntry = {
-            allLoaded: true,
-            allAsc: unreadAsc,
-            allDesc: unreadDesc
-          };
-        } else {
-          unreadCacheEntry = {
-            allLoaded: false,
-            limit: effectiveDiscreteLimit,
-            order: resolvedOrder,
-            envelopes: collectedUnread
-          };
+        if (!applyDeliveryFilterInScan || !stoppedEarly) {
+          const existingEntry = (dirCached && dirCached.mtimeMs === dirStat.mtimeMs) ? dirCached : null;
+          const cacheSource = unfilteredUnread !== null ? unfilteredUnread : collectedUnread;
+          let unreadCacheEntry;
+          if (!stoppedEarly) {
+            const unreadAsc = resolvedOrder === 'desc' ? [...cacheSource].reverse() : cacheSource;
+            const unreadDesc = resolvedOrder === 'desc' ? cacheSource : [...cacheSource].reverse();
+            unreadCacheEntry = {
+              allLoaded: true,
+              allAsc: unreadAsc,
+              allDesc: unreadDesc
+            };
+          } else {
+            unreadCacheEntry = {
+              allLoaded: false,
+              limit: effectiveDiscreteLimit,
+              order: resolvedOrder,
+              envelopes: cacheSource
+            };
+          }
+
+          inboxDirCache.set(inboxDir, {
+            ...(existingEntry || { mtimeMs: dirStat.mtimeMs, allLoaded: false, limit: null }),
+            mtimeMs: dirStat.mtimeMs,
+            unread: unreadCacheEntry
+          });
         }
 
-        inboxDirCache.set(inboxDir, {
-          ...(existingEntry || { mtimeMs: dirStat.mtimeMs, allLoaded: false, limit: null }),
-          mtimeMs: dirStat.mtimeMs,
-          unread: unreadCacheEntry
-        });
-
-        const unreadResult = (!legacyStillExists && filterFn) ? collectedUnread.filter(filterFn) : collectedUnread;
-        envelopes.push(...unreadResult.map(cloneEnvelope));
+        envelopes.push(...collectedUnread.map(cloneEnvelope));
       } else {
         const allLoaded = effectiveDiscreteLoadLimit === null || messageFiles.length <= effectiveDiscreteLoadLimit;
         let targetFiles = messageFiles;
@@ -5006,16 +5017,31 @@ function withLockSync(resourceName, fn, options = {}) {
  */
 async function waitForUnread(agentName, timeoutMs = 30000) {
   const cleanRecipient = validateAgentName(agentName);
-  const inboxDir = await getInboxDirAsync(cleanRecipient);
+  const meshDir = getMeshDir();
+  const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
+  const legacyFile = getInboxFile(cleanRecipient, meshDir);
 
-  // Check immediately
-  const initial = await readInboxAsync(cleanRecipient, { deliverableOnly: true });
-  if (initial.length > 0) return initial;
+  const statMtimeOrNull = async (targetPath) => {
+    try {
+      return (await fs.promises.stat(targetPath)).mtimeMs;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      throw err;
+    }
+  };
 
   let lastMtimeMs = 0;
+  let lastLegacyMtimeMs;
   try {
     lastMtimeMs = (await fs.promises.stat(inboxDir)).mtimeMs;
   } catch {}
+  try {
+    lastLegacyMtimeMs = await statMtimeOrNull(legacyFile);
+  } catch {}
+
+  // Check immediately
+  const initial = await readInboxAsync(cleanRecipient, { meshDir, deliverableOnly: true });
+  if (initial.length > 0) return initial;
 
   return new Promise((resolve) => {
     let watcher = null;
@@ -5045,19 +5071,37 @@ async function waitForUnread(agentName, timeoutMs = 30000) {
       try {
         if (forceInvalidate) {
           invalidateInboxCache(inboxDir);
+          try {
+            lastMtimeMs = (await fs.promises.stat(inboxDir)).mtimeMs;
+          } catch {
+            lastMtimeMs = 0;
+          }
+          try {
+            lastLegacyMtimeMs = await statMtimeOrNull(legacyFile);
+          } catch {
+            lastLegacyMtimeMs = undefined;
+          }
         } else {
           try {
             const st = await fs.promises.stat(inboxDir);
-            if (st.mtimeMs !== lastMtimeMs) {
-              lastMtimeMs = st.mtimeMs;
-              invalidateInboxCache(inboxDir);
+            const curLegacyMtimeMs = await statMtimeOrNull(legacyFile);
+            if (
+              lastMtimeMs > 0 &&
+              lastLegacyMtimeMs !== undefined &&
+              st.mtimeMs === lastMtimeMs &&
+              curLegacyMtimeMs === lastLegacyMtimeMs
+            ) {
+              return;
             }
+            lastMtimeMs = st.mtimeMs;
+            lastLegacyMtimeMs = curLegacyMtimeMs;
+            invalidateInboxCache(inboxDir);
           } catch {
             invalidateInboxCache(inboxDir);
           }
         }
 
-        const unread = await readInboxAsync(cleanRecipient, { deliverableOnly: true });
+        const unread = await readInboxAsync(cleanRecipient, { meshDir, deliverableOnly: true });
         if (!resolved && unread.length > 0) {
           cleanup();
           resolve(unread);

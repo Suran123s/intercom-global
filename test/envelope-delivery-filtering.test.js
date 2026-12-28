@@ -184,6 +184,145 @@ test('readInboxAsync and readInboxSync filter legacy fallback entries before lim
   assert.deepStrictEqual(deliverableSync.map((m) => m.id), ['leg-3-live']);
 });
 
+test('readInboxAsync unreadOnly evaluates delivery filters before limit and preserves warm unread cache integrity', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-filter-unread-limit-');
+  clearMeshCache();
+  const agent = 'unread-filter-agent';
+  const now = Date.now();
+
+  const expired1 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-unread-1' },
+    epochMs: now - 150_000,
+    ttl: 1000
+  });
+  const expired2 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-unread-2' },
+    epochMs: now - 140_000,
+    ttl: 1000
+  });
+  const expired3 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-unread-3' },
+    epochMs: now - 130_000,
+    ttl: 1000
+  });
+  const live1 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-unread-1' },
+    epochMs: now - 10_000,
+    ttl: 300_000
+  });
+  const live2 = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-unread-2' },
+    epochMs: now - 5_000,
+    ttl: 300_000
+  });
+
+  for (const env of [expired1, expired2, expired3, live1, live2]) {
+    await writeMessage(agent, env, { meshDir });
+  }
+
+  // 1. Cold unreadOnly + limit: 2 + excludeExpired must skip all 3 expired envelopes and return both live messages
+  clearMeshCache();
+  const coldExcludeExpired = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 2,
+    excludeExpired: true,
+    now
+  });
+  assert.deepStrictEqual(coldExcludeExpired.map((m) => m.id), [live1.id, live2.id]);
+
+  // 2. Cold unreadOnly + limit: 2 + deliverableOnly must also return both live messages
+  clearMeshCache();
+  const coldDeliverable = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 2,
+    deliverableOnly: true,
+    now
+  });
+  assert.deepStrictEqual(coldDeliverable.map((m) => m.id), [live1.id, live2.id]);
+
+  // 3. Filtered partial unreadOnly read (limit: 1) must not corrupt cache for subsequent unfiltered unreadOnly reads
+  clearMeshCache();
+  const partialFiltered = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 1,
+    deliverableOnly: true,
+    now
+  });
+  assert.deepStrictEqual(partialFiltered.map((m) => m.id), [live1.id]);
+
+  const unfilteredUnreadAfterPartial = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true
+  });
+  assert.deepStrictEqual(
+    unfilteredUnreadAfterPartial.map((m) => m.id),
+    [expired1.id, expired2.id, expired3.id, live1.id, live2.id]
+  );
+
+  // 4. Warm dirCached.unread (allLoaded: true) applies delivery filters before slicing to limit
+  const warmUnreadExcludeExpired = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 2,
+    excludeExpired: true,
+    now
+  });
+  assert.deepStrictEqual(warmUnreadExcludeExpired.map((m) => m.id), [live1.id, live2.id]);
+
+  // 5. Warm dirCached.allLoaded applies both unread check and excludeExpired before slicing to limit
+  const readMsg = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'already-read-earlier' },
+    epochMs: now - 200_000,
+    metadata: { read: true }
+  });
+  const completedMsg = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'completed-unread' },
+    epochMs: now - 120_000,
+    status: 'COMPLETED'
+  });
+  await writeMessage(agent, readMsg, { meshDir });
+  await writeMessage(agent, completedMsg, { meshDir });
+
+  // Populate full dirCached.allLoaded
+  const allWarm = await readInboxAsync(agent, { meshDir });
+  assert.strictEqual(allWarm.length, 7);
+
+  const warmAllUnreadExcludeExpired = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 2,
+    excludeExpired: true,
+    now
+  });
+  assert.deepStrictEqual(warmAllUnreadExcludeExpired.map((m) => m.id), [completedMsg.id, live1.id]);
+
+  const warmAllUnreadDeliverable = await readInboxAsync(agent, {
+    meshDir,
+    unreadOnly: true,
+    limit: 2,
+    deliverableOnly: true,
+    now
+  });
+  assert.deepStrictEqual(warmAllUnreadDeliverable.map((m) => m.id), [live1.id, live2.id]);
+});
+
 test('waitForUnread ignores expired and terminal envelopes and wakes only on live envelopes', async (t) => {
   const { meshDir } = withIsolatedMeshEnv(t, 'intercom-wait-filter-');
   clearMeshCache();
