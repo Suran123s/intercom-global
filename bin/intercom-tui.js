@@ -1700,12 +1700,12 @@ function renderSidebar(widthOpt, heightOpt, startRow = 2, colsOpt) {
 // ─────────────────────────────────────────────────────────────────
 //  OVERLAY DROPDOWN BUILDERS (Target Selector & `/` Slash Commands)
 // ─────────────────────────────────────────────────────────────────
-function buildSlashDropdownBox(boxW) {
+function buildSlashDropdownBox(boxW, maxBoxRows = 10) {
   const theme = getTheme();
   const matches = getFilteredSlashCommands(composerBuffer);
-  if (matches.length === 0) return [];
+  if (matches.length === 0 || maxBoxRows < 3) return [];
   const inner = Math.max(4, boxW - 2);
-  const maxVisible = Math.min(matches.length, 8);
+  const maxVisible = Math.min(matches.length, Math.max(1, Math.min(8, maxBoxRows - 2)));
   const clampedIdx = Math.max(0, Math.min(slashSelectedIndex, matches.length - 1));
   slashSelectedIndex = clampedIdx;
 
@@ -1743,6 +1743,7 @@ function buildSlashDropdownBox(boxW) {
 function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
   const theme = getTheme();
   const items = getTargetDropdownItems();
+  if (items.length === 0 || maxBoxRows < 3) return [];
   const inner = Math.max(4, dropW - 2);
   const clampedIdx = Math.max(0, Math.min(targetDropdownIndex, items.length - 1));
   targetDropdownIndex = clampedIdx;
@@ -1753,25 +1754,43 @@ function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
 
   // Reserve room for Channels & [ ↻ Refresh ] + headers/borders so Channels never clip on busy meshes
   const maxChannelsShow = Math.min(chItems.length, maxBoxRows < 12 ? 2 : 4);
-  const chromeRows = 2 + (peerItems.length > 0 ? 1 : 0) + (maxChannelsShow > 0 ? 1 : 0) + (actItems.length > 0 ? 1 : 0);
-  const peerBudget = Math.max(1, Math.min(peerItems.length, maxBoxRows - chromeRows - maxChannelsShow - actItems.length));
+  const chromeRows = 2 + (peerItems.length > 0 ? 1 : 0) + (maxChannelsShow > 0 ? 1 : 0) + actItems.length;
+  const minPeersNeeded = peerItems.length > 0 ? 1 : 0;
+  const minSectionedRows = chromeRows + minPeersNeeded + maxChannelsShow + actItems.length;
+  const useCompact = minSectionedRows > maxBoxRows;
 
+  let peerBudget = 0;
   let peerStart = 0;
-  if (clampedIdx < peerItems.length && clampedIdx >= peerBudget) {
-    peerStart = Math.min(peerItems.length - peerBudget, clampedIdx - peerBudget + 1);
-  }
-
   let chStart = 0;
-  const chRelIdx = clampedIdx - peerItems.length;
-  if (maxChannelsShow > 0 && chRelIdx >= 0 && chRelIdx < chItems.length && chRelIdx >= maxChannelsShow) {
-    chStart = Math.min(chItems.length - maxChannelsShow, chRelIdx - maxChannelsShow + 1);
-  }
+  let visibleItems;
 
-  const visibleItems = [
-    ...peerItems.slice(peerStart, peerStart + peerBudget),
-    ...chItems.slice(chStart, chStart + maxChannelsShow),
-    ...actItems
-  ];
+  if (useCompact) {
+    const maxVisible = Math.min(items.length, Math.max(1, maxBoxRows - 2));
+    let startIdx = 0;
+    if (clampedIdx >= maxVisible) {
+      startIdx = Math.min(items.length - maxVisible, clampedIdx - maxVisible + 1);
+    }
+    visibleItems = items.slice(startIdx, startIdx + maxVisible);
+  } else {
+    peerBudget = peerItems.length > 0
+      ? Math.max(1, Math.min(peerItems.length, maxBoxRows - chromeRows - maxChannelsShow - actItems.length))
+      : 0;
+
+    if (clampedIdx < peerItems.length && clampedIdx >= peerBudget) {
+      peerStart = Math.min(peerItems.length - peerBudget, clampedIdx - peerBudget + 1);
+    }
+
+    const chRelIdx = clampedIdx - peerItems.length;
+    if (maxChannelsShow > 0 && chRelIdx >= 0 && chRelIdx < chItems.length && chRelIdx >= maxChannelsShow) {
+      chStart = Math.min(chItems.length - maxChannelsShow, chRelIdx - maxChannelsShow + 1);
+    }
+
+    visibleItems = [
+      ...peerItems.slice(peerStart, peerStart + peerBudget),
+      ...chItems.slice(chStart, chStart + maxChannelsShow),
+      ...actItems
+    ];
+  }
 
   const lines = [];
   const title = clipAnsi(" Select Target ", Math.max(1, inner - 1));
@@ -1781,16 +1800,18 @@ function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
   let addedChannelsHeader = false;
 
   for (const it of visibleItems) {
-    if (it.type === "peer" && !addedPeersHeader) {
-      addedPeersHeader = true;
-      const moreTag = peerItems.length > peerBudget ? ` (${peerStart + 1}-${peerStart + peerBudget}/${peerItems.length})` : "";
-      lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}${fitToWidth(` ${theme.fgMuted}${A.bold}PEERS${moreTag}${A.reset}`, inner, theme.bgDropdown)}${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}`);
-    } else if (it.type === "channel" && !addedChannelsHeader) {
-      addedChannelsHeader = true;
-      const moreCh = chItems.length > maxChannelsShow ? ` (${chStart + 1}-${chStart + maxChannelsShow}/${chItems.length})` : "";
-      lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}${fitToWidth(` ${theme.fgMuted}${A.bold}CHANNELS${moreCh}${A.reset}`, inner, theme.bgDropdown)}${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}`);
-    } else if (it.type === "action") {
-      lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.vl}${B.h.repeat(inner)}${B.vr}${A.reset}`);
+    if (!useCompact) {
+      if (it.type === "peer" && !addedPeersHeader) {
+        addedPeersHeader = true;
+        const moreTag = peerItems.length > peerBudget ? ` (${peerStart + 1}-${peerStart + peerBudget}/${peerItems.length})` : "";
+        lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}${fitToWidth(` ${theme.fgMuted}${A.bold}PEERS${moreTag}${A.reset}`, inner, theme.bgDropdown)}${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}`);
+      } else if (it.type === "channel" && !addedChannelsHeader) {
+        addedChannelsHeader = true;
+        const moreCh = chItems.length > maxChannelsShow ? ` (${chStart + 1}-${chStart + maxChannelsShow}/${chItems.length})` : "";
+        lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}${fitToWidth(` ${theme.fgMuted}${A.bold}CHANNELS${moreCh}${A.reset}`, inner, theme.bgDropdown)}${theme.bgDropdown}${theme.fgAccent}${B.v}${A.reset}`);
+      } else if (it.type === "action") {
+        lines.push(`${theme.bgDropdown}${theme.fgAccent}${B.vl}${B.h.repeat(inner)}${B.vr}${A.reset}`);
+      }
     }
 
     const globalIdx = items.indexOf(it);
@@ -1820,11 +1841,12 @@ function buildTargetDropdownBox(dropW, maxBoxRows = 18) {
 }
 
 // Overlay helper that writes centered/positioned box lines onto canvas lines and registers hitboxes
-function overlayBoxOntoLines(canvasLines, startRowIdx, screenStartRow, leftCol0, boxEntries, minRowIdx = 0) {
+function overlayBoxOntoLines(canvasLines, startRowIdx, screenStartRow, leftCol0, boxEntries, minRowIdx = 0, maxRowExclusive = canvasLines.length) {
   const bg = getCanvasBg();
+  const rowLimit = Math.min(canvasLines.length, maxRowExclusive);
   for (let i = 0; i < boxEntries.length; i++) {
     const r = startRowIdx + i;
-    if (r < minRowIdx || r < 0 || r >= canvasLines.length) continue;
+    if (r < minRowIdx || r < 0 || r >= rowLimit) continue;
     const entry = boxEntries[i];
     const lineStr = typeof entry === "string" ? entry : entry.line;
     const lineW = stringWidth(lineStr);
@@ -1901,19 +1923,14 @@ function renderComposerPanel(mainWidth, availableHeight, screenStartRow, options
     composerStartRow = Math.max(0, availableHeight - baseBlockRows);
   }
 
-  // Check active dropdowns with available height above/below composer
+  // Check active dropdowns (heights are budgeted after boxTopRow/controlsRowIdx are known)
   const showTargetDrop = targetDropdownOpen;
   const showSlash = !showTargetDrop && isSlashMenuVisible();
   const dropW = Math.min(boxW, Math.max(4, Math.min(38, mainWidth - 2)));
-  const maxAbove = Math.max(6, composerStartRow + (showHeading ? 2 : 0) - minOverlayRow);
-  const maxBelow = Math.max(6, availableHeight - (composerStartRow + baseBlockRows - (showHeading ? 1 : 0)));
-  const dropMaxRows = Math.max(maxAbove, maxBelow);
-  const slashEntries = showSlash ? buildSlashDropdownBox(boxW) : [];
-  const targetEntries = showTargetDrop ? buildTargetDropdownBox(dropW, dropMaxRows) : [];
 
   if (centeredVertically && (showSlash || showTargetDrop)) {
-    const extraH = showSlash ? Math.min(slashEntries.length, 6) : Math.min(targetEntries.length, 8);
-    const totalNeeded = baseBlockRows + (extraH > 0 ? 1 : 0);
+    const extraH = showSlash ? 6 : 8;
+    const totalNeeded = baseBlockRows + 1;
     composerStartRow = Math.max(0, Math.floor((availableHeight - totalNeeded - Math.floor(extraH / 2)) / 2));
   }
 
@@ -2028,20 +2045,27 @@ function renderComposerPanel(mainWidth, availableHeight, screenStartRow, options
     curR++;
   }
 
-  // 5. Anchor Floating Dropdowns cleanly (below if room, otherwise above without overlapping minOverlayRow)
-  if (showSlash && slashEntries.length > 0) {
-    const roomBelow = availableHeight - (boxTopRow + 3);
-    const anchorStart = roomBelow >= slashEntries.length
-      ? boxTopRow + 3
-      : Math.max(minOverlayRow, boxTopRow - slashEntries.length);
-    overlayBoxOntoLines(lines, anchorStart, screenStartRow, leftPad0, slashEntries, minOverlayRow);
-  } else if (showTargetDrop && targetEntries.length > 0) {
-    const roomBelow = availableHeight - (controlsRowIdx + 1);
-    const anchorStart = roomBelow >= targetEntries.length
-      ? controlsRowIdx + 1
-      : Math.max(minOverlayRow, boxTopRow - targetEntries.length);
-    const dropPad0 = Math.max(0, Math.min(leftPad0, mainWidth - dropW));
-    overlayBoxOntoLines(lines, anchorStart, screenStartRow, dropPad0, targetEntries, minOverlayRow);
+  // 5. Anchor Floating Dropdowns cleanly within exact available rows above or below composer
+  if (showSlash || showTargetDrop) {
+    const roomAbove = Math.max(0, boxTopRow - minOverlayRow);
+    const roomBelow = Math.max(0, availableHeight - (controlsRowIdx + 1));
+    const anchorBelow = roomBelow >= roomAbove;
+    const sideBudget = anchorBelow ? roomBelow : roomAbove;
+    const overlayEntries = showSlash
+      ? buildSlashDropdownBox(boxW, sideBudget)
+      : buildTargetDropdownBox(dropW, sideBudget);
+
+    if (overlayEntries.length > 0) {
+      const anchorStart = anchorBelow
+        ? controlsRowIdx + 1
+        : Math.max(minOverlayRow, boxTopRow - overlayEntries.length);
+      const minRowBound = anchorBelow ? Math.max(minOverlayRow, controlsRowIdx + 1) : minOverlayRow;
+      const maxRowExclusive = anchorBelow ? availableHeight : boxTopRow;
+      const overlayLeftPad = showSlash
+        ? leftPad0
+        : Math.max(0, Math.min(leftPad0, mainWidth - dropW));
+      overlayBoxOntoLines(lines, anchorStart, screenStartRow, overlayLeftPad, overlayEntries, minRowBound, maxRowExclusive);
+    }
   }
 
   return lines;
@@ -4636,6 +4660,9 @@ module.exports = {
   executeSlashCommand,
   renderTopBar,
   renderSidebar,
+  renderComposerPanel,
+  buildSlashDropdownBox,
+  buildTargetDropdownBox,
   renderFrame,
   fitToWidth,
   getFilteredSlashCommands,
