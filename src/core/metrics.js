@@ -52,7 +52,8 @@ const VALID_BACKGROUND_SUBSYSTEMS = new Set([
   'antigravity_bridge',
   'pi_intercom',
   'jules_bridge',
-  'metrics_server'
+  'metrics_server',
+  'daemon'
 ]);
 const VALID_WAKE_CHANNELS = new Set([
   'pi-intercom-ipc',
@@ -110,15 +111,21 @@ const VALID_MCP_TOOLS = new Set([
 const VALID_MCP_TOOL_OUTCOMES = new Set(['success', 'error', 'denied', 'unknown_tool']);
 const VALID_MCP_FALLBACK_REASONS = new Set(['http_error', 'timeout', 'network_error', 'other']);
 
-function sanitizeErrorMessage(rawMessage) {
-  let str = String(rawMessage || 'Unknown error')
+const MAX_STACK_LENGTH = 2048;
+
+function sanitizeErrorText(rawText, maxLen = 500) {
+  let str = String(rawText || '')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]');
   const devinKey = process.env.DEVIN_API_KEY;
   if (devinKey && devinKey.length >= 6 && str.includes(devinKey)) {
     str = str.split(devinKey).join('[REDACTED]');
   }
-  return str.slice(0, 500);
+  return str.slice(0, maxLen);
+}
+
+function sanitizeErrorMessage(rawMessage) {
+  return sanitizeErrorText(rawMessage || 'Unknown error', 500);
 }
 
 /**
@@ -154,6 +161,14 @@ function logStructuredError(fields = {}) {
     record.errorName = errorName.slice(0, 64);
     if (errorCode) record.errorCode = errorCode.slice(0, 64);
     record.message = sanitizeErrorMessage(rawMsg);
+    if (fields.includeStack === true) {
+      const rawStack = typeof fields.stack === 'string'
+        ? fields.stack
+        : (err && typeof err === 'object' && typeof err.stack === 'string' ? err.stack : '');
+      if (rawStack) {
+        record.stack = sanitizeErrorText(rawStack, MAX_STACK_LENGTH);
+      }
+    }
 
     process.stderr.write(`${JSON.stringify(record)}\n`);
   } catch {}

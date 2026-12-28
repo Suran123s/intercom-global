@@ -96,7 +96,7 @@ describe('MCP & Bridges Structured Logging and Metrics Observability', () => {
   });
 
   test('MetricsRegistry supports all new background subsystems, bounded MCP counters, and valid Prometheus 0.0.4 exposition', () => {
-    for (const sub of ['mcp_server', 'session_bridge', 'antigravity_bridge', 'pi_intercom', 'jules_bridge', 'metrics_server']) {
+    for (const sub of ['mcp_server', 'session_bridge', 'antigravity_bridge', 'pi_intercom', 'jules_bridge', 'metrics_server', 'daemon']) {
       assert.ok(VALID_BACKGROUND_SUBSYSTEMS.has(sub), `Expected ${sub} in VALID_BACKGROUND_SUBSYSTEMS`);
     }
 
@@ -107,6 +107,7 @@ describe('MCP & Bridges Structured Logging and Metrics Observability', () => {
     reg.recordBackgroundError('pi_intercom');
     reg.recordBackgroundError('jules_bridge');
     reg.recordBackgroundError('metrics_server');
+    reg.recordBackgroundError('daemon');
     reg.recordBackgroundError('unbounded_arbitrary_label');
 
     reg.recordMcpToolCall('send_message', 'success');
@@ -124,6 +125,7 @@ describe('MCP & Bridges Structured Logging and Metrics Observability', () => {
     assert.match(prom, /intercom_background_errors_total\{subsystem="pi_intercom"\} 1/);
     assert.match(prom, /intercom_background_errors_total\{subsystem="jules_bridge"\} 1/);
     assert.match(prom, /intercom_background_errors_total\{subsystem="metrics_server"\} 1/);
+    assert.match(prom, /intercom_background_errors_total\{subsystem="daemon"\} 1/);
     assert.match(prom, /intercom_background_errors_total\{subsystem="other"\} 1/);
 
     assert.match(prom, /# HELP intercom_mcp_tool_calls_total /);
