@@ -28,6 +28,7 @@ const {
 } = require('./core/registry');
 const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
+const { fetchLoopbackDaemon, METRICS_MAX_DAEMON_RESPONSE_BYTES } = require('./core/daemon-client');
 const { getAgentAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 const { logStructuredError } = require('./core/metrics');
@@ -321,17 +322,19 @@ async function run(rawArgv = process.argv.slice(2)) {
         let sent = false;
         try {
           const daemonPort = getPort();
-          const res = await fetch(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
+          const res = await fetchLoopbackDaemon(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...getAgentAuthHeaders(daemonPort)
             },
             body: JSON.stringify(envelope.toJSON()),
-            signal: AbortSignal.timeout(1500)
+            timeoutMs: 1500,
+            responseType: 'json',
+            context: 'CLI daemon send'
           });
           if (res.ok) {
-            const data = await res.json();
+            const data = res.data || {};
             console.log(`Message delivered: [INTERCOM SUCCESS] Dispatched via ${data.status} (ID: ${envelope.id})`);
             sent = true;
           }
@@ -806,13 +809,14 @@ async function run(rawArgv = process.argv.slice(2)) {
         let connected = [];
         if (daemonStatus.running) {
           try {
-            const res = await fetch(`http://127.0.0.1:${port}/api/intercom/peers`, {
+            const res = await fetchLoopbackDaemon(`http://127.0.0.1:${port}/api/intercom/peers`, {
               headers: getAgentAuthHeaders(port),
-              signal: AbortSignal.timeout(1500)
+              timeoutMs: 1500,
+              responseType: 'json',
+              context: 'CLI daemon peers'
             });
             if (res.ok) {
-              const data = await res.json();
-              connected = data.connectedPeers || [];
+              connected = (res.data && res.data.connectedPeers) || [];
             }
           } catch {}
         }
@@ -865,21 +869,22 @@ async function run(rawArgv = process.argv.slice(2)) {
             ? `http://127.0.0.1:${port}/metrics?format=json`
             : `http://127.0.0.1:${port}/metrics`;
           try {
-            const res = await fetch(endpoint, {
+            const res = await fetchLoopbackDaemon(endpoint, {
               headers: getAgentAuthHeaders(port),
-              signal: AbortSignal.timeout(1500)
+              timeoutMs: 1500,
+              maxBytes: METRICS_MAX_DAEMON_RESPONSE_BYTES,
+              responseType: flags.json ? 'json' : 'text',
+              context: 'CLI daemon metrics'
             });
             if (res.ok) {
               if (flags.json) {
-                const data = await res.json();
                 console.log(JSON.stringify({
                   daemonRunning: true,
                   source: 'daemon',
-                  ...data
+                  ...res.data
                 }, null, 2));
               } else {
-                const text = await res.text();
-                console.log(text);
+                console.log(res.text);
               }
               break;
             }

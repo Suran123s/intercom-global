@@ -49,6 +49,7 @@ const { listActiveAgents } = require("../src/core/registry");
 const { diagnoseMesh } = require("../src/controllers/autowake");
 const { getDlq }       = require("../src/core/dlq");
 const { getAuthHeaders } = require("../src/core/auth");
+const { fetchLoopbackDaemon } = require("../src/core/daemon-client");
 const { getMeshDir, getPort, MESH_DIR, PORT } = require("../src/config");
 
 // ─────────────────────────────────────────────────────────────────
@@ -3322,14 +3323,16 @@ async function dispatchMessage(isChannel, target, body) {
     try {
       let fastSent = false;
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
+        const res = await fetchLoopbackDaemon(`http://127.0.0.1:${port}/api/intercom/channels/send`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             ...getAuthHeaders(port)
           },
           body: JSON.stringify({ channel: cleanTarget, from: sender, message: cleanBody }),
-          signal: AbortSignal.timeout(500)
+          timeoutMs: 500,
+          responseType: "none",
+          context: "TUI daemon channel send"
         });
         if (res.ok) fastSent = true;
       } catch {}
@@ -3364,17 +3367,20 @@ async function dispatchMessage(isChannel, target, body) {
     let deliveryMode = "Safe-Path";
     let sentFast = false;
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/intercom/send`, {
+      const res = await fetchLoopbackDaemon(`http://127.0.0.1:${port}/api/intercom/send`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...getAuthHeaders(port)
         },
         body: JSON.stringify(envelope.toJSON()),
-        signal: AbortSignal.timeout(700)
+        timeoutMs: 700,
+        responseType: "json",
+        allowInvalidJson: true,
+        context: "TUI daemon direct send"
       });
       if (res.ok) {
-        const data = await res.json().catch(() => ({}));
+        const data = res.data || {};
         sentFast = true;
         deliveryMode = data.status || "DELIVERED_FAST_PATH";
       }
@@ -4632,6 +4638,7 @@ module.exports = {
   handleKey,
   handleMouseWheel,
   markPeerInboxRead,
+  dispatchMessage,
   doSend,
   executeSlashCommand,
   renderTopBar,
