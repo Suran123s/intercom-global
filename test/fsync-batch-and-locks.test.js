@@ -21,6 +21,7 @@ const {
   writeMessagesBatch,
   writeMessagesBatchSync,
   acquireLock,
+  renewLock,
   releaseLock,
   acquireLockSync,
   releaseLockSync,
@@ -195,17 +196,24 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
     // Explicit { fsync: true } in relaxed mode (both object and positional ttl forms)
     spy.calls = 0;
     const h1 = await acquireLock('lock_exp_true_1', { meshDir: ctx.meshDir, fsync: true });
+    assert.equal(h1.fsync, true, 'acquireLock must persist fsync: true on returned lockHandle');
     await releaseLock(h1);
     const h2 = await acquireLock('lock_exp_true_2', 3000, { meshDir: ctx.meshDir, fsync: true });
+    assert.equal(h2.fsync, true, 'acquireLock (positional ttl) must persist fsync: true on returned lockHandle');
     await releaseLock(h2);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 2, 'Explicit { fsync: true } on acquireLock must fsync metadata.json');
     }
 
+    const hRelaxed = await acquireLock('lock_relaxed_default', { meshDir: ctx.meshDir });
+    assert.equal(hRelaxed.fsync, false, 'acquireLock in relaxed mode must persist fsync: false on returned lockHandle');
+    await releaseLock(hRelaxed);
+
     // Strict mode invokes fsync on acquireLock, unless overridden with { fsync: false }
     process.env.INTERCOM_FSYNC_MODE = 'strict';
     spy.calls = 0;
     const hStrict = await acquireLock('lock_strict', { meshDir: ctx.meshDir });
+    assert.equal(hStrict.fsync, true, 'Strict acquireLock must persist fsync: true on returned lockHandle');
     await releaseLock(hStrict);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 1, 'Strict acquireLock must fsync metadata.json');
@@ -213,6 +221,7 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
 
     spy.calls = 0;
     const hOverride = await acquireLock('lock_strict_override', { meshDir: ctx.meshDir, fsync: false });
+    assert.equal(hOverride.fsync, false, 'acquireLock with { fsync: false } must persist fsync: false on returned lockHandle');
     await releaseLock(hOverride);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 0, 'Explicit { fsync: false } must override strict mode on acquireLock');
@@ -226,7 +235,10 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
 
     // Relaxed mode: 0 fsyncSync calls
     spy.calls = 0;
-    withLockSync('lock_sync_relaxed', () => 'ok', { meshDir: ctx.meshDir });
+    withLockSync('lock_sync_relaxed', (h) => {
+      assert.equal(h.fsync, false, 'acquireLockSync in relaxed mode must persist fsync: false on returned lockHandle');
+      return 'ok';
+    }, { meshDir: ctx.meshDir });
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 0, 'Relaxed withLockSync must perform 0 fsyncSync calls');
     }
@@ -234,6 +246,7 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
     // Explicit { fsync: true } in relaxed mode
     spy.calls = 0;
     const h1 = acquireLockSync('lock_sync_exp_true', 3000, { meshDir: ctx.meshDir, fsync: true });
+    assert.equal(h1.fsync, true, 'acquireLockSync with { fsync: true } must persist fsync: true on returned lockHandle');
     releaseLockSync(h1);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 1, 'Explicit { fsync: true } on acquireLockSync must fsyncSync metadata.json');
@@ -243,6 +256,7 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
     process.env.INTERCOM_FSYNC_MODE = 'strict';
     spy.calls = 0;
     const hStrict = acquireLockSync('lock_sync_strict', { meshDir: ctx.meshDir });
+    assert.equal(hStrict.fsync, true, 'Strict acquireLockSync must persist fsync: true on returned lockHandle');
     releaseLockSync(hStrict);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 1, 'Strict acquireLockSync must fsyncSync metadata.json');
@@ -250,9 +264,150 @@ describe('Fsync mode in batch writes and CAS lock acquisition', () => {
 
     spy.calls = 0;
     const hOverride = acquireLockSync('lock_sync_override', { meshDir: ctx.meshDir, fsync: false });
+    assert.equal(hOverride.fsync, false, 'acquireLockSync with { fsync: false } must persist fsync: false on returned lockHandle');
     releaseLockSync(hOverride);
     if (process.platform !== 'win32') {
       assert.equal(spy.calls, 0, 'Explicit { fsync: false } must override strict mode on acquireLockSync');
+    }
+  });
+
+  test('renewLock preserves persisted lockHandle.fsync and honors precedence', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'fsync-renew-');
+    const spy = spyAsyncFsync(t);
+    setFsyncModeForTest(t, 'relaxed');
+
+    // 1. Relaxed mode with { fsync: true }: manual renewLock calls must fsync
+    spy.calls = 0;
+    const hRelaxedTrue = await acquireLock('renew_relaxed_true', { meshDir: ctx.meshDir, fsync: true });
+    assert.equal(hRelaxedTrue.fsync, true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 1, 'Initial acquisition with { fsync: true } must fsync once');
+    }
+    spy.calls = 0;
+    for (let i = 0; i < 3; i++) {
+      const ok = await renewLock(hRelaxedTrue, 3000);
+      assert.equal(ok, true);
+    }
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 3, 'renewLock must fsync on every renewal when lockHandle.fsync is true in relaxed mode');
+    }
+    // Explicit options.fsync overrides lockHandle.fsync
+    spy.calls = 0;
+    assert.equal(await renewLock(hRelaxedTrue, 3000, { fsync: false }), true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 0, 'Explicit { fsync: false } on renewLock must override lockHandle.fsync: true');
+    }
+    await releaseLock(hRelaxedTrue);
+
+    // 2. Strict mode with { fsync: false }: manual renewLock calls must perform 0 fsyncs
+    process.env.INTERCOM_FSYNC_MODE = 'strict';
+    spy.calls = 0;
+    const hStrictFalse = await acquireLock('renew_strict_false', { meshDir: ctx.meshDir, fsync: false });
+    assert.equal(hStrictFalse.fsync, false);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 0, 'Initial acquisition with { fsync: false } must perform 0 fsyncs');
+    }
+    for (let i = 0; i < 3; i++) {
+      const ok = await renewLock(hStrictFalse, 3000);
+      assert.equal(ok, true);
+    }
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 0, 'renewLock must perform 0 fsyncs when lockHandle.fsync is false in strict mode');
+    }
+    // Explicit options.fsync overrides lockHandle.fsync
+    assert.equal(await renewLock(hStrictFalse, 3000, { fsync: true }), true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 1, 'Explicit { fsync: true } on renewLock must override lockHandle.fsync: false');
+    }
+
+    // 3. Synthetic lockHandle omitting fsync falls back to INTERCOM_FSYNC_MODE
+    const syntheticHandle = { lockDir: hStrictFalse.lockDir, token: hStrictFalse.token, ttlMs: hStrictFalse.ttlMs };
+    spy.calls = 0;
+    assert.equal(await renewLock(syntheticHandle, 3000), true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 1, 'Synthetic handle without fsync must fall back to strict INTERCOM_FSYNC_MODE');
+    }
+    process.env.INTERCOM_FSYNC_MODE = 'relaxed';
+    spy.calls = 0;
+    assert.equal(await renewLock(syntheticHandle, 3000), true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 0, 'Synthetic handle without fsync must fall back to relaxed INTERCOM_FSYNC_MODE');
+    }
+    await releaseLock(hStrictFalse);
+
+    // 4. Sync-acquired handle also persists fsync for async renewLock even if INTERCOM_FSYNC_MODE changes
+    process.env.INTERCOM_FSYNC_MODE = 'strict';
+    const hSyncStrict = acquireLockSync('renew_from_sync', { meshDir: ctx.meshDir });
+    assert.equal(hSyncStrict.fsync, true);
+    process.env.INTERCOM_FSYNC_MODE = 'relaxed';
+    spy.calls = 0;
+    assert.equal(await renewLock(hSyncStrict, 3000), true);
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 1, 'Pinned lockHandle.fsync: true must persist even if INTERCOM_FSYNC_MODE changes to relaxed');
+    }
+    await releaseLock(hSyncStrict);
+  });
+
+  test('withLock heartbeat renewals preserve options.fsync in relaxed and strict modes', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'fsync-withlock-heartbeat-');
+    const spy = spyAsyncFsync(t);
+    setFsyncModeForTest(t, 'relaxed');
+
+    // 1. Relaxed mode with { fsync: true }: acquisition + every heartbeat renewal must fsync
+    spy.calls = 0;
+    let relaxedRenewedAt = null;
+    await withLock('hb_relaxed_true', async (handle) => {
+      assert.equal(handle.fsync, true);
+      // Wait for at least 2 heartbeat renewals
+      const deadline = Date.now() + 2000;
+      let renewals = 0;
+      let lastSeen = null;
+      while (renewals < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+        if (handle.renewedAt && handle.renewedAt !== lastSeen) {
+          lastSeen = handle.renewedAt;
+          renewals++;
+        }
+      }
+      relaxedRenewedAt = handle.renewedAt;
+      assert.ok(renewals >= 2, `Expected at least 2 heartbeat renewals, observed ${renewals}`);
+    }, {
+      meshDir: ctx.meshDir,
+      ttlMs: 300,
+      renew: true,
+      renewIntervalMs: 30,
+      fsync: true
+    });
+    assert.ok(relaxedRenewedAt !== null, 'Heartbeat must have renewed lock');
+    if (process.platform !== 'win32') {
+      assert.ok(spy.calls >= 3, `Expected >= 3 fsync calls (1 acquire + >= 2 renewals) in relaxed mode with fsync: true, got ${spy.calls}`);
+    }
+
+    // 2. Strict mode with { fsync: false }: 0 fsync calls across acquisition + heartbeat renewals
+    process.env.INTERCOM_FSYNC_MODE = 'strict';
+    spy.calls = 0;
+    let strictRenewals = 0;
+    await withLock('hb_strict_false', async (handle) => {
+      assert.equal(handle.fsync, false);
+      const deadline = Date.now() + 2000;
+      let lastSeen = null;
+      while (strictRenewals < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+        if (handle.renewedAt && handle.renewedAt !== lastSeen) {
+          lastSeen = handle.renewedAt;
+          strictRenewals++;
+        }
+      }
+      assert.ok(strictRenewals >= 2, `Expected at least 2 heartbeat renewals, observed ${strictRenewals}`);
+    }, {
+      meshDir: ctx.meshDir,
+      ttlMs: 300,
+      renew: true,
+      renewIntervalMs: 30,
+      fsync: false
+    });
+    if (process.platform !== 'win32') {
+      assert.equal(spy.calls, 0, 'withLock heartbeat in strict mode with { fsync: false } must perform 0 fsync calls');
     }
   });
 

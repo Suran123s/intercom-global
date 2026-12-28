@@ -4524,7 +4524,7 @@ function lockIdentityMatches(observed, current) {
  * @param {string} resourceName 
  * @param {number|object} [ttlMs=3000] Default 3000ms (or options object)
  * @param {object} [options={}] { timeoutMs: 10000, meshDir }
- * @returns {Promise<{ lockDir: string, resourceName: string, token: string, ownerPid: number }>}
+ * @returns {Promise<{ lockDir: string, resourceName: string, token: string, ownerPid: number, ttlMs: number, fsync: boolean }>}
  */
 async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
   const { ttlMs, timeoutMs, meshDir, fsync: shouldFsync } = normalizeLockArgs(ttlMsOrOpts, options);
@@ -4559,7 +4559,8 @@ async function acquireLock(resourceName, ttlMsOrOpts = 3000, options = {}) {
         resourceName: cleanName,
         token,
         ownerPid: process.pid,
-        ttlMs
+        ttlMs,
+        fsync: shouldFsync
       };
     } catch (err) {
       if (err instanceof SecurityError) {
@@ -4780,7 +4781,8 @@ function acquireLockSync(resourceName, ttlMsOrOpts = 3000, options = {}) {
         resourceName: cleanName,
         token,
         ownerPid: process.pid,
-        ttlMs
+        ttlMs,
+        fsync: shouldFsync
       };
     } catch (err) {
       if (err instanceof SecurityError) throw err;
@@ -4911,6 +4913,9 @@ async function withLock(resourceName, fn, options = {}) {
     const renewIntervalMs = (options && Number.isFinite(options.renewIntervalMs) && options.renewIntervalMs > 0)
       ? Math.max(20, Math.floor(options.renewIntervalMs))
       : Math.max(50, Math.floor(ttlMs / 3));
+    const renewOpts = (options && typeof options.fsync === 'boolean')
+      ? { fsync: options.fsync }
+      : undefined;
 
     const scheduleRenewal = () => {
       if (stopped) return;
@@ -4919,7 +4924,7 @@ async function withLock(resourceName, fn, options = {}) {
         if (stopped) return;
         renewInFlight = (async () => {
           try {
-            const ok = await renewLock(lockHandle, ttlMs);
+            const ok = await renewLock(lockHandle, ttlMs, renewOpts);
             if (!ok) {
               const leaseErr = new LockLeaseLostError(
                 `Lock lease lost for resource "${resourceName}"`
