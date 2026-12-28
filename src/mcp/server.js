@@ -31,6 +31,7 @@ const {
   listActiveAgents
 } = require('../core/registry');
 const { interruptAgent } = require('../core/interrupter');
+const { fetchLoopbackDaemon } = require('../core/daemon-client');
 const { getAgentAuthHeaders } = require('../core/auth');
 const { readSafeJsonConfigSync } = require('../core/policy');
 const { safeAtomicWriteFileSync } = require('../core/safe-fs');
@@ -421,17 +422,19 @@ function createMcpToolHandler(options = {}) {
         // Fast-Path attempt via daemon with strict timeout
         try {
           const daemonPort = getPort();
-          const res = await fetch(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
+          const res = await fetchLoopbackDaemon(`http://127.0.0.1:${daemonPort}/api/intercom/send`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...getAgentAuthHeaders(daemonPort)
             },
             body: JSON.stringify(envelope.toJSON()),
-            signal: AbortSignal.timeout(1500)
+            timeoutMs: 1500,
+            responseType: 'json',
+            context: 'MCP daemon send'
           });
           if (res.ok) {
-            const data = await res.json();
+            const data = res.data || {};
             metrics.recordMcpToolCall(name, 'success');
             if (name === "intercom_send") {
               return {
