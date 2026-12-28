@@ -15,6 +15,91 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { getMeshDir } = require('../config');
+const { safeReaddir, safeReaddirSync } = require('./safe-fs');
+
+async function isRealDirectoryEntry(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isDirectory()) return true;
+  if (entry.isFile() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = await fs.promises.lstat(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function isRegularFileEntry(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isFile()) return true;
+  if (entry.isDirectory() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = await fs.promises.lstat(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isNonSymlinkLockEntry(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isFile() || entry.isDirectory()) return true;
+  if (entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = await fs.promises.lstat(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && (st.isFile() || st.isDirectory());
+  } catch {
+    return false;
+  }
+}
+
+function isRealDirectoryEntrySync(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isDirectory()) return true;
+  if (entry.isFile() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFileEntrySync(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isFile()) return true;
+  if (entry.isDirectory() || entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isNonSymlinkLockEntrySync(dirPath, entry) {
+  if (!entry || entry.isSymbolicLink()) return false;
+  if (entry.isFile() || entry.isDirectory()) return true;
+  if (entry.isBlockDevice() || entry.isCharacterDevice() || entry.isFIFO() || entry.isSocket()) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(path.join(dirPath, entry.name));
+    return !st.isSymbolicLink() && (st.isFile() || st.isDirectory());
+  } catch {
+    return false;
+  }
+}
 
 const MAX_RECIPIENT_CARDINALITY = 200;
 const MAX_CHANNEL_CARDINALITY = 200;
@@ -791,8 +876,13 @@ class MetricsRegistry {
 
       const inboxBase = path.join(meshDir, 'inbox');
       try {
-        const dirs = await fs.promises.readdir(inboxBase, { withFileTypes: true });
-        const subdirs = dirs.filter((d) => d.isDirectory());
+        const dirs = await safeReaddir(inboxBase, { baseDir: meshDir, withFileTypes: true });
+        const subdirs = [];
+        for (const d of dirs) {
+          if (await isRealDirectoryEntry(inboxBase, d)) {
+            subdirs.push(d);
+          }
+        }
         activeMailboxes = subdirs.length;
         if (includeMailboxCounts && subdirs.length > 0) {
           const BATCH_SIZE = 32;
@@ -802,11 +892,18 @@ class MetricsRegistry {
               batch.map(async (d) => {
                 const fullDir = path.join(inboxBase, d.name);
                 try {
-                  const files = await fs.promises.readdir(fullDir);
-                  mailboxCounts.set(
-                    d.name,
-                    files.filter((f) => f.endsWith('.json') && !f.startsWith('.tmp')).length
-                  );
+                  const entries = await safeReaddir(fullDir, { baseDir: meshDir, withFileTypes: true });
+                  let count = 0;
+                  for (const entry of entries) {
+                    if (
+                      entry.name.endsWith('.json') &&
+                      !entry.name.startsWith('.tmp') &&
+                      await isRegularFileEntry(fullDir, entry)
+                    ) {
+                      count++;
+                    }
+                  }
+                  mailboxCounts.set(d.name, count);
                 } catch {}
               })
             );
@@ -818,20 +915,32 @@ class MetricsRegistry {
       const poisonBase = path.join(dlqBase, 'poison');
       const locksBase = path.join(meshDir, 'locks');
 
-      const [dlqFiles, poisonFiles, lockFiles] = await Promise.all([
-        fs.promises.readdir(dlqBase).catch(() => null),
-        fs.promises.readdir(poisonBase).catch(() => null),
-        fs.promises.readdir(locksBase).catch(() => null)
+      const [dlqEntries, poisonEntries, lockEntries] = await Promise.all([
+        safeReaddir(dlqBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null),
+        safeReaddir(poisonBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null),
+        safeReaddir(locksBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null)
       ]);
 
-      if (Array.isArray(dlqFiles)) {
-        dlqCount = dlqFiles.filter((f) => f.endsWith('.json')).length;
+      if (Array.isArray(dlqEntries)) {
+        for (const entry of dlqEntries) {
+          if (entry.name.endsWith('.json') && await isRegularFileEntry(dlqBase, entry)) {
+            dlqCount++;
+          }
+        }
       }
-      if (Array.isArray(poisonFiles)) {
-        dlqPoisonCount = poisonFiles.filter((f) => f.endsWith('.json')).length;
+      if (Array.isArray(poisonEntries)) {
+        for (const entry of poisonEntries) {
+          if (entry.name.endsWith('.json') && await isRegularFileEntry(poisonBase, entry)) {
+            dlqPoisonCount++;
+          }
+        }
       }
-      if (Array.isArray(lockFiles)) {
-        activeLocks = lockFiles.filter((f) => f.endsWith('.lock')).length;
+      if (Array.isArray(lockEntries)) {
+        for (const entry of lockEntries) {
+          if (entry.name.endsWith('.lock') && await isNonSymlinkLockEntry(locksBase, entry)) {
+            activeLocks++;
+          }
+        }
       }
 
       const result = {
@@ -876,45 +985,61 @@ class MetricsRegistry {
     let activeLocks = 0;
 
     const inboxBase = path.join(meshDir, 'inbox');
-    if (fs.existsSync(inboxBase)) {
-      try {
-        const dirs = fs.readdirSync(inboxBase, { withFileTypes: true });
-        for (const d of dirs) {
-          if (d.isDirectory()) {
-            activeMailboxes++;
-            if (includeMailboxCounts) {
-              const fullDir = path.join(inboxBase, d.name);
-              try {
-                const files = fs.readdirSync(fullDir).filter(f => f.endsWith('.json') && !f.startsWith('.tmp'));
-                mailboxCounts.set(d.name, files.length);
-              } catch {}
-            }
+    try {
+      const dirs = safeReaddirSync(inboxBase, { baseDir: meshDir, withFileTypes: true });
+      for (const d of dirs) {
+        if (isRealDirectoryEntrySync(inboxBase, d)) {
+          activeMailboxes++;
+          if (includeMailboxCounts) {
+            const fullDir = path.join(inboxBase, d.name);
+            try {
+              const entries = safeReaddirSync(fullDir, { baseDir: meshDir, withFileTypes: true });
+              let count = 0;
+              for (const entry of entries) {
+                if (
+                  entry.name.endsWith('.json') &&
+                  !entry.name.startsWith('.tmp') &&
+                  isRegularFileEntrySync(fullDir, entry)
+                ) {
+                  count++;
+                }
+              }
+              mailboxCounts.set(d.name, count);
+            } catch {}
           }
         }
-      } catch {}
-    }
+      }
+    } catch {}
 
     const dlqBase = path.join(meshDir, 'dlq');
-    if (fs.existsSync(dlqBase)) {
-      try {
-        const dlqFiles = fs.readdirSync(dlqBase).filter(f => f.endsWith('.json'));
-        dlqCount = dlqFiles.length;
-      } catch {}
-
-      const poisonBase = path.join(dlqBase, 'poison');
-      if (fs.existsSync(poisonBase)) {
-        try {
-          dlqPoisonCount = fs.readdirSync(poisonBase).filter(f => f.endsWith('.json')).length;
-        } catch {}
+    try {
+      const dlqEntries = safeReaddirSync(dlqBase, { baseDir: meshDir, withFileTypes: true });
+      for (const entry of dlqEntries) {
+        if (entry.name.endsWith('.json') && isRegularFileEntrySync(dlqBase, entry)) {
+          dlqCount++;
+        }
       }
-    }
+    } catch {}
+
+    const poisonBase = path.join(dlqBase, 'poison');
+    try {
+      const poisonEntries = safeReaddirSync(poisonBase, { baseDir: meshDir, withFileTypes: true });
+      for (const entry of poisonEntries) {
+        if (entry.name.endsWith('.json') && isRegularFileEntrySync(poisonBase, entry)) {
+          dlqPoisonCount++;
+        }
+      }
+    } catch {}
 
     const locksBase = path.join(meshDir, 'locks');
-    if (fs.existsSync(locksBase)) {
-      try {
-        activeLocks = fs.readdirSync(locksBase).filter(f => f.endsWith('.lock')).length;
-      } catch {}
-    }
+    try {
+      const lockEntries = safeReaddirSync(locksBase, { baseDir: meshDir, withFileTypes: true });
+      for (const entry of lockEntries) {
+        if (entry.name.endsWith('.lock') && isNonSymlinkLockEntrySync(locksBase, entry)) {
+          activeLocks++;
+        }
+      }
+    } catch {}
 
     return {
       activeMailboxes,

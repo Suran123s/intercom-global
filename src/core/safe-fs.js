@@ -350,6 +350,40 @@ function tightenDirModeSync(dirPath, mode = DIR_MODE) {
   }
 }
 
+function getDirChainToTighten(dirPath, baseDir = null) {
+  const resolvedDir = path.resolve(dirPath);
+  const jail = resolveJailBase(resolvedDir, baseDir);
+  if (!jail || !isPathInsideOrEqual(resolvedDir, jail.confinementBase)) {
+    return [resolvedDir];
+  }
+  const { confinementBase } = jail;
+  const rel = path.relative(confinementBase, resolvedDir);
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  const dirs = [confinementBase];
+  let current = confinementBase;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    dirs.push(current);
+  }
+  return dirs;
+}
+
+async function tightenDirChain(dirPath, mode = DIR_MODE, baseDir = null) {
+  if (IS_WIN) return;
+  const dirs = getDirChainToTighten(dirPath, baseDir);
+  for (const dir of dirs) {
+    await tightenDirMode(dir, mode);
+  }
+}
+
+function tightenDirChainSync(dirPath, mode = DIR_MODE, baseDir = null) {
+  if (IS_WIN) return;
+  const dirs = getDirChainToTighten(dirPath, baseDir);
+  for (const dir of dirs) {
+    tightenDirModeSync(dir, mode);
+  }
+}
+
 async function safeMkdir(dirPath, options = {}) {
   const recursive = options.recursive !== undefined ? Boolean(options.recursive) : true;
   const mode = options.mode !== undefined ? options.mode : DIR_MODE;
@@ -360,7 +394,7 @@ async function safeMkdir(dirPath, options = {}) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await fs.promises.mkdir(dirPath, { recursive: true, mode });
-        await tightenDirMode(dirPath, mode);
+        await tightenDirChain(dirPath, mode, baseDir);
         return;
       } catch (err) {
         if (err && err.code === 'ENOENT' && attempt < 2) {
@@ -388,10 +422,11 @@ function safeMkdirSync(dirPath, options = {}) {
   assertNoSymlinkPathSync(dirPath, baseDir);
   if (recursive) {
     fs.mkdirSync(dirPath, { recursive: true, mode });
+    tightenDirChainSync(dirPath, mode, baseDir);
   } else {
     fs.mkdirSync(dirPath, { mode });
+    tightenDirModeSync(dirPath, mode);
   }
-  tightenDirModeSync(dirPath, mode);
 }
 
 /**
@@ -530,6 +565,9 @@ async function safeWriteFile(filePath, data, encodingOrOpts = 'utf8') {
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | O_NOFOLLOW;
     handle = await fs.promises.open(filePath, flags, mode);
+    if (!IS_WIN) {
+      await handle.chmod(mode);
+    }
     await handle.writeFile(data, encoding);
   } catch (err) {
     if (err && err.code === 'ELOOP') {
@@ -566,6 +604,9 @@ function safeWriteFileSync(filePath, data, encodingOrOpts = 'utf8') {
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | O_NOFOLLOW;
     fd = fs.openSync(filePath, flags, mode);
+    if (!IS_WIN) {
+      fs.fchmodSync(fd, mode);
+    }
     fs.writeFileSync(fd, data, encoding);
   } catch (err) {
     if (err && err.code === 'ELOOP') {
@@ -602,6 +643,9 @@ async function safeAppendFile(filePath, data, encodingOrOpts = 'utf8') {
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW;
     handle = await fs.promises.open(filePath, flags, mode);
+    if (!IS_WIN) {
+      await handle.chmod(mode);
+    }
     await handle.writeFile(data, encoding);
   } catch (err) {
     if (err && err.code === 'ELOOP') {
@@ -638,6 +682,9 @@ function safeAppendFileSync(filePath, data, encodingOrOpts = 'utf8') {
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW;
     fd = fs.openSync(filePath, flags, mode);
+    if (!IS_WIN) {
+      fs.fchmodSync(fd, mode);
+    }
     fs.writeFileSync(fd, data, encoding);
   } catch (err) {
     if (err && err.code === 'ELOOP') {
@@ -678,37 +725,26 @@ function safeRenameSync(srcPath, destPath, options = {}) {
 }
 
 /**
- * Safely lists a directory after symlink verification on the path and its ancestors.
- * @param {string} dirPath
- * @param {object} [options]
- * @returns {Promise<string[]|fs.Dirent[]>}
- */
-async function safeReaddir(dirPath, options = {}) {
-  const opts = (options && typeof options === 'object') ? options : {};
-  const baseDir = opts.baseDir || null;
-  await assertNoSymlinkPath(dirPath, baseDir);
-  const fsOpts = {};
-  if (opts.withFileTypes !== undefined) fsOpts.withFileTypes = opts.withFileTypes;
-  if (opts.encoding !== undefined) fsOpts.encoding = opts.encoding;
-  if (opts.recursive !== undefined) fsOpts.recursive = opts.recursive;
-  return await fs.promises.readdir(dirPath, Object.keys(fsOpts).length > 0 ? fsOpts : undefined);
-}
-
-/**
  * Synchronous variant of safeReaddir.
  * @param {string} dirPath
- * @param {object} [options]
+ * @param {string|object} [options]
  * @returns {string[]|fs.Dirent[]}
  */
 function safeReaddirSync(dirPath, options = {}) {
-  const opts = (options && typeof options === 'object') ? options : {};
+  const opts = typeof options === 'string' ? { encoding: options } : (options || {});
   const baseDir = opts.baseDir || null;
   assertNoSymlinkPathSync(dirPath, baseDir);
-  const fsOpts = {};
-  if (opts.withFileTypes !== undefined) fsOpts.withFileTypes = opts.withFileTypes;
-  if (opts.encoding !== undefined) fsOpts.encoding = opts.encoding;
-  if (opts.recursive !== undefined) fsOpts.recursive = opts.recursive;
-  return fs.readdirSync(dirPath, Object.keys(fsOpts).length > 0 ? fsOpts : undefined);
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink()) {
+    throw new SecurityError(`Symlink rejected during readdir: "${dirPath}"`);
+  }
+  const readdirOpts = {};
+  if (opts.encoding !== undefined) readdirOpts.encoding = opts.encoding;
+  if (opts.withFileTypes !== undefined) readdirOpts.withFileTypes = opts.withFileTypes;
+  if (opts.recursive !== undefined) readdirOpts.recursive = opts.recursive;
+  return Object.keys(readdirOpts).length > 0
+    ? fs.readdirSync(dirPath, readdirOpts)
+    : fs.readdirSync(dirPath);
 }
 
 /**
@@ -856,6 +892,7 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
   const jail = resolveJailBase(resolvedTarget, baseDir);
 
   let dirStat = null;
+  const looseDirsToTighten = [];
 
   if (jail) {
     const { walkRoot, confinementBase } = jail;
@@ -897,6 +934,15 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
       if (isSamePath(walkRoot, resolvedDir)) {
         dirStat = baseRes.stat;
       }
+      if (
+        !IS_WIN &&
+        baseRes.stat.isDirectory() &&
+        (baseRes.stat.mode & 0o777) !== dirMode &&
+        isPathInsideOrEqual(walkRoot, confinementBase) &&
+        isPathInsideOrEqual(resolvedDir, walkRoot)
+      ) {
+        looseDirsToTighten.push(walkRoot);
+      }
     }
 
     for (let i = 1; i < pathsToCheck.length; i++) {
@@ -917,6 +963,15 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
       }
       if (isSamePath(p, resolvedDir)) {
         dirStat = res.stat;
+      }
+      if (
+        !IS_WIN &&
+        res.stat.isDirectory() &&
+        (res.stat.mode & 0o777) !== dirMode &&
+        isPathInsideOrEqual(p, confinementBase) &&
+        isPathInsideOrEqual(resolvedDir, p)
+      ) {
+        looseDirsToTighten.push(p);
       }
     }
 
@@ -966,7 +1021,7 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await fs.promises.mkdir(resolvedDir, { recursive: true, mode: dirMode });
-        await tightenDirMode(resolvedDir, dirMode);
+        await tightenDirChain(resolvedDir, dirMode, baseDir);
         break;
       } catch (err) {
         if (err && err.code === 'ENOENT' && attempt < 2) {
@@ -975,8 +1030,14 @@ async function _verifyAtomicTargetAndEnsureDir(dir, targetPath, baseDir, dirMode
         throw err;
       }
     }
-  } else if (!IS_WIN && dirStat.isDirectory() && (dirStat.mode & 0o777) !== dirMode) {
-    await fs.promises.chmod(resolvedDir, dirMode);
+  } else if (!IS_WIN) {
+    if (looseDirsToTighten.length > 0) {
+      for (const looseDir of looseDirsToTighten) {
+        await tightenDirMode(looseDir, dirMode);
+      }
+    } else if (!jail && dirStat.isDirectory() && (dirStat.mode & 0o777) !== dirMode) {
+      await tightenDirMode(resolvedDir, dirMode);
+    }
   }
 }
 

@@ -44,6 +44,11 @@ const {
   atomicWriteFileSync,
   clearChannel
 } = require('../src/core/mesh');
+const {
+  safeWriteFileSync,
+  safeReaddirSync,
+  safeAtomicWriteFile
+} = require('../src/core/safe-fs');
 const { MessageEnvelope } = require('../src/core/message');
 const { registerAgent, unregisterAgent, getAgentState } = require('../src/core/registry');
 const {
@@ -1388,5 +1393,120 @@ test('Safe FS: safeLstat and safeReaddir enforce baseDir confinement and reject 
     () => safeReaddir(linkedDir, { baseDir: meshDir }),
     (err) => err instanceof SecurityError
   );
+});
+
+test('Safe FS: safeWriteFile, safeWriteFileSync, safeAppendFile, and safeAppendFileSync tighten pre-existing 0o644 files to 0o600 on POSIX', async (t) => {
+  if (process.platform === 'win32') return;
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-fchmod-');
+
+  const targets = [
+    { name: 'write-async.txt', fn: (p) => safeWriteFile(p, 'updated-async', { baseDir: meshDir }) },
+    { name: 'write-sync.txt', fn: (p) => safeWriteFileSync(p, 'updated-sync', { baseDir: meshDir }) },
+    { name: 'append-async.txt', fn: (p) => safeAppendFile(p, '\nappended-async', { baseDir: meshDir }) },
+    { name: 'append-sync.txt', fn: (p) => safeAppendFileSync(p, '\nappended-sync', { baseDir: meshDir }) }
+  ];
+
+  for (const { name, fn } of targets) {
+    const filePath = path.join(meshDir, name);
+    fs.writeFileSync(filePath, 'initial', { mode: 0o644 });
+    fs.chmodSync(filePath, 0o644);
+    assert.strictEqual(fs.lstatSync(filePath).mode & 0o777, 0o644, `${name} should start at 0o644`);
+
+    await fn(filePath);
+    const modeAfter = fs.lstatSync(filePath).mode & 0o777;
+    assert.strictEqual(modeAfter, 0o600, `${name} must be tightened to 0o600, got 0o${modeAfter.toString(8)}`);
+  }
+});
+
+test('Safe FS: recursive safeMkdir, safeMkdirSync, and safeAtomicWriteFile tighten intermediate directories inside baseDir without modifying directories outside baseDir', async (t) => {
+  if (process.platform === 'win32') return;
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-dirchain-');
+
+  const outsideParent = path.join(root, 'outside-parent');
+  fs.mkdirSync(outsideParent, { recursive: true, mode: 0o755 });
+  fs.chmodSync(outsideParent, 0o755);
+
+  // 1. Async recursive safeMkdir
+  const asyncBase = path.join(outsideParent, 'async-base');
+  const asyncMid = path.join(asyncBase, 'mid-a', 'mid-b');
+  fs.mkdirSync(asyncMid, { recursive: true, mode: 0o755 });
+  fs.chmodSync(asyncBase, 0o755);
+  fs.chmodSync(path.join(asyncBase, 'mid-a'), 0o755);
+  fs.chmodSync(asyncMid, 0o755);
+
+  const asyncLeaf = path.join(asyncMid, 'leaf');
+  await safeMkdir(asyncLeaf, { recursive: true, baseDir: asyncBase });
+
+  assert.strictEqual(fs.lstatSync(outsideParent).mode & 0o777, 0o755, 'Directory outside baseDir must remain untouched');
+  assert.strictEqual(fs.lstatSync(asyncBase).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(path.join(asyncBase, 'mid-a')).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(asyncMid).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(asyncLeaf).mode & 0o777, 0o700);
+
+  // 2. Sync recursive safeMkdirSync
+  const syncBase = path.join(outsideParent, 'sync-base');
+  const syncMid = path.join(syncBase, 'mid-x', 'mid-y');
+  fs.mkdirSync(syncMid, { recursive: true, mode: 0o755 });
+  fs.chmodSync(syncBase, 0o755);
+  fs.chmodSync(path.join(syncBase, 'mid-x'), 0o755);
+  fs.chmodSync(syncMid, 0o755);
+
+  const syncLeaf = path.join(syncMid, 'leaf');
+  safeMkdirSync(syncLeaf, { recursive: true, baseDir: syncBase });
+
+  assert.strictEqual(fs.lstatSync(outsideParent).mode & 0o777, 0o755, 'Directory outside baseDir must remain untouched');
+  assert.strictEqual(fs.lstatSync(syncBase).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(path.join(syncBase, 'mid-x')).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(syncMid).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(syncLeaf).mode & 0o777, 0o700);
+
+  // 3. safeAtomicWriteFile (_verifyAtomicTargetAndEnsureDir) tightens intermediate dirs inside meshDir
+  const atomicMid = path.join(meshDir, 'atomic-a', 'atomic-b');
+  fs.mkdirSync(atomicMid, { recursive: true, mode: 0o755 });
+  fs.chmodSync(path.join(meshDir, 'atomic-a'), 0o755);
+  fs.chmodSync(atomicMid, 0o755);
+
+  await safeAtomicWriteFile(path.join(atomicMid, 'nested', 'data.json'), '{"ok":true}', { baseDir: meshDir });
+  assert.strictEqual(fs.lstatSync(path.join(meshDir, 'atomic-a')).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(atomicMid).mode & 0o777, 0o700);
+  assert.strictEqual(fs.lstatSync(path.join(atomicMid, 'nested')).mode & 0o777, 0o700);
+});
+
+test('Safe FS: single safeReaddir declaration and string encoding support for safeReaddir and safeReaddirSync', async (t) => {
+  const safeFsSrc = fs.readFileSync(path.resolve(__dirname, '../src/core/safe-fs.js'), 'utf8');
+  const decls = safeFsSrc.match(/async\s+function\s+safeReaddir\s*\(/g) || [];
+  assert.strictEqual(decls.length, 1, `Expected exactly 1 safeReaddir declaration in src/core/safe-fs.js, found ${decls.length}`);
+
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-readdir-enc-');
+  const subDir = path.join(meshDir, 'enc-dir');
+  fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(subDir, 'item.json'), '{}', 'utf8');
+
+  // String encoding options ('utf8' and 'buffer') work for both async and sync variants
+  const asyncUtf8 = await safeReaddir(subDir, 'utf8');
+  const syncUtf8 = safeReaddirSync(subDir, 'utf8');
+  assert.deepStrictEqual(asyncUtf8, ['item.json']);
+  assert.deepStrictEqual(syncUtf8, ['item.json']);
+
+  const asyncBuf = await safeReaddir(subDir, 'buffer');
+  const syncBuf = safeReaddirSync(subDir, 'buffer');
+  assert.strictEqual(asyncBuf.length, 1);
+  assert.strictEqual(Buffer.isBuffer(asyncBuf[0]), true);
+  assert.strictEqual(asyncBuf[0].toString('utf8'), 'item.json');
+  assert.strictEqual(syncBuf.length, 1);
+  assert.strictEqual(Buffer.isBuffer(syncBuf[0]), true);
+  assert.strictEqual(syncBuf[0].toString('utf8'), 'item.json');
+
+  if (process.platform !== 'win32') {
+    const outsideDir = path.join(root, 'outside-enc');
+    fs.mkdirSync(path.join(outsideDir, 'child'), { recursive: true, mode: 0o700 });
+    const linkedDir = path.join(meshDir, 'linked-enc');
+    fs.symlinkSync(outsideDir, linkedDir, 'dir');
+
+    await assert.rejects(() => safeReaddir(linkedDir, 'utf8'), (err) => err instanceof SecurityError);
+    assert.throws(() => safeReaddirSync(linkedDir, 'utf8'), (err) => err instanceof SecurityError);
+    await assert.rejects(() => safeReaddir(path.join(linkedDir, 'child'), 'utf8'), (err) => err instanceof SecurityError);
+    assert.throws(() => safeReaddirSync(path.join(linkedDir, 'child'), 'utf8'), (err) => err instanceof SecurityError);
+  }
 });
 
