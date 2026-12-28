@@ -524,3 +524,151 @@ test('Python antigravity-sdk.py check_inbox legacy fallback suppresses expired/t
   assert.strictEqual(secondRun.length, 1);
   assert.strictEqual(String(secondRun[0].id), '2002');
 });
+
+test('Python antigravity-sdk.py check_inbox preserves raw payload and extracts message from string, interrupt reason, content, and top-level fields', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-py-payloads-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const agent = 'antigravity';
+  const now = Date.now();
+
+  const globalInbox = path.join(meshDir, 'inbox', agent);
+  const workspaceInbox = path.join(workspaceRoot, '.agents', 'mesh', 'inbox', agent);
+  fs.mkdirSync(globalInbox, { recursive: true });
+  fs.mkdirSync(workspaceInbox, { recursive: true });
+
+  const interruptPayload = {
+    action: 'ABORT_ACTIVE_TASK',
+    reason: 'Operator halted task via Tier 3 mesh fallback',
+    timestamp: new Date(now).toISOString()
+  };
+
+  // 1. CRITICAL interrupt envelope from interrupter.js Tier 3 fallback
+  fs.writeFileSync(
+    path.join(globalInbox, `${now + 1}_py-interrupt.json`),
+    JSON.stringify({
+      id: 'py-interrupt',
+      sender: 'interrupter',
+      recipient: agent,
+      type: 'interrupt',
+      priority: 'CRITICAL',
+      epochMs: now + 1,
+      timestamp: new Date(now + 1).toISOString(),
+      payload: interruptPayload
+    }, null, 2),
+    'utf8'
+  );
+
+  // 2. Plain string payload
+  fs.writeFileSync(
+    path.join(globalInbox, `${now + 2}_py-string.json`),
+    JSON.stringify({
+      id: 'py-string',
+      sender: 'peer-agent',
+      recipient: agent,
+      type: 'task_dispatch',
+      priority: 'NORMAL',
+      epochMs: now + 2,
+      timestamp: new Date(now + 2).toISOString(),
+      payload: 'Plain string task instructions'
+    }, null, 2),
+    'utf8'
+  );
+
+  // 3. Object payload with content key
+  const contentPayload = { content: 'Structured content body', meta: { step: 2 } };
+  fs.writeFileSync(
+    path.join(globalInbox, `${now + 3}_py-content.json`),
+    JSON.stringify({
+      id: 'py-content',
+      sender: 'peer-agent',
+      recipient: agent,
+      epochMs: now + 3,
+      payload: contentPayload
+    }, null, 2),
+    'utf8'
+  );
+
+  // 4. Top-level reason fallback without payload
+  fs.writeFileSync(
+    path.join(globalInbox, `${now + 4}_py-toplevel.json`),
+    JSON.stringify({
+      id: 'py-toplevel',
+      from: 'operator',
+      epochMs: now + 4,
+      reason: 'Top-level abort reason'
+    }, null, 2),
+    'utf8'
+  );
+
+  // 5. Reverse-order workspace suppression: unread in global, COMPLETED in workspace
+  fs.writeFileSync(
+    path.join(globalInbox, `${now + 5}_py-ws-suppressed.json`),
+    JSON.stringify({
+      id: 'py-ws-suppressed',
+      sender: 'supervisor',
+      recipient: agent,
+      epochMs: now + 5,
+      read: false,
+      payload: { message: 'should be retracted' }
+    }, null, 2),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(workspaceInbox, `${now + 5}_py-ws-suppressed.json`),
+    JSON.stringify({
+      id: 'py-ws-suppressed',
+      sender: 'supervisor',
+      recipient: agent,
+      epochMs: now + 5,
+      status: 'COMPLETED',
+      payload: { message: 'completed in workspace' }
+    }, null, 2),
+    'utf8'
+  );
+
+  const pyCode = [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location("ag_sdk", ${JSON.stringify(PY_SDK_PATH)})`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    `msgs = mod.check_inbox(${JSON.stringify(agent)})`,
+    'print(json.dumps(msgs))'
+  ].join('\n');
+  const out = execFileSync('python3', ['-B', '-c', pyCode], {
+    cwd: workspaceRoot,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir, PYTHONDONTWRITEBYTECODE: '1' },
+    encoding: 'utf8'
+  });
+  const msgs = JSON.parse(out.trim());
+  const byId = new Map(msgs.map((m) => [m.id, m]));
+
+  assert.strictEqual(byId.has('py-ws-suppressed'), false, 'Workspace-suppressed message must be retracted');
+  assert.strictEqual(msgs.length, 4);
+
+  const intMsg = byId.get('py-interrupt');
+  assert.ok(intMsg);
+  assert.strictEqual(intMsg.message, interruptPayload.reason);
+  assert.deepStrictEqual(intMsg.payload, interruptPayload);
+  assert.strictEqual(intMsg.priority, 'CRITICAL');
+  assert.strictEqual(intMsg.type, 'interrupt');
+  assert.strictEqual(intMsg.from, 'interrupter');
+  assert.strictEqual(intMsg.sender, 'interrupter');
+  assert.ok(intMsg.file);
+
+  const strMsg = byId.get('py-string');
+  assert.ok(strMsg);
+  assert.strictEqual(strMsg.message, 'Plain string task instructions');
+  assert.strictEqual(strMsg.payload, 'Plain string task instructions');
+
+  const contentMsg = byId.get('py-content');
+  assert.ok(contentMsg);
+  assert.strictEqual(contentMsg.message, 'Structured content body');
+  assert.deepStrictEqual(contentMsg.payload, contentPayload);
+
+  const topMsg = byId.get('py-toplevel');
+  assert.ok(topMsg);
+  assert.strictEqual(topMsg.message, 'Top-level abort reason');
+  assert.strictEqual(topMsg.payload, null);
+});
+

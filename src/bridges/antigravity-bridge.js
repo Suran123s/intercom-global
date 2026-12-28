@@ -401,6 +401,7 @@ async function routeMessageToAntigravity(messageData, options = {}) {
 }
 
 const TERMINAL_ENVELOPE_STATUSES = new Set(['COMPLETED', 'ACKNOWLEDGED']);
+const MAX_AG_FILE_CACHE_ENTRIES = 10000;
 
 function buildFileFingerprint(stat) {
   if (!stat || typeof stat !== 'object') return null;
@@ -420,6 +421,26 @@ function fingerprintsMatch(a, b) {
     a.size === b.size &&
     a.ino === b.ino
   );
+}
+
+function getCachedEnvelope(filePath, fingerprint) {
+  const cached = agFileCache.get(filePath);
+  if (cached && fingerprintsMatch(cached.fingerprint, fingerprint)) {
+    agFileCache.delete(filePath);
+    agFileCache.set(filePath, cached);
+    return cached;
+  }
+  return null;
+}
+
+function setCachedEnvelope(filePath, fingerprint, message) {
+  if (agFileCache.has(filePath)) {
+    agFileCache.delete(filePath);
+  } else if (agFileCache.size >= MAX_AG_FILE_CACHE_ENTRIES) {
+    const oldest = agFileCache.keys().next().value;
+    if (oldest !== undefined) agFileCache.delete(oldest);
+  }
+  agFileCache.set(filePath, { fingerprint, message });
 }
 
 function invalidateCachedEnvelope(dir, filePath) {
@@ -451,8 +472,8 @@ function readAntigravityInboxSync(options = {}) {
     meshDir,
     ttlMs: options && options.tombstoneTtlMs
   });
-  const seenIds = new Set();
-  const messages = [];
+  const suppressedIds = new Set();
+  const candidates = [];
 
   for (const { dir, baseDir } of targets) {
     try {
@@ -503,37 +524,30 @@ function readAntigravityInboxSync(options = {}) {
             continue;
           }
           const fileFingerprint = buildFileFingerprint(fileStat);
-          const cachedFile = agFileCache.get(filePath);
+          const cachedFile = getCachedEnvelope(filePath, fileFingerprint);
           let parsed;
-          if (cachedFile && fingerprintsMatch(cachedFile.fingerprint, fileFingerprint)) {
+          if (cachedFile) {
             parsed = cachedFile.message;
           } else {
             const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
             parsed = JSON.parse(content);
             if (!isPlainObject(parsed)) continue;
-            if (agFileCache.size > 2000) {
-              const oldest = agFileCache.keys().next().value;
-              agFileCache.delete(oldest);
-            }
-            agFileCache.set(filePath, { fingerprint: fileFingerprint, message: parsed });
+            setCachedEnvelope(filePath, fileFingerprint, parsed);
           }
           if (isPlainObject(parsed) && parsed.id) {
             const msgIdStr = String(parsed.id);
             const fileMsgId = extractMessageIdFromFilename(file);
             if ((fileMsgId && tombstones.has(fileMsgId)) || tombstones.has(msgIdStr)) {
-              seenIds.add(msgIdStr);
-              if (fileMsgId) seenIds.add(fileMsgId);
+              suppressedIds.add(msgIdStr);
+              if (fileMsgId) suppressedIds.add(fileMsgId);
               continue;
             }
             if (isSuppressedAntigravityEnvelope(parsed, now)) {
-              seenIds.add(msgIdStr);
-              if (fileMsgId) seenIds.add(fileMsgId);
+              suppressedIds.add(msgIdStr);
+              if (fileMsgId) suppressedIds.add(fileMsgId);
               continue;
             }
-            if (!seenIds.has(msgIdStr)) {
-              seenIds.add(msgIdStr);
-              messages.push(parsed);
-            }
+            candidates.push({ msgIdStr, fileMsgId, parsed });
           }
         } catch (err) {
           if (err instanceof SecurityError) throw err;
@@ -546,6 +560,25 @@ function readAntigravityInboxSync(options = {}) {
       agInboxDirCache.delete(dir);
       recordAntigravityError('inbox_dir_read_error', 'readAntigravityInboxSync', dir, err);
     }
+  }
+
+  const seenIds = new Set();
+  const messages = [];
+  for (const { msgIdStr, fileMsgId, parsed } of candidates) {
+    if (
+      suppressedIds.has(msgIdStr) ||
+      (fileMsgId && suppressedIds.has(fileMsgId)) ||
+      tombstones.has(msgIdStr) ||
+      (fileMsgId && tombstones.has(fileMsgId))
+    ) {
+      continue;
+    }
+    if (seenIds.has(msgIdStr) || (fileMsgId && seenIds.has(fileMsgId))) {
+      continue;
+    }
+    seenIds.add(msgIdStr);
+    if (fileMsgId) seenIds.add(fileMsgId);
+    messages.push(parsed);
   }
 
   messages.sort((a, b) => (a.epochMs || 0) - (b.epochMs || 0));
@@ -670,15 +703,42 @@ async function syncDualMailboxes(options = {}) {
   const { dir: workspaceDir, baseDir: workspaceBaseDir } = workspaceTarget;
   const meshDir = path.resolve((options && options.meshDir) || getMeshDir());
 
-  return await withLock('antigravity_dual_sync', async () => {
+  const lockOptions = { meshDir, renew: true };
+  if (options && Number.isFinite(options.ttlMs) && options.ttlMs > 0) {
+    lockOptions.ttlMs = options.ttlMs;
+  }
+  if (options && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+    lockOptions.timeoutMs = options.timeoutMs;
+  }
+  if (options && Number.isFinite(options.renewIntervalMs) && options.renewIntervalMs > 0) {
+    lockOptions.renewIntervalMs = options.renewIntervalMs;
+  }
+
+  return await withLock('antigravity_dual_sync', async (lockHandle) => {
     const now = Date.now();
     const tombstones = await readAckTombstones('antigravity', { meshDir, ttlMs: options && options.tombstoneTtlMs });
 
-    try {
-      await assertNoSymlinkPath(globalDir, globalBaseDir);
-      if (!fs.existsSync(globalDir)) {
-        await safeMkdir(globalDir, { recursive: true, mode: DIR_MODE, baseDir: globalBaseDir });
+    const ensureMailboxDirAsync = async (dir, baseDir) => {
+      await assertNoSymlinkPath(dir, baseDir);
+      let dirStat = null;
+      try {
+        dirStat = await fs.promises.lstat(dir);
+      } catch (statErr) {
+        if (!statErr || statErr.code !== 'ENOENT') throw statErr;
       }
+      if (!dirStat) {
+        if (lockHandle && lockHandle.leaseLost) return false;
+        await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir });
+      } else if (dirStat.isSymbolicLink()) {
+        throw new SecurityError(`Symlink rejected in syncDualMailboxes: "${dir}"`);
+      } else if (!dirStat.isDirectory()) {
+        throw Object.assign(new Error(`Expected directory at "${dir}"`), { code: 'ENOTDIR' });
+      }
+      return true;
+    };
+
+    try {
+      if (!(await ensureMailboxDirAsync(globalDir, globalBaseDir))) return report;
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxes', globalDir, err);
@@ -686,10 +746,7 @@ async function syncDualMailboxes(options = {}) {
     }
 
     try {
-      await assertNoSymlinkPath(workspaceDir, workspaceBaseDir);
-      if (!fs.existsSync(workspaceDir)) {
-        await safeMkdir(workspaceDir, { recursive: true, mode: DIR_MODE, baseDir: workspaceBaseDir });
-      }
+      if (!(await ensureMailboxDirAsync(workspaceDir, workspaceBaseDir))) return report;
     } catch (err) {
       if (err instanceof SecurityError) throw err;
       recordAntigravityError('sync_dir_prepare_error', 'syncDualMailboxes', workspaceDir, err);
@@ -728,9 +785,33 @@ async function syncDualMailboxes(options = {}) {
       let unlinked = false;
       await retryNtfsOperation(async () => {
         await assertNoSymlinkPath(filePath, baseDir);
-        if (fs.existsSync(filePath)) {
+        let st;
+        try {
+          st = await fs.promises.lstat(filePath);
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return;
+          }
+          throw statErr;
+        }
+        if (st.isSymbolicLink()) {
+          agFileCache.delete(filePath);
+          throw new SecurityError(`Symlink rejected during unlink: "${filePath}"`);
+        }
+        if (!st.isFile()) {
+          agFileCache.delete(filePath);
+          return;
+        }
+        try {
           await fs.promises.unlink(filePath);
           unlinked = true;
+        } catch (unlinkErr) {
+          if (unlinkErr && unlinkErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return;
+          }
+          throw unlinkErr;
         }
       });
       if (unlinked) invalidateCachedEnvelope(dir, filePath);
@@ -739,17 +820,71 @@ async function syncDualMailboxes(options = {}) {
 
     const readEnvelopeAsync = async (filePath, baseDir) => {
       try {
+        await assertNoSymlinkPath(filePath, baseDir);
+        let fileStat;
+        try {
+          fileStat = await fs.promises.lstat(filePath);
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return { ok: false, content: null, parsed: null };
+          }
+          throw statErr;
+        }
+        if (fileStat.isSymbolicLink()) {
+          agFileCache.delete(filePath);
+          throw new SecurityError(`Symlink rejected in syncDualMailboxes: "${filePath}"`);
+        }
+        if (!fileStat.isFile()) {
+          agFileCache.delete(filePath);
+          return { ok: false, content: null, parsed: null };
+        }
+        const fileFingerprint = buildFileFingerprint(fileStat);
+        const cachedFile = getCachedEnvelope(filePath, fileFingerprint);
+        if (cachedFile) {
+          return { ok: true, content: null, parsed: cachedFile.message };
+        }
         const content = await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir }));
         const parsed = JSON.parse(content);
+        if (isPlainObject(parsed)) {
+          setCachedEnvelope(filePath, fileFingerprint, parsed);
+        } else {
+          agFileCache.delete(filePath);
+        }
         return { ok: true, content, parsed };
       } catch (err) {
-        if (err instanceof SecurityError) throw err;
+        if (err instanceof SecurityError) {
+          agFileCache.delete(filePath);
+          throw err;
+        }
+        agFileCache.delete(filePath);
+        if (err && err.code === 'ENOENT') {
+          return { ok: false, content: null, parsed: null };
+        }
         recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxes', filePath, err);
         return { ok: false, content: null, parsed: null };
       }
     };
 
+    const readRawEnvelopeAsync = async (filePath, baseDir) => {
+      try {
+        await assertNoSymlinkPath(filePath, baseDir);
+        return await retryNtfsOperation(() => safeReadFile(filePath, 'utf8', { baseDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) {
+          agFileCache.delete(filePath);
+          throw err;
+        }
+        agFileCache.delete(filePath);
+        if (err && err.code === 'ENOENT') return null;
+        recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxes', filePath, err);
+        return null;
+      }
+    };
+
     for (const f of allFiles) {
+      if (lockHandle && lockHandle.leaseLost) break;
+
       const inGlobal = gSet.has(f);
       const inWorkspace = wSet.has(f);
       const globalPath = path.join(globalDir, f);
@@ -759,6 +894,7 @@ async function syncDualMailboxes(options = {}) {
       // Fast path: filename-level tombstone check
       if (fileMsgId && tombstones.has(fileMsgId)) {
         if (inGlobal) {
+          if (lockHandle && lockHandle.leaseLost) break;
           try {
             if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
               report.prunedTombstoned++;
@@ -769,6 +905,7 @@ async function syncDualMailboxes(options = {}) {
           }
         }
         if (inWorkspace) {
+          if (lockHandle && lockHandle.leaseLost) break;
           try {
             if (await unlinkSafeAsync(workspaceDir, workspacePath, workspaceBaseDir)) {
               report.prunedTombstoned++;
@@ -804,6 +941,7 @@ async function syncDualMailboxes(options = {}) {
       if (plan.noop) continue;
 
       if (plan.unlinkGlobal) {
+        if (lockHandle && lockHandle.leaseLost) break;
         try {
           if (await unlinkSafeAsync(globalDir, globalPath, globalBaseDir)) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
@@ -815,6 +953,7 @@ async function syncDualMailboxes(options = {}) {
       }
 
       if (plan.unlinkWorkspace) {
+        if (lockHandle && lockHandle.leaseLost) break;
         try {
           if (await unlinkSafeAsync(workspaceDir, workspacePath, workspaceBaseDir)) {
             if (plan.reason === 'tombstoned') report.prunedTombstoned++;
@@ -827,8 +966,15 @@ async function syncDualMailboxes(options = {}) {
       }
 
       if (plan.copyToWorkspace !== undefined) {
+        if (lockHandle && lockHandle.leaseLost) break;
         try {
-          await atomicWriteFile(workspacePath, plan.copyToWorkspace, { baseDir: workspaceBaseDir });
+          let rawToCopy = plan.copyToWorkspace;
+          if (rawToCopy === null) {
+            rawToCopy = await readRawEnvelopeAsync(globalPath, globalBaseDir);
+            if (rawToCopy === null) continue;
+          }
+          if (lockHandle && lockHandle.leaseLost) break;
+          await atomicWriteFile(workspacePath, rawToCopy, { baseDir: workspaceBaseDir });
           invalidateCachedEnvelope(workspaceDir, workspacePath);
           report.copiedToWorkspace++;
           report.syncedCount++;
@@ -840,8 +986,15 @@ async function syncDualMailboxes(options = {}) {
       }
 
       if (plan.copyToGlobal !== undefined) {
+        if (lockHandle && lockHandle.leaseLost) break;
         try {
-          await atomicWriteFile(globalPath, plan.copyToGlobal, { baseDir: globalBaseDir });
+          let rawToCopy = plan.copyToGlobal;
+          if (rawToCopy === null) {
+            rawToCopy = await readRawEnvelopeAsync(workspacePath, workspaceBaseDir);
+            if (rawToCopy === null) continue;
+          }
+          if (lockHandle && lockHandle.leaseLost) break;
+          await atomicWriteFile(globalPath, rawToCopy, { baseDir: globalBaseDir });
           invalidateCachedEnvelope(globalDir, globalPath);
           report.copiedToGlobal++;
           report.syncedCount++;
@@ -859,7 +1012,7 @@ async function syncDualMailboxes(options = {}) {
     }
 
     return report;
-  }, { meshDir });
+  }, lockOptions);
 }
 
 /**
@@ -937,9 +1090,33 @@ function syncDualMailboxesSync(options = {}) {
       let unlinked = false;
       retryNtfsOperationSync(() => {
         assertNoSymlinkPathSync(filePath, baseDir);
-        if (fs.existsSync(filePath)) {
+        let st;
+        try {
+          st = fs.lstatSync(filePath);
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return;
+          }
+          throw statErr;
+        }
+        if (st.isSymbolicLink()) {
+          agFileCache.delete(filePath);
+          throw new SecurityError(`Symlink rejected during unlink: "${filePath}"`);
+        }
+        if (!st.isFile()) {
+          agFileCache.delete(filePath);
+          return;
+        }
+        try {
           fs.unlinkSync(filePath);
           unlinked = true;
+        } catch (unlinkErr) {
+          if (unlinkErr && unlinkErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return;
+          }
+          throw unlinkErr;
         }
       });
       if (unlinked) invalidateCachedEnvelope(dir, filePath);
@@ -948,13 +1125,65 @@ function syncDualMailboxesSync(options = {}) {
 
     const readEnvelopeSync = (filePath, baseDir) => {
       try {
+        assertNoSymlinkPathSync(filePath, baseDir);
+        let fileStat;
+        try {
+          fileStat = fs.lstatSync(filePath);
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            agFileCache.delete(filePath);
+            return { ok: false, content: null, parsed: null };
+          }
+          throw statErr;
+        }
+        if (fileStat.isSymbolicLink()) {
+          agFileCache.delete(filePath);
+          throw new SecurityError(`Symlink rejected in syncDualMailboxesSync: "${filePath}"`);
+        }
+        if (!fileStat.isFile()) {
+          agFileCache.delete(filePath);
+          return { ok: false, content: null, parsed: null };
+        }
+        const fileFingerprint = buildFileFingerprint(fileStat);
+        const cachedFile = getCachedEnvelope(filePath, fileFingerprint);
+        if (cachedFile) {
+          return { ok: true, content: null, parsed: cachedFile.message };
+        }
         const content = retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
         const parsed = JSON.parse(content);
+        if (isPlainObject(parsed)) {
+          setCachedEnvelope(filePath, fileFingerprint, parsed);
+        } else {
+          agFileCache.delete(filePath);
+        }
         return { ok: true, content, parsed };
       } catch (err) {
-        if (err instanceof SecurityError) throw err;
+        if (err instanceof SecurityError) {
+          agFileCache.delete(filePath);
+          throw err;
+        }
+        agFileCache.delete(filePath);
+        if (err && err.code === 'ENOENT') {
+          return { ok: false, content: null, parsed: null };
+        }
         recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxesSync', filePath, err);
         return { ok: false, content: null, parsed: null };
+      }
+    };
+
+    const readRawEnvelopeSync = (filePath, baseDir) => {
+      try {
+        assertNoSymlinkPathSync(filePath, baseDir);
+        return retryNtfsOperationSync(() => safeReadFileSync(filePath, 'utf8', { baseDir }));
+      } catch (err) {
+        if (err instanceof SecurityError) {
+          agFileCache.delete(filePath);
+          throw err;
+        }
+        agFileCache.delete(filePath);
+        if (err && err.code === 'ENOENT') return null;
+        recordAntigravityError('sync_envelope_read_error', 'syncDualMailboxesSync', filePath, err);
+        return null;
       }
     };
 
@@ -1036,7 +1265,12 @@ function syncDualMailboxesSync(options = {}) {
 
       if (plan.copyToWorkspace !== undefined) {
         try {
-          atomicWriteFileSync(workspacePath, plan.copyToWorkspace, { baseDir: workspaceBaseDir });
+          let rawToCopy = plan.copyToWorkspace;
+          if (rawToCopy === null) {
+            rawToCopy = readRawEnvelopeSync(globalPath, globalBaseDir);
+            if (rawToCopy === null) continue;
+          }
+          atomicWriteFileSync(workspacePath, rawToCopy, { baseDir: workspaceBaseDir });
           invalidateCachedEnvelope(workspaceDir, workspacePath);
           report.copiedToWorkspace++;
           report.syncedCount++;
@@ -1049,7 +1283,12 @@ function syncDualMailboxesSync(options = {}) {
 
       if (plan.copyToGlobal !== undefined) {
         try {
-          atomicWriteFileSync(globalPath, plan.copyToGlobal, { baseDir: globalBaseDir });
+          let rawToCopy = plan.copyToGlobal;
+          if (rawToCopy === null) {
+            rawToCopy = readRawEnvelopeSync(workspacePath, workspaceBaseDir);
+            if (rawToCopy === null) continue;
+          }
+          atomicWriteFileSync(globalPath, rawToCopy, { baseDir: globalBaseDir });
           invalidateCachedEnvelope(globalDir, globalPath);
           report.copiedToGlobal++;
           report.syncedCount++;

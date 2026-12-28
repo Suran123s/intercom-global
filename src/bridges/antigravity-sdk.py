@@ -811,13 +811,39 @@ def _is_suppressed_envelope(data: dict, now_ms: float) -> bool:
     return False
 
 
+def _extract_message_text(data: dict) -> str:
+    if not isinstance(data, dict):
+        return ""
+    payload = data.get("payload")
+    if isinstance(payload, str):
+        if payload:
+            return payload
+    elif isinstance(payload, dict):
+        for key in ("message", "content", "reason"):
+            val = payload.get(key)
+            if isinstance(val, str):
+                if val:
+                    return val
+            elif val is not None:
+                return str(val)
+    for key in ("message", "content", "reason"):
+        val = data.get(key)
+        if isinstance(val, str):
+            if val:
+                return val
+        elif val is not None:
+            return str(val)
+    return ""
+
+
 def check_inbox(
     agent_name="antigravity",
     lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS,
     lock_ttl_ms=DEFAULT_WITH_LOCK_TTL_MS,
 ):
     unread = []
-    seen_ids = set()
+    suppressed_ids = set()
+    candidates = []
     now_ms = time.time() * 1000.0
     mesh_dir = get_mesh_dir()
     validated_agent = validate_agent_name(agent_name)
@@ -863,6 +889,7 @@ def check_inbox(
                 continue
             file_msg_id = _extract_message_id_from_filename(json_file.name)
             if file_msg_id and file_msg_id in tombstones:
+                suppressed_ids.add(file_msg_id)
                 continue
             try:
                 data = _safe_read_json(json_file, root_anchor)
@@ -870,40 +897,53 @@ def check_inbox(
                     continue
                 msg_id = data.get("id") or data.get("messageId") or json_file.stem
                 msg_id_str = str(msg_id)
-                if msg_id_str in tombstones:
-                    seen_ids.add(msg_id_str)
+                if msg_id_str in tombstones or (file_msg_id and file_msg_id in tombstones):
+                    suppressed_ids.add(msg_id_str)
                     if file_msg_id:
-                        seen_ids.add(file_msg_id)
+                        suppressed_ids.add(file_msg_id)
                     continue
                 if _is_suppressed_envelope(data, now_ms):
-                    seen_ids.add(msg_id_str)
+                    suppressed_ids.add(msg_id_str)
                     if file_msg_id:
-                        seen_ids.add(file_msg_id)
+                        suppressed_ids.add(file_msg_id)
                     continue
-                if msg_id_str in seen_ids:
-                    continue
-                seen_ids.add(msg_id_str)
-
-                sender = data.get("sender") or data.get("from") or "unknown"
-                payload = data.get("payload")
-                if isinstance(payload, dict) and "message" in payload:
-                    body = payload["message"]
-                else:
-                    body = data.get("message") or data.get("content") or ""
-
-                unread.append({
-                    "id": msg_id,
-                    "from": sender,
-                    "sender": sender,
-                    "message": body,
-                    "type": data.get("type", "task_dispatch"),
-                    "priority": data.get("priority", "NORMAL"),
-                    "timestamp": data.get("timestamp"),
-                    "file": str(json_file)
-                })
+                candidates.append((msg_id_str, file_msg_id, msg_id, data, json_file))
             except Exception:
                 # ignore malformed or unsafe files
                 continue
+
+    unread_ids = set()
+    for msg_id_str, file_msg_id, msg_id, data, json_file in candidates:
+        if (
+            msg_id_str in suppressed_ids
+            or (file_msg_id and file_msg_id in suppressed_ids)
+            or msg_id_str in tombstones
+            or (file_msg_id and file_msg_id in tombstones)
+        ):
+            continue
+        if msg_id_str in unread_ids or (file_msg_id and file_msg_id in unread_ids):
+            continue
+        unread_ids.add(msg_id_str)
+        if file_msg_id:
+            unread_ids.add(file_msg_id)
+
+        sender = data.get("sender") or data.get("from") or "unknown"
+        payload = data.get("payload")
+        body = _extract_message_text(data)
+
+        unread.append({
+            "id": msg_id,
+            "from": sender,
+            "sender": sender,
+            "message": body,
+            "payload": payload,
+            "type": data.get("type", "task_dispatch"),
+            "priority": data.get("priority", "NORMAL"),
+            "timestamp": data.get("timestamp"),
+            "file": str(json_file),
+        })
+
+    seen_ids = suppressed_ids | unread_ids
 
     # 2. Legacy Monolithic Fallback (mesh/<agent_name>.json)
     legacy_file = mesh_dir / f"{clean_agent}.json"

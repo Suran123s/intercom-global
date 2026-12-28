@@ -1139,3 +1139,307 @@ test('readAntigravityInboxSync detects in-place envelope edits without directory
   assert.deepStrictEqual(thirdRead.map((m) => m.id), [], 'in-place update must invalidate cached message immediately');
 });
 
+test('readAntigravityInboxSync and Python check_inbox retract unread global copies when workspace mirror is suppressed (read-only)', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-rev-suppress-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const now = Date.now();
+  const cases = [
+    { id: 'ws-read-true', wsPatch: { read: true } },
+    { id: 'ws-meta-read', wsPatch: { metadata: { read: true } } },
+    { id: 'ws-completed', wsPatch: { status: 'COMPLETED' } },
+    { id: 'ws-acked', wsPatch: { status: 'ACKNOWLEDGED' } },
+    { id: 'ws-expired', wsPatch: { epochMs: now - 60_000, ttl: 1000, expiresAt: new Date(now - 59_000).toISOString() } }
+  ];
+
+  const globalSnapshots = new Map();
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i];
+    const fileName = `${now + i}_${c.id}.json`;
+    const globalObj = {
+      id: c.id,
+      sender: 'supervisor',
+      recipient: 'antigravity',
+      epochMs: now + i,
+      read: false,
+      payload: { message: `unread global ${c.id}` }
+    };
+    const wsObj = { ...globalObj, ...c.wsPatch };
+    const globalRaw = JSON.stringify(globalObj);
+    fs.writeFileSync(path.join(globalDir, fileName), globalRaw, 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, fileName), JSON.stringify(wsObj), 'utf8');
+    globalSnapshots.set(fileName, globalRaw);
+  }
+
+  // One genuinely unread mirrored message
+  const liveFile = `${now + 50}_ws-live-unread.json`;
+  const liveObj = {
+    id: 'ws-live-unread',
+    sender: 'supervisor',
+    recipient: 'antigravity',
+    epochMs: now + 50,
+    read: false,
+    payload: { message: 'still unread everywhere' }
+  };
+  fs.writeFileSync(path.join(globalDir, liveFile), JSON.stringify(liveObj), 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, liveFile), JSON.stringify(liveObj), 'utf8');
+
+  // Also seed legacy monolithic antigravity.json with the workspace-suppressed IDs to verify Python check_inbox suppresses them there too
+  const legacyFile = path.join(meshDir, 'antigravity.json');
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify(
+      cases.map((c, i) => ({
+        id: c.id,
+        from: 'supervisor',
+        to: 'antigravity',
+        message: `legacy ${c.id}`,
+        read: false,
+        epochMs: now + i
+      })),
+      null,
+      2
+    ),
+    'utf8'
+  );
+
+  // Node reader (fresh + cached) must return ONLY ws-live-unread
+  const freshNode = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.deepStrictEqual(freshNode.map((m) => m.id), ['ws-live-unread']);
+  const cachedNode = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.deepStrictEqual(cachedNode.map((m) => m.id), ['ws-live-unread']);
+
+  // Verify readAntigravityInboxSync stayed strictly read-only on global files
+  for (const [fileName, expectedRaw] of globalSnapshots.entries()) {
+    assert.strictEqual(fs.readFileSync(path.join(globalDir, fileName), 'utf8'), expectedRaw);
+  }
+
+  // Python check_inbox must also return ONLY ws-live-unread across discrete + legacy inboxes
+  const sdkPath = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+  const pyCode = [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location("ag_sdk", ${JSON.stringify(sdkPath)})`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'msgs = mod.check_inbox("antigravity")',
+    'print(json.dumps([m.get("id") for m in msgs]))'
+  ].join('\n');
+  const pyOut = execFileSync('python3', ['-B', '-c', pyCode], {
+    cwd: workspaceRoot,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir, PYTHONDONTWRITEBYTECODE: '1' },
+    encoding: 'utf8'
+  });
+  const pyIds = JSON.parse(pyOut.trim());
+  assert.deepStrictEqual(pyIds, ['ws-live-unread']);
+});
+
+test('syncDualMailboxes and syncDualMailboxesSync reuse agFileCache on unchanged files, lazily read on copy, and still prune expired or tombstoned cached envelopes', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-sync-cache-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const now = Date.now();
+  const mirroredFiles = [];
+  for (let i = 0; i < 6; i++) {
+    const id = `cache-mirror-${i}`;
+    const fname = `${now + i}_${id}.json`;
+    const body = JSON.stringify({
+      id,
+      epochMs: now + i,
+      ttl: 60_000,
+      payload: { message: `mirrored-${i}` }
+    });
+    fs.writeFileSync(path.join(globalDir, fname), body, 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, fname), body, 'utf8');
+    mirroredFiles.push({ id, fname });
+  }
+
+  // Pass 1: warm agFileCache via syncDualMailboxes
+  const warmReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(warmReport.syncedCount, 0);
+
+  // Pass 2 (async): unchanged mirrored files must NOT trigger fs.promises.open
+  let asyncOpenCount = 0;
+  const origPromisesOpen = fs.promises.open;
+  fs.promises.open = async function wrappedOpen(targetPath, ...args) {
+    const p = String(targetPath);
+    if (p.startsWith(globalDir) || p.startsWith(workspaceDir)) {
+      asyncOpenCount++;
+    }
+    return origPromisesOpen.call(this, targetPath, ...args);
+  };
+  try {
+    const secondAsync = await syncDualMailboxes({ meshDir, workspaceRoot });
+    assert.strictEqual(secondAsync.syncedCount, 0);
+  } finally {
+    fs.promises.open = origPromisesOpen;
+  }
+  assert.strictEqual(asyncOpenCount, 0, `Expected 0 async open() calls on cached unchanged files, got ${asyncOpenCount}`);
+
+  // Pass 3 (sync): unchanged mirrored files must NOT trigger fs.openSync
+  let syncOpenCount = 0;
+  const origOpenSync = fs.openSync;
+  fs.openSync = function wrappedOpenSync(targetPath, ...args) {
+    const p = String(targetPath);
+    if (p.startsWith(globalDir) || p.startsWith(workspaceDir)) {
+      syncOpenCount++;
+    }
+    return origOpenSync.call(this, targetPath, ...args);
+  };
+  try {
+    const secondSync = syncDualMailboxesSync({ meshDir, workspaceRoot });
+    assert.strictEqual(secondSync.syncedCount, 0);
+  } finally {
+    fs.openSync = origOpenSync;
+  }
+  assert.strictEqual(syncOpenCount, 0, `Expected 0 sync openSync() calls on cached unchanged files, got ${syncOpenCount}`);
+
+  // Cached envelope whose TTL expires without disk modification must still be pruned
+  const shortTtlNow = Date.now();
+  const expId = 'cached-ttl-expire';
+  const expFile = `${shortTtlNow}_${expId}.json`;
+  const expBody = JSON.stringify({
+    id: expId,
+    epochMs: shortTtlNow,
+    ttl: 120,
+    payload: { message: 'short lived' }
+  });
+  fs.writeFileSync(path.join(globalDir, expFile), expBody, 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, expFile), expBody, 'utf8');
+
+  const beforeExpire = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(beforeExpire.prunedExpired, 0);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, expFile)), true);
+
+  await new Promise((r) => setTimeout(r, 170));
+  const afterExpire = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(afterExpire.prunedExpired, 1, 'Cached envelope must be pruned once TTL passes');
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, expFile)), false);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, expFile)), true);
+
+  // Cached envelope whose ID enters tombstones must still be pruned
+  const tombTarget = mirroredFiles[0];
+  await recordAckTombstone('antigravity', tombTarget.id, { meshDir });
+  const afterTombstone = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(afterTombstone.prunedTombstoned, 2);
+  assert.strictEqual(fs.existsSync(path.join(globalDir, tombTarget.fname)), false);
+  assert.strictEqual(fs.existsSync(path.join(workspaceDir, tombTarget.fname)), false);
+
+  // Lazy raw content read when source was already cached by readAntigravityInboxSync
+  const lazyAsyncFile = `${Date.now() + 100}_lazy-copy-async.json`;
+  const lazyAsyncRaw = JSON.stringify({ id: 'lazy-copy-async', epochMs: Date.now() + 100, payload: { message: 'lazy async' } }, null, 2);
+  fs.writeFileSync(path.join(globalDir, lazyAsyncFile), lazyAsyncRaw, 'utf8');
+  readAntigravityInboxSync({ meshDir, workspaceRoot }); // populates agFileCache without raw content
+  const lazyAsyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(lazyAsyncReport.copiedToWorkspace, 1);
+  assert.strictEqual(fs.readFileSync(path.join(workspaceDir, lazyAsyncFile), 'utf8'), lazyAsyncRaw);
+
+  const lazySyncFile = `${Date.now() + 101}_lazy-copy-sync.json`;
+  const lazySyncRaw = JSON.stringify({ id: 'lazy-copy-sync', epochMs: Date.now() + 101, payload: { message: 'lazy sync' } }, null, 2);
+  fs.writeFileSync(path.join(workspaceDir, lazySyncFile), lazySyncRaw, 'utf8');
+  readAntigravityInboxSync({ meshDir, workspaceRoot }); // populates agFileCache without raw content
+  const lazySyncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(lazySyncReport.copiedToGlobal, 1);
+  assert.strictEqual(fs.readFileSync(path.join(globalDir, lazySyncFile), 'utf8'), lazySyncRaw);
+});
+
+test('syncDualMailboxes enables lock renewal, aborts immediately on leaseLost, and uses zero fs.existsSync calls', async (t) => {
+  // Static check: syncDualMailboxes implementation must contain zero fs.existsSync calls
+  assert.strictEqual(
+    syncDualMailboxes.toString().includes('existsSync'),
+    false,
+    'syncDualMailboxes must not call synchronous fs.existsSync'
+  );
+
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-sync-lease-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+
+  // 1. Missing directories are created asynchronously
+  assert.strictEqual(fs.existsSync(globalDir), false);
+  assert.strictEqual(fs.existsSync(workspaceDir), false);
+  const emptyReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(emptyReport.syncedCount, 0);
+  assert.strictEqual(fs.existsSync(globalDir), true);
+  assert.strictEqual(fs.existsSync(workspaceDir), true);
+
+  // 2. Lease loss aborts remaining file mutations immediately
+  const now = Date.now();
+  const totalFiles = 8;
+  for (let i = 0; i < totalFiles; i++) {
+    const fname = `${now + i}_lease-msg-${i}.json`;
+    fs.writeFileSync(
+      path.join(globalDir, fname),
+      JSON.stringify({ id: `lease-msg-${i}`, epochMs: now + i, payload: { message: `msg-${i}` } }),
+      'utf8'
+    );
+  }
+
+  const lockMetaPath = path.join(meshDir, 'locks', 'antigravity_dual_sync.lock', 'metadata.json');
+  const origRename = fs.promises.rename;
+  let workspaceRenames = 0;
+  let stoleLease = false;
+
+  fs.promises.rename = async function wrappedRename(oldPath, newPath, ...args) {
+    const res = await origRename.call(this, oldPath, newPath, ...args);
+    if (String(newPath).startsWith(workspaceDir)) {
+      workspaceRenames++;
+      if (workspaceRenames === 1 && !stoleLease) {
+        stoleLease = true;
+        if (fs.existsSync(lockMetaPath)) {
+          const meta = JSON.parse(fs.readFileSync(lockMetaPath, 'utf8'));
+          meta.token = 'stolen-by-contender';
+          fs.writeFileSync(lockMetaPath, JSON.stringify(meta, null, 2), 'utf8');
+        }
+        // Wait past renewIntervalMs (25ms) so withLock heartbeat fails renewal and sets leaseLost = true
+        await new Promise((r) => setTimeout(r, 90));
+      }
+    }
+    return res;
+  };
+
+  let leaseLostReport;
+  try {
+    leaseLostReport = await syncDualMailboxes({
+      meshDir,
+      workspaceRoot,
+      ttlMs: 120,
+      renewIntervalMs: 25
+    });
+  } finally {
+    fs.promises.rename = origRename;
+  }
+
+  assert.strictEqual(
+    leaseLostReport.copiedToWorkspace,
+    1,
+    `Expected syncDualMailboxes to stop immediately after leaseLost (1 file copied), got ${leaseLostReport.copiedToWorkspace}`
+  );
+  const wsFilesAfterAbort = fs.readdirSync(workspaceDir).filter((f) => f.endsWith('.json'));
+  assert.strictEqual(wsFilesAfterAbort.length, 1, 'Remaining files must not be mutated after leaseLost');
+});
+
+
