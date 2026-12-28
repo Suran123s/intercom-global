@@ -1200,8 +1200,14 @@ async function run(rawArgv = process.argv.slice(2)) {
             return;
           }
           const stats = governance.getWorkerUsage(agent);
+          const limits = governance.getReuseLimits();
+          if (flags.json) {
+            console.log(JSON.stringify(stats, null, 2));
+            break;
+          }
           console.log(`\n=== GOVERNANCE USAGE CARD: ${agent} ===`);
-          console.log(`  Turn Count    : ${stats.turnCount} / ${stats.limit}`);
+          console.log(`  Turn Count    : ${stats.turnCount} / ${stats.limit} (BIG: ${stats.bigTurns}/${limits.BIG_TASK}, SMALL: ${stats.smallTurns}/${limits.SMALL_TASK})`);
+          console.log(`  Budget Used   : ${stats.budgetUsedPercent}%`);
           console.log(`  Task Type     : ${stats.taskType}`);
           console.log(`  Should Rotate : ${stats.shouldRotate ? 'YES (Cap Reached)' : 'NO (Healthy)'}\n`);
           break;

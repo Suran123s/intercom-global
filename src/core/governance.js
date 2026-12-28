@@ -53,8 +53,68 @@ const REUSE_LIMITS = {
   }
 };
 
-// In-memory reuse tracking map: agentId -> { turnCount: number, taskType: string, history: Array }
+// In-memory reuse tracking map: agentId -> { turnCount: number, bigTurns: number, smallTurns: number, taskType: string, history: Array }
 const reuseStore = new Map();
+
+function normalizeTaskType(taskType) {
+  return taskType && String(taskType).toUpperCase().startsWith('B') ? 'BIG' : 'SMALL';
+}
+
+function extractTurnCounts(record) {
+  if (!record || typeof record !== 'object') {
+    return { bigTurns: 0, smallTurns: 0 };
+  }
+
+  const hasBigTurns = typeof record.bigTurns === 'number' && Number.isFinite(record.bigTurns) && record.bigTurns >= 0;
+  const hasSmallTurns = typeof record.smallTurns === 'number' && Number.isFinite(record.smallTurns) && record.smallTurns >= 0;
+
+  if (hasBigTurns || hasSmallTurns) {
+    return {
+      bigTurns: hasBigTurns ? Math.floor(record.bigTurns) : 0,
+      smallTurns: hasSmallTurns ? Math.floor(record.smallTurns) : 0
+    };
+  }
+
+  const rawTurnCount = Number(record.turnCount);
+  const turnCount = Number.isFinite(rawTurnCount) && rawTurnCount > 0 ? Math.floor(rawTurnCount) : 0;
+  const fallbackType = normalizeTaskType(record.taskType);
+
+  if (Array.isArray(record.history) && record.history.length > 0) {
+    let bigTurns = 0;
+    let smallTurns = 0;
+    for (const entry of record.history) {
+      if (normalizeTaskType(entry && entry.taskType) === 'BIG') {
+        bigTurns += 1;
+      } else {
+        smallTurns += 1;
+      }
+    }
+    const counted = bigTurns + smallTurns;
+    if (turnCount > counted) {
+      const remainder = turnCount - counted;
+      if (fallbackType === 'BIG') {
+        bigTurns += remainder;
+      } else {
+        smallTurns += remainder;
+      }
+    }
+    return { bigTurns, smallTurns };
+  }
+
+  return fallbackType === 'BIG'
+    ? { bigTurns: turnCount, smallTurns: 0 }
+    : { bigTurns: 0, smallTurns: turnCount };
+}
+
+function evaluateWeightedBudget(bigTurns, smallTurns, limits) {
+  const weightedUsed = bigTurns * limits.SMALL_TASK + smallTurns * limits.BIG_TASK;
+  const weightedCapacity = limits.BIG_TASK * limits.SMALL_TASK;
+  const shouldRotate = weightedUsed >= weightedCapacity;
+  const budgetUsedPercent = weightedCapacity > 0
+    ? Math.round((weightedUsed * 100) / weightedCapacity)
+    : 0;
+  return { shouldRotate, budgetUsedPercent };
+}
 
 function getTrackerFilePath(ensureDir = false) {
   const meshDir = getMeshDir();
@@ -161,14 +221,14 @@ function resolveSafeAction(action, agentState = {}) {
  * Records a usage cycle for a subagent under the Bounded Subagent Reuse Protocol
  * @param {string} agentId Identifier of worker/subagent
  * @param {'SMALL'|'BIG'} taskType Size classification of completed task (default: SMALL)
- * @returns {{ agentId: string, turnCount: number, taskType: string, limit: number, shouldRotate: boolean }}
+ * @returns {{ agentId: string, turnCount: number, bigTurns: number, smallTurns: number, taskType: string, limit: number, budgetUsedPercent: number, shouldRotate: boolean }}
  */
 function recordSubagentUse(agentId, taskType = 'SMALL') {
   if (!agentId || typeof agentId !== 'string') {
     throw new Error('agentId string is required to record subagent reuse');
   }
 
-  const normalizedType = taskType && taskType.toUpperCase().startsWith('B') ? 'BIG' : 'SMALL';
+  const normalizedType = normalizeTaskType(taskType);
   const limits = getReuseLimits();
   const limit = normalizedType === 'BIG' ? limits.BIG_TASK : limits.SMALL_TASK;
 
@@ -176,19 +236,32 @@ function recordSubagentUse(agentId, taskType = 'SMALL') {
     loadReuseStore(true);
 
     const existing = reuseStore.get(agentId);
+    const existingCounts = extractTurnCounts(existing);
+    const baseTurnCount = existing
+      ? Math.max(Number(existing.turnCount) || 0, existingCounts.bigTurns + existingCounts.smallTurns)
+      : 0;
     const current = existing
       ? {
-          turnCount: Number(existing.turnCount) || 0,
+          turnCount: baseTurnCount,
+          bigTurns: existingCounts.bigTurns,
+          smallTurns: existingCounts.smallTurns,
           taskType: normalizedType,
           history: Array.isArray(existing.history) ? [...existing.history] : []
         }
       : {
           turnCount: 0,
+          bigTurns: 0,
+          smallTurns: 0,
           taskType: normalizedType,
           history: []
         };
 
     current.turnCount += 1;
+    if (normalizedType === 'BIG') {
+      current.bigTurns += 1;
+    } else {
+      current.smallTurns += 1;
+    }
     current.taskType = normalizedType;
     current.history.push({
       timestamp: new Date().toISOString(),
@@ -202,13 +275,20 @@ function recordSubagentUse(agentId, taskType = 'SMALL') {
     reuseStore.set(agentId, current);
     persistReuseStore();
 
-    const shouldRotate = current.turnCount >= limit;
+    const { shouldRotate, budgetUsedPercent } = evaluateWeightedBudget(
+      current.bigTurns,
+      current.smallTurns,
+      limits
+    );
 
     return {
       agentId,
       turnCount: current.turnCount,
+      bigTurns: current.bigTurns,
+      smallTurns: current.smallTurns,
       taskType: normalizedType,
       limit,
+      budgetUsedPercent,
       shouldRotate
     };
   });
@@ -224,10 +304,8 @@ function shouldRotateWorker(agentIdOrMetadata) {
   const limits = getReuseLimits();
 
   if (typeof agentIdOrMetadata === 'object') {
-    const turns = agentIdOrMetadata.turnCount || 0;
-    const type = (agentIdOrMetadata.taskType || 'SMALL').toUpperCase().startsWith('B') ? 'BIG' : 'SMALL';
-    const limit = type === 'BIG' ? limits.BIG_TASK : limits.SMALL_TASK;
-    return turns >= limit;
+    const { bigTurns, smallTurns } = extractTurnCounts(agentIdOrMetadata);
+    return evaluateWeightedBudget(bigTurns, smallTurns, limits).shouldRotate;
   }
 
   loadReuseStore(true);
@@ -235,26 +313,37 @@ function shouldRotateWorker(agentIdOrMetadata) {
   const data = reuseStore.get(agentId);
   if (!data) return false;
 
-  const limit = data.taskType === 'BIG' ? limits.BIG_TASK : limits.SMALL_TASK;
-  return data.turnCount >= limit;
+  const { bigTurns, smallTurns } = extractTurnCounts(data);
+  return evaluateWeightedBudget(bigTurns, smallTurns, limits).shouldRotate;
 }
 
 /**
  * Retrieves current reuse usage statistics for an agent
  * @param {string} agentId
- * @returns {{ agentId: string, turnCount: number, taskType: string, limit: number, shouldRotate: boolean }}
+ * @returns {{ agentId: string, turnCount: number, bigTurns: number, smallTurns: number, taskType: string, limit: number, budgetUsedPercent: number, shouldRotate: boolean }}
  */
 function getWorkerUsage(agentId) {
   loadReuseStore(true);
   const limits = getReuseLimits();
-  const data = reuseStore.get(agentId) || { turnCount: 0, taskType: 'SMALL' };
-  const limit = data.taskType === 'BIG' ? limits.BIG_TASK : limits.SMALL_TASK;
+  const data = reuseStore.get(agentId);
+  const taskType = normalizeTaskType(data && data.taskType);
+  const limit = taskType === 'BIG' ? limits.BIG_TASK : limits.SMALL_TASK;
+  const { bigTurns, smallTurns } = extractTurnCounts(data);
+  const rawTurnCount = data ? Number(data.turnCount) : 0;
+  const turnCount = Number.isFinite(rawTurnCount) && rawTurnCount > 0
+    ? Math.max(Math.floor(rawTurnCount), bigTurns + smallTurns)
+    : bigTurns + smallTurns;
+  const { shouldRotate, budgetUsedPercent } = evaluateWeightedBudget(bigTurns, smallTurns, limits);
+
   return {
     agentId,
-    turnCount: data.turnCount,
-    taskType: data.taskType,
+    turnCount,
+    bigTurns,
+    smallTurns,
+    taskType,
     limit,
-    shouldRotate: data.turnCount >= limit
+    budgetUsedPercent,
+    shouldRotate
   };
 }
 
