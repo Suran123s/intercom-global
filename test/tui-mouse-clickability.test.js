@@ -1111,5 +1111,193 @@ describe("Intercom Global TUI — Wave 6 Minimalist UX & Full Mouse Clickability
       assert.ok(narrowSb.some((r) => r.includes("[Settings]")), "16-col sidebar must render [Settings] without clipping");
       assert.ok(narrowSb.some((r) => r.includes("[Activity]")), "16-col sidebar must render [Activity] without clipping");
     });
+
+    it("Caps slash and target dropdown overlays strictly inside available rows on short terminals (80x12, 80x14, 80x15, 36x12)", () => {
+      const viewports = [
+        [80, 12],
+        [80, 14],
+        [80, 15],
+        [36, 12]
+      ];
+      const views = [
+        { name: "Channels", activeNav: 2, selectedType: "channel", headerRows: 2 },
+        { name: "Inbox", activeNav: 1, selectedType: "peer", headerRows: 1 }
+      ];
+      const modes = [
+        { name: "slash", composerBuffer: "/", targetDropdownOpen: false, optionAction: "select_slash_command" },
+        { name: "target", composerBuffer: "", targetDropdownOpen: true, optionAction: "select_target_option" }
+      ];
+
+      for (const [cols, rows] of viewports) {
+        for (const view of views) {
+          for (const mode of modes) {
+            tui.setState({
+              activeNav: view.activeNav,
+              selectedType: view.selectedType,
+              selectedAgent: "jules",
+              selectedChannel: "general",
+              rightSidebarOpen: false,
+              zenMode: false,
+              composerBuffer: mode.composerBuffer,
+              slashMenuDismissed: false,
+              slashSelectedIndex: 0,
+              targetDropdownOpen: mode.targetDropdownOpen,
+              targetDropdownIndex: 0,
+              agentList: ["antigravity", "opencode", "jules", "sentinel", "coordinator", "hermes", "claude", "codex"],
+              channelList: ["general", "backend", "alerts"],
+              threadMessages: {
+                "channel:general": [{ from: "jules", message: "Channel msg", timestamp: "2026-11-25T10:00:00Z", read: false }],
+                "peer:jules": [{ from: "jules", message: "Inbox msg", timestamp: "2026-11-25T10:00:00Z", read: false }]
+              }
+            });
+
+            const label = `${cols}x${rows} ${view.name} ${mode.name}`;
+            const frame = tui.renderFrame(cols, rows);
+            assert.equal(frame.length, rows, `${label}: frame must have exact ${rows} rows`);
+            for (const line of frame) {
+              assert.equal(tui.stringWidth(line), cols, `${label}: row must fit exact ${cols} cols`);
+            }
+            const plain = frame.map(stripAnsi);
+
+            const hitboxes = tui.getHitboxes();
+            const focusHit = hitboxes.find((h) => h.action === "focus_compose");
+            const targetBtn = hitboxes.find((h) => h.action === "toggle_target_dropdown");
+            const sendBtn = hitboxes.find((h) => h.action === "btn_send");
+            const clearBtn = hitboxes.find((h) => h.action === "btn_clear");
+            const refreshHit = hitboxes.find((h) => h.action === "btn_refresh" && h.row === 2);
+
+            assert.ok(focusHit, `${label}: focus_compose hitbox must exist`);
+            assert.ok(targetBtn && sendBtn && clearBtn, `${label}: controls hitboxes must exist`);
+            assert.ok(refreshHit, `${label}: header btn_refresh hitbox must exist on row 2`);
+
+            // Header [ ↻ Refresh ] must remain clickable at z=0
+            const refreshTop = tui.hitTest(refreshHit.row, refreshHit.startCol + 1);
+            assert.equal(refreshTop.action, "btn_refresh", `${label}: overlay must not cover header btn_refresh`);
+            assert.equal(refreshTop.z, 0, `${label}: header btn_refresh must remain z=0`);
+
+            // Overlay z=10 hitboxes must sit strictly between header rows and focus_compose
+            const minOverlayScreenRow = 2 + view.headerRows; // Row 1 is top bar, Row 2.. are body headers
+            const z10Hits = hitboxes.filter((h) => h.z === 10);
+            assert.ok(z10Hits.length >= 3, `${label}: dropdown must render borders and at least 1 option`);
+            for (const h of z10Hits) {
+              assert.ok(
+                h.row >= minOverlayScreenRow && h.row < focusHit.row,
+                `${label}: z=10 row ${h.row} (${h.action}) must stay in [${minOverlayScreenRow}, ${focusHit.row})`
+              );
+            }
+
+            // Dropdown top and bottom borders must be intact inside the overlay region
+            const topOverlayRow = Math.min(...z10Hits.map((h) => h.row));
+            const botOverlayRow = Math.max(...z10Hits.map((h) => h.row));
+            assert.ok(plain[topOverlayRow - 1].includes("╭") && plain[topOverlayRow - 1].includes("╮"), `${label}: overlay top border must be intact`);
+            assert.ok(plain[botOverlayRow - 1].includes("╰") && plain[botOverlayRow - 1].includes("╯"), `${label}: overlay bottom border must be intact`);
+
+            // Option hitbox resolves at z=10
+            const optHit = z10Hits.find((h) => h.action === mode.optionAction);
+            assert.ok(optHit, `${label}: must expose ${mode.optionAction} at z=10`);
+            const optTop = tui.hitTest(optHit.row, optHit.startCol + 1);
+            assert.equal(optTop.action, mode.optionAction);
+            assert.equal(optTop.z, 10);
+
+            // Composer rows and controls row must resolve to z=0 actions (never hijacked by z=10)
+            for (let r = focusHit.row; r <= focusHit.endRow; r++) {
+              const hit = tui.hitTest(r, focusHit.startCol + 2);
+              assert.equal(hit.action, "focus_compose", `${label}: composer row ${r} must resolve to focus_compose`);
+              assert.equal(hit.z, 0, `${label}: composer row ${r} must be z=0`);
+            }
+            for (const ctrl of [targetBtn, sendBtn, clearBtn]) {
+              const hit = tui.hitTest(ctrl.row, ctrl.startCol + 1);
+              assert.equal(hit.action, ctrl.action, `${label}: control ${ctrl.action} must resolve cleanly`);
+              assert.equal(hit.z, 0, `${label}: control ${ctrl.action} must be z=0`);
+            }
+          }
+        }
+      }
+    });
+
+    it("Anchors downward dropdowns below controlsRowIdx + 1 on short Home/empty views, scrolls compact target window, and skips when budget < 3", () => {
+      // 1. Short Home (80x12) with Slash Menu and Target Dropdown must anchor strictly below controls
+      for (const mode of [
+        { name: "slash", composerBuffer: "/", targetDropdownOpen: false, optionAction: "select_slash_command" },
+        { name: "target", composerBuffer: "", targetDropdownOpen: true, optionAction: "select_target_option" }
+      ]) {
+        tui.setState({
+          activeNav: 0,
+          rightSidebarOpen: false,
+          zenMode: false,
+          composerBuffer: mode.composerBuffer,
+          slashMenuDismissed: false,
+          slashSelectedIndex: 0,
+          targetDropdownOpen: mode.targetDropdownOpen,
+          targetDropdownIndex: 0,
+          agentList: ["antigravity", "opencode", "jules", "sentinel"],
+          channelList: ["general", "backend"]
+        });
+
+        const frame = tui.renderFrame(80, 12).map(stripAnsi);
+        const hitboxes = tui.getHitboxes();
+        const focusHit = hitboxes.find((h) => h.action === "focus_compose");
+        const sendBtn = hitboxes.find((h) => h.action === "btn_send");
+        const targetBtn = hitboxes.find((h) => h.action === "toggle_target_dropdown");
+        const z10Hits = hitboxes.filter((h) => h.z === 10);
+
+        assert.ok(focusHit && sendBtn && targetBtn, `80x12 Home ${mode.name}: composer and controls must exist`);
+        assert.ok(z10Hits.length >= 3, `80x12 Home ${mode.name}: dropdown must render below controls`);
+        for (const h of z10Hits) {
+          assert.ok(
+            h.row > sendBtn.row && h.row < 12,
+            `80x12 Home ${mode.name}: z=10 row ${h.row} must stay strictly below controls row ${sendBtn.row} and above bottom bar`
+          );
+        }
+        const botOverlayRow = Math.max(...z10Hits.map((h) => h.row));
+        assert.ok(frame[botOverlayRow - 1].includes("╰") && frame[botOverlayRow - 1].includes("╯"), `80x12 Home ${mode.name}: bottom border must remain visible`);
+        assert.equal(tui.hitTest(sendBtn.row, sendBtn.startCol + 1).action, "btn_send");
+        assert.equal(tui.hitTest(targetBtn.row, targetBtn.startCol + 1).action, "toggle_target_dropdown");
+        assert.equal(tui.hitTest(focusHit.row + 1, focusHit.startCol + 2).action, "focus_compose");
+      }
+
+      // 2. Compact target dropdown sliding window keeps the selected item (including [ ↻ Refresh ]) visible on 80x12 Channels
+      tui.setState({
+        activeNav: 2,
+        selectedType: "channel",
+        selectedChannel: "general",
+        rightSidebarOpen: false,
+        zenMode: false,
+        targetDropdownOpen: true,
+        agentList: ["antigravity", "opencode", "jules", "sentinel"],
+        channelList: ["general", "backend"],
+        threadMessages: {
+          "channel:general": [{ from: "jules", message: "Msg", timestamp: "2026-11-25T10:00:00Z", read: false }]
+        }
+      });
+      const allTargets = tui.getTargetDropdownItems();
+      tui.setState({ targetDropdownIndex: allTargets.length - 1 });
+      const compactFrame = tui.renderFrame(80, 12).map(stripAnsi);
+      const compactHits = tui.getHitboxes().filter((h) => h.z === 10);
+      assert.equal(compactHits.length, 4, "80x12 Channels has 4 free rows above composer -> 4-row compact target dropdown");
+      assert.ok(
+        compactHits.some((h) => h.action === "btn_refresh"),
+        "Compact sliding window must keep selected [ ↻ Refresh ] action visible and clickable"
+      );
+      assert.ok(
+        compactFrame.slice(3, 7).some((l) => l.includes("↻ Refresh")),
+        "Compact sliding window must render [ ↻ Refresh ] inside rows 4..7"
+      );
+
+      // 3. Budget < 3 returns [] and skips overlay rendering rather than drawing over composer
+      tui.setState({ composerBuffer: "/", slashMenuDismissed: false, targetDropdownOpen: false });
+      assert.deepEqual(tui.buildSlashDropdownBox(40, 2), [], "buildSlashDropdownBox must return [] when maxBoxRows < 3");
+      tui.setState({ composerBuffer: "", targetDropdownOpen: true });
+      assert.deepEqual(tui.buildTargetDropdownBox(36, 2), [], "buildTargetDropdownBox must return [] when maxBoxRows < 3");
+
+      tui.clearHitboxes();
+      tui.renderComposerPanel(60, 6, 2, { centeredVertically: false, showHeading: false, minOverlayRow: 0 });
+      assert.equal(
+        tui.getHitboxes().filter((h) => h.z === 10).length,
+        0,
+        "renderComposerPanel must skip overlay when both roomAbove and roomBelow are under 3 rows"
+      );
+      assert.ok(tui.getHitboxes().some((h) => h.action === "focus_compose"), "Composer remains intact when overlay is skipped");
+    });
   });
 });
