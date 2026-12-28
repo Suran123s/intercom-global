@@ -9,6 +9,7 @@ const {
   processA2AMessageAsync,
   getA2ATaskAsync,
   isJsonRpcRequest,
+  authorizeA2ATaskAccess,
   handleA2AJsonRpc,
   createJsonRpcError,
   JSON_RPC_ERRORS,
@@ -332,14 +333,27 @@ async function handleA2AAgentCard(req, res, ctx) {
   }
 }
 
+function isDlqEntryAccessibleByAgent(entry, agentName) {
+  if (!entry || typeof entry !== 'object' || typeof agentName !== 'string' || !agentName) {
+    return false;
+  }
+  return [entry.from, entry.sender, entry.to, entry.recipient].some(
+    (value) => typeof value === 'string' && value === agentName
+  );
+}
+
 // 2. A2A Send Message / Create Task / JSON-RPC 2.0 Dispatcher
 async function handleA2ASendMessage(req, res, ctx) {
   if (ctx.principal) {
     if (ctx.principal.role === 'observer') {
       return sendError(res, 'Forbidden: observer token is read-only', 403);
     }
-    if (ctx.principal.role === 'admin' && ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
-      return sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
+    if (ctx.principal.role === 'admin') {
+      if (ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
+        return sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
+      }
+    } else if (ctx.principal.role !== 'agent') {
+      return sendError(res, 'Forbidden: unsupported token scope', 403);
     }
   }
   let parsed;
@@ -361,7 +375,7 @@ async function handleA2ASendMessage(req, res, ctx) {
 
   if (isJsonRpcRequest(parsed)) {
     try {
-      const rpcResponse = await handleA2AJsonRpc(parsed, scopedDispatch);
+      const rpcResponse = await handleA2AJsonRpc(parsed, scopedDispatch, { principal: ctx.principal });
       return sendJson(res, 200, rpcResponse);
     } catch (err) {
       return sendError(res, err, err.statusCode || 400);
@@ -379,6 +393,9 @@ async function handleA2ASendMessage(req, res, ctx) {
 // 3. A2A Get Task Status
 async function handleA2AGetTask(req, res, ctx) {
   try {
+    if (ctx.principal && ctx.principal.role !== 'admin' && ctx.principal.role !== 'observer' && ctx.principal.role !== 'agent') {
+      throw createForbiddenError('Forbidden: unsupported token scope');
+    }
     const parts = ctx.parsedUrl.pathname.split('/');
     const rawTaskId = parts[parts.length - 1];
     let taskId;
@@ -391,9 +408,13 @@ async function handleA2AGetTask(req, res, ctx) {
     if (!task) {
       return sendError(res, 'Task not found', 404);
     }
+    const authCheck = authorizeA2ATaskAccess(ctx.principal, task, { allowObserver: true });
+    if (!authCheck.allowed) {
+      throw createForbiddenError(authCheck.error);
+    }
     sendJson(res, 200, task);
   } catch (err) {
-    sendError(res, err, err.name === 'SecurityError' ? 400 : 500);
+    sendError(res, err, err.statusCode || (err.name === 'SecurityError' ? 400 : 500));
   }
 }
 
@@ -869,10 +890,23 @@ async function handleTaskStatus(req, res, ctx) {
 // 13. Dead Letter Queue (DLQ)
 async function handleGetDlq(req, res, ctx) {
   try {
+    const principal = ctx && ctx.principal ? ctx.principal : null;
+    if (principal) {
+      if (principal.role === 'admin' || principal.role === 'observer') {
+        const dlq = await getDlqAsync();
+        return sendJson(res, 200, dlq);
+      }
+      if (principal.role === 'agent') {
+        const dlq = await getDlqAsync();
+        const scoped = dlq.filter((entry) => isDlqEntryAccessibleByAgent(entry, principal.agent));
+        return sendJson(res, 200, scoped);
+      }
+      throw createForbiddenError('Forbidden: unsupported token scope');
+    }
     const dlq = await getDlqAsync();
     sendJson(res, 200, dlq);
   } catch (err) {
-    sendError(res, err, 500);
+    sendError(res, err, err.statusCode || 500);
   }
 }
 

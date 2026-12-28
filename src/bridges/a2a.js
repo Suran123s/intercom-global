@@ -42,7 +42,8 @@ const JSON_RPC_ERRORS = Object.freeze({
   INVALID_PARAMS: -32602,
   INTERNAL_ERROR: -32603,
   TASK_NOT_FOUND: -32001,
-  TASK_NOT_CANCELABLE: -32002
+  TASK_NOT_CANCELABLE: -32002,
+  FORBIDDEN: -32003
 });
 
 const TERMINAL_A2A_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELED']);
@@ -1744,7 +1745,31 @@ async function cancelA2ATaskAsync(taskId) {
   });
 }
 
-async function handleA2AJsonRpc(payload, dispatchFn) {
+function authorizeA2ATaskAccess(principal, task, options = {}) {
+  if (!principal) {
+    return { allowed: true };
+  }
+  const allowObserver = Boolean(options && options.allowObserver);
+  if (principal.role === 'admin') {
+    return { allowed: true };
+  }
+  if (principal.role === 'observer') {
+    if (allowObserver) {
+      return { allowed: true };
+    }
+    return { allowed: false, error: 'Forbidden: observer token is read-only' };
+  }
+  if (principal.role === 'agent') {
+    const agent = typeof principal.agent === 'string' ? principal.agent : '';
+    if (agent && task && (task.sender === agent || task.recipient === agent)) {
+      return { allowed: true };
+    }
+    return { allowed: false, error: 'Forbidden: token is not authorized for requested task' };
+  }
+  return { allowed: false, error: 'Forbidden: unsupported token scope' };
+}
+
+async function handleA2AJsonRpc(payload, dispatchFn, options = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return createJsonRpcError(null, JSON_RPC_ERRORS.INVALID_REQUEST, 'Invalid Request: payload must be a JSON object');
   }
@@ -1769,6 +1794,9 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
 
   const method = payload.method.trim();
   const params = payload.params;
+  const principal = (options && typeof options === 'object' && options.principal !== undefined)
+    ? options.principal
+    : null;
 
   if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
     return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, 'Invalid params: params must be a JSON object');
@@ -1777,6 +1805,14 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
   try {
     switch (method) {
       case 'message/send': {
+        if (principal) {
+          if (principal.role === 'observer') {
+            return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: observer token is read-only');
+          }
+          if (principal.role !== 'admin' && principal.role !== 'agent') {
+            return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: unsupported token scope');
+          }
+        }
         if (!params || typeof params !== 'object') {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, 'Invalid params: message/send requires a params object');
         }
@@ -1789,9 +1825,16 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
         if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, "Invalid params: tasks/get requires 'id' or 'taskId'");
         }
+        if (principal && principal.role !== 'admin' && principal.role !== 'observer' && principal.role !== 'agent') {
+          return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: unsupported token scope');
+        }
         const task = await getA2ATaskAsync(rawTaskId.trim());
         if (!task) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.TASK_NOT_FOUND, `Task not found: ${rawTaskId.trim()}`);
+        }
+        const authCheck = authorizeA2ATaskAccess(principal, task, { allowObserver: true });
+        if (!authCheck.allowed) {
+          return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, authCheck.error);
         }
         return createJsonRpcResult(id, task);
       }
@@ -1800,6 +1843,24 @@ async function handleA2AJsonRpc(payload, dispatchFn) {
         const rawTaskId = params && (params.id ?? params.taskId);
         if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, "Invalid params: tasks/cancel requires 'id' or 'taskId'");
+        }
+        if (principal) {
+          if (principal.role === 'observer') {
+            return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: observer token is read-only');
+          }
+          if (principal.role !== 'admin' && principal.role !== 'agent') {
+            return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: unsupported token scope');
+          }
+          if (principal.role === 'agent') {
+            const existingTask = await getA2ATaskAsync(rawTaskId.trim());
+            if (!existingTask) {
+              return createJsonRpcError(id, JSON_RPC_ERRORS.TASK_NOT_FOUND, `Task not found: ${rawTaskId.trim()}`);
+            }
+            const authCheck = authorizeA2ATaskAccess(principal, existingTask, { allowObserver: false });
+            if (!authCheck.allowed) {
+              return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, authCheck.error);
+            }
+          }
         }
         const task = await cancelA2ATaskAsync(rawTaskId.trim());
         if (!task) {
@@ -1861,6 +1922,7 @@ module.exports = {
   cancelA2ATask,
   cancelA2ATaskAsync,
   isJsonRpcRequest,
+  authorizeA2ATaskAccess,
   handleA2AJsonRpc,
   createJsonRpcResult,
   createJsonRpcError,

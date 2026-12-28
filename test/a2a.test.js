@@ -26,6 +26,7 @@ const {
   clearA2ATaskCache
 } = require('../src/bridges/a2a');
 const { createServer, dispatchMessage, sendError } = require('../src/core/server');
+const { issueScopedToken } = require('../src/core/auth');
 const { enqueueDlq, getPoisonDir } = require('../src/core/dlq');
 const { clearInboxSync } = require('../src/core/mesh');
 const { withIsolatedMeshEnv, listenEphemeral, closeServer } = require('./helpers/isolated-env');
@@ -940,4 +941,166 @@ test('A2A legacy index migration completes after post-upgrade task writes and pa
   assert.strictEqual(syncedPartial2[0].status, 'COMPLETED');
   assert.ok(fs.existsSync(partialIndex2), 'Missing index entry must be created on recovery');
   assert.ok(fs.existsSync(markerPath), 'Completion marker must be written after partial migration finishes');
+});
+
+test('handleA2AJsonRpc enforces principal authorization on tasks/get and tasks/cancel while preserving 2-arg backward compatibility', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-rpc-auth-');
+  clearA2ATaskCache();
+
+  const aliceToBob = await processA2AMessageAsync({
+    sender: 'alice',
+    recipient: 'bob',
+    text: 'Task from alice to bob'
+  }, dispatchMessage);
+  const bobToCarol = await processA2AMessageAsync({
+    sender: 'bob',
+    recipient: 'carol',
+    text: 'Task from bob to carol'
+  }, dispatchMessage);
+
+  const adminPrincipal = { role: 'admin', isMaster: true };
+  const observerPrincipal = { role: 'observer', agent: null, isMaster: false };
+  const alicePrincipal = { role: 'agent', agent: 'alice', isMaster: false };
+  const bobPrincipal = { role: 'agent', agent: 'bob', isMaster: false };
+  const unknownPrincipal = { role: 'guest', agent: 'alice', isMaster: false };
+
+  // 1. Omitting optional 3rd argument stays backward-compatible
+  const legacyGet = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'legacy-get',
+    method: 'tasks/get',
+    params: { id: bobToCarol.taskId }
+  }, dispatchMessage);
+  assert.strictEqual(legacyGet.error, undefined);
+  assert.strictEqual(legacyGet.result.taskId, bobToCarol.taskId);
+
+  // 2. tasks/get: admin and observer can read any task
+  for (const principal of [adminPrincipal, observerPrincipal]) {
+    const res = await handleA2AJsonRpc({
+      jsonrpc: '2.0',
+      id: `get-${principal.role}`,
+      method: 'tasks/get',
+      params: { id: bobToCarol.taskId }
+    }, dispatchMessage, { principal });
+    assert.strictEqual(res.error, undefined);
+    assert.strictEqual(res.result.taskId, bobToCarol.taskId);
+  }
+
+  // 3. tasks/get: agent can read when sender or recipient, rejected otherwise without task payload
+  const aliceReadOwn = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'alice-own',
+    method: 'tasks/get',
+    params: { id: aliceToBob.taskId }
+  }, dispatchMessage, { principal: alicePrincipal });
+  assert.strictEqual(aliceReadOwn.error, undefined);
+  assert.strictEqual(aliceReadOwn.result.taskId, aliceToBob.taskId);
+
+  const bobReadRecv = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'bob-recv',
+    method: 'tasks/get',
+    params: { id: aliceToBob.taskId }
+  }, dispatchMessage, { principal: bobPrincipal });
+  assert.strictEqual(bobReadRecv.error, undefined);
+  assert.strictEqual(bobReadRecv.result.taskId, aliceToBob.taskId);
+
+  const aliceReadOther = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'alice-other',
+    method: 'tasks/get',
+    params: { id: bobToCarol.taskId }
+  }, dispatchMessage, { principal: alicePrincipal });
+  assert.strictEqual(aliceReadOther.result, undefined);
+  assert.strictEqual(aliceReadOther.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+  assert.strictEqual(JSON.stringify(aliceReadOther).includes('carol'), false);
+
+  // 4. tasks/get and tasks/cancel reject unrecognized roles fail-closed
+  for (const method of ['tasks/get', 'tasks/cancel']) {
+    const res = await handleA2AJsonRpc({
+      jsonrpc: '2.0',
+      id: `unknown-${method}`,
+      method,
+      params: { id: bobToCarol.taskId }
+    }, dispatchMessage, { principal: unknownPrincipal });
+    assert.strictEqual(res.result, undefined);
+    assert.strictEqual(res.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+  }
+
+  // 5. tasks/cancel: observer and non-participant agent are rejected without mutating task state
+  for (const principal of [observerPrincipal, alicePrincipal]) {
+    const res = await handleA2AJsonRpc({
+      jsonrpc: '2.0',
+      id: `cancel-denied-${principal.role}`,
+      method: 'tasks/cancel',
+      params: { id: bobToCarol.taskId }
+    }, dispatchMessage, { principal });
+    assert.strictEqual(res.result, undefined);
+    assert.strictEqual(res.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+    const cached = await getA2ATaskAsync(bobToCarol.taskId);
+    assert.strictEqual(cached.status, 'SUBMITTED');
+    clearA2ATaskCache();
+    const onDisk = await getA2ATaskAsync(bobToCarol.taskId);
+    assert.strictEqual(onDisk.status, 'SUBMITTED');
+  }
+
+  // 6. tasks/cancel: participant agent (recipient bob) succeeds, and admin succeeds on any task
+  const bobCancel = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'bob-cancel-own',
+    method: 'tasks/cancel',
+    params: { id: aliceToBob.taskId }
+  }, dispatchMessage, { principal: bobPrincipal });
+  assert.strictEqual(bobCancel.error, undefined);
+  assert.strictEqual(bobCancel.result.status, 'CANCELED');
+
+  const adminCancel = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'admin-cancel-any',
+    method: 'tasks/cancel',
+    params: { id: bobToCarol.taskId }
+  }, dispatchMessage, { principal: adminPrincipal });
+  assert.strictEqual(adminCancel.error, undefined);
+  assert.strictEqual(adminCancel.result.status, 'CANCELED');
+});
+
+test('A2A REST GET /a2a/tasks/:taskId and /a2a/v1/tasks/:taskId enforce participant scoping on server', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-rest-auth-');
+  clearA2ATaskCache();
+
+  const server = createServer();
+  const testPort = await listenEphemeral(server);
+  t.after(() => closeServer(server));
+
+  const aliceToken = issueScopedToken(server.authToken, { scope: 'agent', agent: 'alice' }).token;
+  const observerToken = issueScopedToken(server.authToken, { scope: 'observer' }).token;
+
+  const bobToCarol = await processA2AMessageAsync({
+    sender: 'bob',
+    recipient: 'carol',
+    text: 'Confidential task'
+  }, dispatchMessage);
+
+  // Scoped agent:alice gets HTTP 403 on both REST paths
+  for (const urlPath of [`/a2a/tasks/${bobToCarol.taskId}`, `/a2a/v1/tasks/${bobToCarol.taskId}`]) {
+    const res = await fetch(`http://127.0.0.1:${testPort}${urlPath}`, {
+      headers: { Authorization: `Bearer ${aliceToken}` }
+    });
+    assert.strictEqual(res.status, 403);
+    const bodyText = await res.text();
+    assert.strictEqual(bodyText.includes('Confidential task'), false);
+  }
+
+  // Observer and admin get HTTP 200 on both REST paths
+  for (const token of [observerToken, server.authToken]) {
+    for (const urlPath of [`/a2a/tasks/${bobToCarol.taskId}`, `/a2a/v1/tasks/${bobToCarol.taskId}`]) {
+      const res = await fetch(`http://127.0.0.1:${testPort}${urlPath}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.strictEqual(res.status, 200);
+      const data = await res.json();
+      assert.strictEqual(data.taskId, bobToCarol.taskId);
+    }
+  }
 });

@@ -23,6 +23,9 @@ const {
 const { IntercomDaemon } = require('../src/core/daemon');
 const { createServer } = require('../src/core/server');
 const { writeMessage, readInboxAsync } = require('../src/core/mesh');
+const { enqueueDlq, clearDlq } = require('../src/core/dlq');
+const { routes } = require('../src/routes/router');
+const { JSON_RPC_ERRORS, getA2ATaskAsync, clearA2ATaskCache } = require('../src/bridges/a2a');
 const { withIsolatedMeshEnv, listenEphemeral, closeServer, waitForCondition } = require('./helpers/isolated-env');
 
 function openSseStream({ port, path: reqPath, token }) {
@@ -557,6 +560,246 @@ describe('IntercomDaemon — Scoped Token Issuance, SSE Isolation, Inbox & Sende
       body: JSON.stringify({ sender: 'alice', recipient: 'bob', message: 'allowed-with-scoped-token' })
     });
     assert.equal(aliceSend.status, 200);
+  });
+
+  test('enforces participant scoping on GET /api/intercom/dlq for agent, observer, admin, and unrecognized roles', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-scoped-dlq-');
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const base = `http://127.0.0.1:${daemon.port}`;
+    const aliceToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' }).token;
+    const observerToken = issueScopedToken(daemon.authToken, { scope: 'observer' }).token;
+
+    // Seed only non-alice DLQ entries first -> alice must receive []
+    enqueueDlq({ id: 'dlq-bob-carol', from: 'bob', to: 'carol', message: 'secret-bob-carol' }, 'target unreachable');
+
+    const aliceEmptyRes = await fetch(`${base}/api/intercom/dlq`, {
+      headers: { Authorization: `Bearer ${aliceToken}` }
+    });
+    assert.equal(aliceEmptyRes.status, 200);
+    assert.deepEqual(await aliceEmptyRes.json(), []);
+
+    // Seed DLQ entries matching alice across from, sender, to, and recipient fields
+    enqueueDlq({ id: 'dlq-from-alice', from: 'alice', to: 'bob', message: 'from-alice-msg' }, 'delivery failed');
+    enqueueDlq({ id: 'dlq-sender-alice', sender: 'alice', recipient: 'carol', message: 'sender-alice-msg' }, 'delivery failed');
+    enqueueDlq({ id: 'dlq-to-alice', from: 'bob', to: 'alice', message: 'to-alice-msg' }, 'delivery failed');
+    enqueueDlq({ id: 'dlq-recipient-alice', sender: 'carol', recipient: 'alice', message: 'recipient-alice-msg' }, 'delivery failed');
+    enqueueDlq({ id: 'dlq-dave-eve', sender: 'dave', recipient: 'eve', message: 'secret-dave-eve' }, 'delivery failed');
+
+    // Scoped agent:alice receives only the 4 entries involving alice
+    const aliceRes = await fetch(`${base}/api/intercom/dlq`, {
+      headers: { Authorization: `Bearer ${aliceToken}` }
+    });
+    assert.equal(aliceRes.status, 200);
+    const aliceDlq = await aliceRes.json();
+    const aliceIds = aliceDlq.map((e) => e.id).sort();
+    assert.deepEqual(aliceIds, [
+      'dlq-from-alice',
+      'dlq-recipient-alice',
+      'dlq-sender-alice',
+      'dlq-to-alice'
+    ]);
+
+    // Admin and observer receive all 6 DLQ entries across the mesh
+    for (const [label, token] of [['admin', daemon.authToken], ['observer', observerToken]]) {
+      const res = await fetch(`${base}/api/intercom/dlq`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(res.status, 200, `${label} must be able to read full DLQ`);
+      const items = await res.json();
+      assert.equal(items.length, 6, `${label} must see all DLQ entries`);
+    }
+
+    // Unrecognized role fails closed with HTTP 403
+    const getDlqRoute = routes.find((r) => r.method === 'GET' && r.route === '/api/intercom/dlq');
+    assert.ok(getDlqRoute);
+    let capturedStatus = null;
+    let capturedBody = '';
+    const fakeRes = {
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+      writeHead(code) { capturedStatus = code; this.headersSent = true; },
+      end(chunk) { capturedBody = String(chunk || ''); this.writableEnded = true; }
+    };
+    await getDlqRoute.handler({}, fakeRes, {
+      principal: { role: 'unknown-role', agent: 'alice' }
+    });
+    assert.equal(capturedStatus, 403);
+    assert.match(capturedBody, /unsupported token scope/i);
+
+    clearDlq();
+  });
+
+  test('enforces A2A task participant scoping across REST GET and JSON-RPC tasks/get and tasks/cancel', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-scoped-a2a-');
+    clearA2ATaskCache();
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const base = `http://127.0.0.1:${daemon.port}`;
+    const aliceToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' }).token;
+    const bobToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'bob' }).token;
+    const observerToken = issueScopedToken(daemon.authToken, { scope: 'observer' }).token;
+
+    // Create 3 tasks: alice->bob, bob->alice, bob->carol
+    const createTask = async (token, sender, recipient, text) => {
+      const res = await fetch(`${base}/a2a/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `create-${sender}-${recipient}`,
+          method: 'message/send',
+          params: { sender, recipient, message: { content: { text } } }
+        })
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.error, undefined);
+      return body.result;
+    };
+
+    const aliceSentTask = await createTask(aliceToken, 'alice', 'bob', 'alice-to-bob-secret');
+    const aliceRecvTask = await createTask(bobToken, 'bob', 'alice', 'bob-to-alice-secret');
+    const bobCarolTask = await createTask(bobToken, 'bob', 'carol', 'bob-to-carol-confidential');
+
+    // 1. Alice can read tasks where she is sender or recipient via REST and JSON-RPC
+    for (const ownTask of [aliceSentTask, aliceRecvTask]) {
+      for (const taskPath of [`/a2a/tasks/${ownTask.taskId}`, `/a2a/v1/tasks/${ownTask.taskId}`]) {
+        const res = await fetch(`${base}${taskPath}`, {
+          headers: { Authorization: `Bearer ${aliceToken}` }
+        });
+        assert.equal(res.status, 200);
+        const data = await res.json();
+        assert.equal(data.taskId, ownTask.taskId);
+      }
+
+      const rpcGet = await fetch(`${base}/a2a/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `get-${ownTask.taskId}`,
+          method: 'tasks/get',
+          params: { id: ownTask.taskId }
+        })
+      });
+      assert.equal(rpcGet.status, 200);
+      const rpcGetBody = await rpcGet.json();
+      assert.equal(rpcGetBody.error, undefined);
+      assert.equal(rpcGetBody.result.taskId, ownTask.taskId);
+    }
+
+    // 2. Alice is blocked from reading bob->carol via REST GET (403) and JSON-RPC tasks/get (FORBIDDEN)
+    for (const taskPath of [`/a2a/tasks/${bobCarolTask.taskId}`, `/a2a/v1/tasks/${bobCarolTask.taskId}`]) {
+      const res = await fetch(`${base}${taskPath}`, {
+        headers: { Authorization: `Bearer ${aliceToken}` }
+      });
+      assert.equal(res.status, 403);
+      const text = await res.text();
+      assert.equal(text.includes('carol'), false, '403 response must not leak task participant or payload');
+      assert.equal(text.includes(bobCarolTask.metadata.meshId), false, '403 response must not leak meshId');
+    }
+
+    const aliceCrossGet = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'cross-get',
+        method: 'tasks/get',
+        params: { id: bobCarolTask.taskId }
+      })
+    });
+    assert.equal(aliceCrossGet.status, 200);
+    const aliceCrossGetBody = await aliceCrossGet.json();
+    assert.equal(aliceCrossGetBody.result, undefined);
+    assert.equal(aliceCrossGetBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+    assert.equal(JSON.stringify(aliceCrossGetBody).includes('carol'), false);
+
+    // 3. Alice is blocked from canceling bob->carol, and task remains SUBMITTED on disk and in cache
+    const aliceCrossCancel = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'cross-cancel',
+        method: 'tasks/cancel',
+        params: { id: bobCarolTask.taskId }
+      })
+    });
+    assert.equal(aliceCrossCancel.status, 200);
+    const aliceCrossCancelBody = await aliceCrossCancel.json();
+    assert.equal(aliceCrossCancelBody.result, undefined);
+    assert.equal(aliceCrossCancelBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+    const cachedAfterDenied = await getA2ATaskAsync(bobCarolTask.taskId);
+    assert.equal(cachedAfterDenied.status, 'SUBMITTED');
+    clearA2ATaskCache();
+    const diskAfterDenied = await getA2ATaskAsync(bobCarolTask.taskId);
+    assert.equal(diskAfterDenied.status, 'SUBMITTED');
+
+    // 4. Alice can cancel tasks where she is sender or recipient
+    for (const ownTask of [aliceSentTask, aliceRecvTask]) {
+      const cancelRes = await fetch(`${base}/a2a/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `cancel-${ownTask.taskId}`,
+          method: 'tasks/cancel',
+          params: { id: ownTask.taskId }
+        })
+      });
+      assert.equal(cancelRes.status, 200);
+      const cancelBody = await cancelRes.json();
+      assert.equal(cancelBody.error, undefined);
+      assert.equal(cancelBody.result.status, 'CANCELED');
+    }
+
+    // 5. Observer can read any task via REST GET, but remains blocked on POST /a2a/sendMessage (403)
+    const obsGet = await fetch(`${base}/a2a/tasks/${bobCarolTask.taskId}`, {
+      headers: { Authorization: `Bearer ${observerToken}` }
+    });
+    assert.equal(obsGet.status, 200);
+    assert.equal((await obsGet.json()).taskId, bobCarolTask.taskId);
+
+    const obsCancelHttp = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${observerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'obs-cancel',
+        method: 'tasks/cancel',
+        params: { id: bobCarolTask.taskId }
+      })
+    });
+    assert.equal(obsCancelHttp.status, 403);
+
+    // 6. Admin can read and cancel bob->carol
+    const adminGet = await fetch(`${base}/a2a/tasks/${bobCarolTask.taskId}`, {
+      headers: { Authorization: `Bearer ${daemon.authToken}` }
+    });
+    assert.equal(adminGet.status, 200);
+
+    const adminCancel = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.authToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'admin-cancel',
+        method: 'tasks/cancel',
+        params: { id: bobCarolTask.taskId }
+      })
+    });
+    assert.equal(adminCancel.status, 200);
+    const adminCancelBody = await adminCancel.json();
+    assert.equal(adminCancelBody.error, undefined);
+    assert.equal(adminCancelBody.result.status, 'CANCELED');
   });
 });
 
