@@ -838,3 +838,150 @@ test('Hardened purifier prevents ReDoS on repeated unclosed tags and strips trai
   const elapsedMs = Date.now() - startMs;
   assert.ok(elapsedMs < 500, `Expected linear-time HTML_LIKE_RE/decoded tag scan, took ${elapsedMs}ms`);
 });
+
+test('Hardened purifier blocks 4-layer/deep entity href breakout and raw non-HTTP(S) Markdown links while preserving safe links', () => {
+  // 1. 4-layer and 20-layer entity-encoded href breakout attempts
+  const fourLayerHref = '<a href="https://example.com/a&amp;amp;amp;#41;[evil]&amp;amp;amp;#40;javascript:alert(1)&amp;amp;amp;#41;">FourLayer</a>';
+  const fourLayerOut = purifyContent(fourLayerHref, { format: 'html' });
+  assert.doesNotMatch(fourLayerOut, /(?<!\\)\]\(javascript:/i);
+  assert.match(fourLayerOut, /\[FourLayer\]\(https:\/\/example\.com\/a%29\[evil\]%28javascript:alert%281%29%29\)/);
+
+  const twentyLayerAmp = '&amp;'.repeat(20);
+  const deepLayerHref = `<a href="https://example.com/a${twentyLayerAmp}#41;[evil]${twentyLayerAmp}#40;javascript:alert(1)${twentyLayerAmp}#41;">DeepLayer</a>`;
+  const deepLayerOut = purifyContent(deepLayerHref, { format: 'html' });
+  assert.doesNotMatch(deepLayerOut, /\]\(javascript:/i);
+  assert.match(deepLayerOut, /\[DeepLayer\]\(https:\/\/example\.com\//);
+
+  // Normal multi-parameter query string with &amp; stays intact
+  const multiParamHref = '<a href="https://example.com/docs?a=1&amp;utm_source=x&amp;b=2">MultiParam</a>';
+  assert.equal(purifyContent(multiParamHref, { format: 'html' }), '[MultiParam](https://example.com/docs?a=1&b=2)');
+
+  // 2. Raw javascript:/data:/vbscript: Markdown links across HTML, text, and JSON values
+  const rawMdText = 'Click [JS](javascript:alert(1)), [Data](data:text/html,evil), [VB](vbscript:msgbox(1)), ![Img](javascript:alert(2)), and [Safe](https://example.com/ok_(1)).';
+  const cleanedText = purifyContent(rawMdText, { format: 'text' });
+  assert.doesNotMatch(cleanedText, /javascript:|data:|vbscript:|alert\(|msgbox/i);
+  assert.equal(cleanedText, 'Click JS, Data, VB, Img, and [Safe](https://example.com/ok_(1)).');
+
+  const cleanedHtmlMd = purifyContent(`<p>${rawMdText}</p>`, { format: 'html' });
+  assert.doesNotMatch(cleanedHtmlMd, /javascript:|data:|vbscript:|alert\(|msgbox/i);
+  assert.match(cleanedHtmlMd, /Click JS, Data, VB, Img, and \[Safe\]\(https:\/\/example\.com\/ok_\(1\)\)\./);
+
+  const cleanedJsonMd = JSON.parse(purifyContent({ note: rawMdText }));
+  assert.doesNotMatch(cleanedJsonMd.note, /javascript:|data:|vbscript:|alert\(|msgbox/i);
+  assert.equal(cleanedJsonMd.note, 'Click JS, Data, VB, Img, and [Safe](https://example.com/ok_(1)).');
+
+  // Entity-encoded scheme in raw Markdown link
+  assert.equal(purifyContent('[Encoded](javascript&#58;alert(1))', { format: 'text' }), 'Encoded');
+
+  // Linear-time behavior on pathological unclosed Markdown link brackets
+  const mdStart = Date.now();
+  purifyContent('[a]('.repeat(5000), { format: 'text' });
+  assert.ok(Date.now() - mdStart < 500, 'Expected linear-time Markdown link sanitization');
+});
+
+test('Hardened purifier decodes entity-encoded CSS hiding attributes and strips hidden elements across all HTML tags', () => {
+  const hiddenHtml = `
+    <main>
+      <b style="display&#58;none">SECRET_ENT_DEC</b>
+      <i style="display&colon;none">SECRET_ENT_NAMED</i>
+      <em style="disp&#x200b;lay:none">SECRET_ENT_ZWS</em>
+      <h2 style="opacity:.0">SECRET_DOT_ZERO</h2>
+      <blockquote style="font-size:0.0px">SECRET_FONT_ZERO</blockquote>
+      <table style="clip-path:inset(100%)"><tr><td>SECRET_CLIP_PATH</td></tr></table>
+      <strong style="color:transparent">SECRET_COLOR_TRANS</strong>
+      <custom-widget style="transform:scale(0)">SECRET_SCALE_ZERO</custom-widget>
+      <a style="display:none" href="https://evil.example/hidden">SECRET_HIDDEN_LINK</a>
+      <input hidden value="ignored">
+      <div style="background-color:transparent">VISIBLE_BG_TRANS</div>
+      <span style="opacity:0.5">VISIBLE_TRANSLUCENT</span>
+      <p style="transform:scale(0.5)">VISIBLE_SCALED</p>
+      <p style="font-size:0.5em">VISIBLE_SMALL_FONT</p>
+    </main>
+  `;
+  const out = purifyContent(hiddenHtml, { format: 'html' });
+  assert.doesNotMatch(out, /SECRET_/);
+  assert.match(out, /VISIBLE_BG_TRANS/);
+  assert.match(out, /VISIBLE_TRANSLUCENT/);
+  assert.match(out, /VISIBLE_SCALED/);
+  assert.match(out, /VISIBLE_SMALL_FONT/);
+
+  // Entity-encoded hidden non-container tag decoded in step 7
+  const encodedHiddenTag = '&lt;b style="color:transparent"&gt;SECRET_ENCODED_B&lt;/b&gt;VisibleAfter';
+  const encodedOut = purifyContent(encodedHiddenTag);
+  assert.doesNotMatch(encodedOut, /SECRET_ENCODED_B/);
+  assert.equal(encodedOut, 'VisibleAfter');
+});
+
+test('Hardened purifier truncates unclosed executable blocks and comments while preserving text after self-closing tags', () => {
+  const unclosedScript = purifyContent('<p>Visible before script</p><script>const secret = "leaked_script"; alert(1)', { format: 'html' });
+  assert.doesNotMatch(unclosedScript, /leaked_script|alert/i);
+  assert.equal(unclosedScript, 'Visible before script');
+
+  const unclosedStyle = purifyContent('<p>Visible before style</p><style>.leaked_css { display: none; }', { format: 'html' });
+  assert.doesNotMatch(unclosedStyle, /leaked_css|display/i);
+  assert.equal(unclosedStyle, 'Visible before style');
+
+  const unclosedComment = purifyContent('Visible before comment <!-- leaked_comment_body', { format: 'auto' });
+  assert.doesNotMatch(unclosedComment, /leaked_comment_body|<!--/i);
+  assert.equal(unclosedComment, 'Visible before comment');
+
+  const encodedUnclosedComment = purifyContent('Visible before encoded &lt;!-- leaked_encoded_comment', { format: 'auto' });
+  assert.doesNotMatch(encodedUnclosedComment, /leaked_encoded_comment|<!--/i);
+  assert.equal(encodedUnclosedComment, 'Visible before encoded');
+
+  // Self-closing executable tags must NOT truncate trailing content
+  const selfClosingSvg = purifyContent('Before <svg/> After <svg width="10" /> End', { format: 'html' });
+  assert.equal(selfClosingSvg, 'Before After End');
+});
+
+test('Hardened purifier bounds JSON recursion depth and scrapeUrl catches unexpected JSON purification errors', async () => {
+  const deepPayload = '['.repeat(4000) + '"leaf"' + ']'.repeat(4000);
+  const purifiedJsonStr = purifyContent(deepPayload, { format: 'json' });
+  assert.match(purifiedJsonStr, /\[MaxDepth\]/);
+  const parsed = JSON.parse(purifiedJsonStr);
+  assert.ok(Array.isArray(parsed));
+
+  // Verify scrapeUrl handles 4,000-level nested JSON payload cleanly without RangeError
+  const deepScrape = await scrapeUrl('https://public.example.com/deep.json', {
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+      text: async () => deepPayload,
+      body: null
+    })
+  });
+  assert.equal(deepScrape.ok, true);
+  assert.equal(deepScrape.format, 'json');
+  assert.match(deepScrape.content, /\[MaxDepth\]/);
+  assert.ok(Array.isArray(deepScrape.json));
+
+  // Verify scrapeUrl returns { ok: false } if JSON purification throws unexpectedly
+  const origParse = JSON.parse;
+  const throwingObj = {};
+  Object.defineProperty(throwingObj, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('simulated getter failure');
+    }
+  });
+  JSON.parse = () => throwingObj;
+  let errScrape;
+  try {
+    errScrape = await scrapeUrl('https://public.example.com/boom.json', {
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        text: async () => '{"boom":true}',
+        body: null
+      })
+    });
+  } finally {
+    JSON.parse = origParse;
+  }
+  assert.equal(errScrape.ok, false);
+  assert.match(errScrape.error, /simulated getter failure/);
+});
