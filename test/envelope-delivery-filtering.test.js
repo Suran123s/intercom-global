@@ -224,7 +224,7 @@ test('waitForUnread ignores expired and terminal envelopes and wakes only on liv
   assert.deepStrictEqual(woken.map((m) => m.id), [liveEnv.id]);
 });
 
-test('MCP receive_messages and intercom_read exclude expired TTL envelopes and fill limit with live messages', async (t) => {
+test('MCP receive_messages and intercom_read exclude expired, read, metadata.read, and terminal envelopes and fill limit with live messages', async (t) => {
   const { meshDir, env } = withIsolatedMeshEnv(t, 'intercom-mcp-ttl-');
   const agent = 'mcp-ttl-agent';
   const now = Date.now();
@@ -235,6 +235,34 @@ test('MCP receive_messages and intercom_read exclude expired TTL envelopes and f
     payload: { message: 'expired-task' },
     epochMs: now - 60_000,
     ttl: 1000
+  });
+  const completedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'completed-task' },
+    epochMs: now - 50_000,
+    status: 'COMPLETED'
+  });
+  const ackedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'acknowledged-task' },
+    epochMs: now - 40_000,
+    status: 'ACKNOWLEDGED'
+  });
+  const readEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'read-task' },
+    epochMs: now - 30_000,
+    read: true
+  });
+  const metaReadEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'metadata-read-task' },
+    epochMs: now - 20_000,
+    metadata: { read: true }
   });
   const liveEnv1 = MessageEnvelope.create({
     sender: 'supervisor',
@@ -250,9 +278,9 @@ test('MCP receive_messages and intercom_read exclude expired TTL envelopes and f
     epochMs: now - 1_000,
     ttl: 300_000
   });
-  await writeMessage(agent, expiredEnv, { meshDir });
-  await writeMessage(agent, liveEnv1, { meshDir });
-  await writeMessage(agent, liveEnv2, { meshDir });
+  for (const envItem of [expiredEnv, completedEnv, ackedEnv, readEnv, metaReadEnv, liveEnv1, liveEnv2]) {
+    await writeMessage(agent, envItem, { meshDir });
+  }
 
   const serverPath = path.resolve(__dirname, '..', 'bin', 'intercom-mcp.js');
   const transport = new StdioClientTransport({
@@ -266,6 +294,17 @@ test('MCP receive_messages and intercom_read exclude expired TTL envelopes and f
     try { await client.close(); } catch {}
   });
 
+  // Tight limit: 1 must skip all older suppressed envelopes and return the oldest live unread envelope
+  const recvOneRes = await client.callTool({
+    name: 'receive_messages',
+    arguments: { agent, limit: 1, ack: false }
+  });
+  assert.strictEqual(recvOneRes.isError, undefined);
+  const recvOneParsed = JSON.parse(recvOneRes.content[0].text);
+  assert.strictEqual(recvOneParsed.count, 1);
+  assert.deepStrictEqual(recvOneParsed.messages.map((m) => m.id), [liveEnv1.id]);
+
+  // Tight limit: 2 must fill with both live unread envelopes without starvation
   const recvRes = await client.callTool({
     name: 'receive_messages',
     arguments: { agent, limit: 2, ack: false }
@@ -275,6 +314,7 @@ test('MCP receive_messages and intercom_read exclude expired TTL envelopes and f
   assert.strictEqual(recvParsed.count, 2);
   assert.deepStrictEqual(recvParsed.messages.map((m) => m.id), [liveEnv1.id, liveEnv2.id]);
 
+  // intercom_read must return only live unread envelopes
   const readRes = await client.callTool({
     name: 'intercom_read',
     arguments: { forAgent: agent }
@@ -282,6 +322,33 @@ test('MCP receive_messages and intercom_read exclude expired TTL envelopes and f
   assert.strictEqual(readRes.isError, undefined);
   const readParsed = JSON.parse(readRes.content[0].text);
   assert.deepStrictEqual(readParsed.map((m) => m.id), [liveEnv1.id, liveEnv2.id]);
+
+  // Acking live messages leaves only suppressed envelopes; subsequent calls must return empty
+  const ackRes = await client.callTool({
+    name: 'receive_messages',
+    arguments: { agent, limit: 2, ack: true }
+  });
+  assert.strictEqual(ackRes.isError, undefined);
+  const ackParsed = JSON.parse(ackRes.content[0].text);
+  assert.strictEqual(ackParsed.count, 2);
+  assert.deepStrictEqual(ackParsed.messages.map((m) => m.id), [liveEnv1.id, liveEnv2.id]);
+
+  const emptyRecvRes = await client.callTool({
+    name: 'receive_messages',
+    arguments: { agent, limit: 2, ack: false }
+  });
+  assert.strictEqual(emptyRecvRes.isError, undefined);
+  const emptyRecvParsed = JSON.parse(emptyRecvRes.content[0].text);
+  assert.strictEqual(emptyRecvParsed.count, 0);
+  assert.deepStrictEqual(emptyRecvParsed.messages, []);
+
+  const emptyReadRes = await client.callTool({
+    name: 'intercom_read',
+    arguments: { forAgent: agent }
+  });
+  assert.strictEqual(emptyReadRes.isError, undefined);
+  const emptyReadParsed = JSON.parse(emptyReadRes.content[0].text);
+  assert.deepStrictEqual(emptyReadParsed, []);
 });
 
 test('startSessionBridge ignores expired, metadata.read, and COMPLETED envelopes in discrete and legacy mailboxes', async (t) => {
