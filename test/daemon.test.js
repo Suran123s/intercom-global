@@ -2,8 +2,107 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
-const { startDaemon, stopDaemon, daemonStatus, readPid } = require('../src/core/daemon-manager');
+const childProcess = require('child_process');
+const {
+  startDaemon,
+  stopDaemon,
+  daemonStatus,
+  readPid,
+  probeHealthSync
+} = require('../src/core/daemon-manager');
+const { MAX_HEALTH_RESPONSE_BYTES } = require('../src/core/daemon');
 const { withIsolatedMeshEnv, getFreePort } = require('./helpers/isolated-env');
+
+const IS_WIN = process.platform === 'win32';
+
+function startHttpMockServer(t, { statusCode = 200, contentType = 'text/plain', body = '' }) {
+  return new Promise((resolve, reject) => {
+    const serverScript = `
+      const http = require('http');
+      const statusCode = Number(process.argv[1]);
+      const contentType = process.argv[2];
+      const bodyLen = Number(process.argv[3]);
+      const body = bodyLen > 0 ? 'X'.repeat(bodyLen) : process.argv[4];
+      const server = http.createServer((req, res) => {
+        res.writeHead(statusCode, { 'Content-Type': contentType });
+        res.end(body);
+      });
+      server.listen(0, '127.0.0.1', () => {
+        process.stdout.write('PORT:' + server.address().port + '\\n');
+      });
+    `;
+    const isRepeat = typeof body === 'object' && body && Number.isInteger(body.repeatX);
+    const args = [
+      '-e',
+      serverScript,
+      String(statusCode),
+      contentType,
+      isRepeat ? String(body.repeatX) : '0',
+      isRepeat ? '' : String(body)
+    ];
+    const child = childProcess.spawn(process.execPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    t.after(() => {
+      try {
+        process.kill(child.pid, 'SIGKILL');
+      } catch {}
+    });
+
+    let out = '';
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for mock HTTP server port (got: ${out})`));
+    }, 3000);
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+      const match = /PORT:(\d+)/.exec(out);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ child, port: Number(match[1]) });
+      }
+    });
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`Mock HTTP server exited early (code=${code}, signal=${signal})`));
+    });
+  });
+}
+
+function spawnDummyProcess(t, script, extraArgs = []) {
+  const child = childProcess.spawn(process.execPath, ['-e', script, ...extraArgs], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true
+  });
+  t.after(() => {
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch {}
+  });
+  return child;
+}
+
+function waitForChildStdout(child, expectedSubstring, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for child stdout "${expectedSubstring}" (got: ${out})`));
+    }, timeoutMs);
+    const onData = (chunk) => {
+      out += chunk.toString('utf8');
+      if (out.includes(expectedSubstring)) {
+        clearTimeout(timer);
+        child.stdout.off('data', onData);
+        resolve();
+      }
+    };
+    child.stdout.on('data', onData);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`Child exited early (code=${code}, signal=${signal}) before emitting "${expectedSubstring}"`));
+    });
+  });
+}
 
 test('readPid handles missing, corrupt, and valid PID files', (t) => {
   const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-pid-');
@@ -153,4 +252,328 @@ test('PID helpers fail closed on symlinked daemon.pid and daemon.<port>.pid with
   assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), String(process.pid));
   assert.strictEqual(fs.lstatSync(defaultPidLink).isSymbolicLink(), true);
   assert.strictEqual(fs.lstatSync(portPidLink).isSymbolicLink(), true);
+});
+
+test('readPid enforces port-mismatch guard when daemon.pid tracks a different port', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-port-mismatch-');
+  const defaultPidFile = path.join(meshDir, 'daemon.pid');
+  fs.writeFileSync(defaultPidFile, JSON.stringify({ pid: 42424, port: 4151 }), 'utf8');
+
+  assert.strictEqual(readPid(), 42424);
+  assert.strictEqual(readPid(4151), 42424);
+  assert.strictEqual(readPid(4152), null);
+});
+
+test('probeHealthSync distinguishes online Intercom daemon, port_conflict responses, oversized bodies, and offline ports', async (t) => {
+  // 1. Valid Intercom health JSON -> online
+  const okSrv = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ status: 'ONLINE', pid: process.pid })
+  });
+  assert.deepStrictEqual(probeHealthSync(okSrv.port), {
+    status: 'online',
+    pid: process.pid,
+    reason: null
+  });
+
+  // 2. HTTP 200 non-Intercom text/plain -> port_conflict
+  const textSrv = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'text/plain',
+    body: 'not intercom'
+  });
+  const textRes = probeHealthSync(textSrv.port);
+  assert.strictEqual(textRes.status, 'port_conflict');
+  assert.strictEqual(textRes.pid, null);
+  assert.match(textRes.reason, /non-JSON/i);
+
+  // 3. HTTP 200 unexpected JSON schema -> port_conflict
+  const badJsonSrv = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: true, pid: -5 })
+  });
+  const badJsonRes = probeHealthSync(badJsonSrv.port);
+  assert.strictEqual(badJsonRes.status, 'port_conflict');
+  assert.strictEqual(badJsonRes.pid, null);
+  assert.match(badJsonRes.reason, /unexpected JSON/i);
+
+  // 4. HTTP 200 oversized payload (> 64 KB) -> port_conflict
+  const bigSrv = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'text/plain',
+    body: { repeatX: MAX_HEALTH_RESPONSE_BYTES + 1024 }
+  });
+  const bigRes = probeHealthSync(bigSrv.port);
+  assert.strictEqual(bigRes.status, 'port_conflict');
+  assert.strictEqual(bigRes.pid, null);
+  assert.match(bigRes.reason, /oversized/i);
+
+  // 5. HTTP 500 -> port_conflict
+  const errSrv = await startHttpMockServer(t, {
+    statusCode: 500,
+    contentType: 'text/plain',
+    body: 'internal error'
+  });
+  const errRes = probeHealthSync(errSrv.port);
+  assert.strictEqual(errRes.status, 'port_conflict');
+  assert.strictEqual(errRes.pid, null);
+  assert.match(errRes.reason, /HTTP 500/);
+
+  // 6. Closed port -> offline
+  const closedPort = await getFreePort();
+  const closedRes = probeHealthSync(closedPort);
+  assert.strictEqual(closedRes.status, 'offline');
+  assert.strictEqual(closedRes.pid, null);
+  assert.ok(closedRes.reason);
+
+  // 7. Invalid port -> offline
+  const invalidRes = probeHealthSync('not-a-port');
+  assert.strictEqual(invalidRes.status, 'offline');
+  assert.strictEqual(invalidRes.pid, null);
+  assert.match(invalidRes.reason, /Invalid TCP port/);
+});
+
+test('startDaemon returns port_conflict error against non-Intercom HTTP 200 server', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-daemon-port-conflict-');
+  const blocker = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'text/plain',
+    body: 'not intercom'
+  });
+
+  const res = startDaemon(blocker.port);
+  assert.strictEqual(res.status, 'error');
+  assert.strictEqual(res.reason, 'port_conflict');
+  assert.strictEqual(res.port, blocker.port);
+  assert.match(res.error, /Port conflict/i);
+});
+
+test('startDaemon fails closed with logPath and log tail when child stays alive past 3s without binding', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-daemon-timeout-');
+  const port = await getFreePort();
+
+  const realSpawn = childProcess.spawn;
+  let spawnedChild = null;
+  t.after(() => {
+    if (spawnedChild && spawnedChild.pid) {
+      try { process.kill(spawnedChild.pid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    const hangScript = "console.error('hang_startup_diagnostic'); setInterval(() => {}, 1000);";
+    spawnedChild = realSpawn(process.execPath, ['-e', hangScript], opts);
+    return spawnedChild;
+  });
+
+  let res;
+  try {
+    res = startDaemon(port);
+  } finally {
+    mockSpawn.mock.restore();
+  }
+
+  assert.strictEqual(res.status, 'error');
+  assert.strictEqual(res.port, port);
+  assert.ok(res.logPath && fs.existsSync(res.logPath), 'logPath must exist');
+  assert.match(res.error, /Timed out waiting for daemon/i);
+  assert.match(res.error, /hang_startup_diagnostic/);
+});
+
+test('stopDaemon falls back to SIGTERM for process without HTTP server and cleans PID files', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-sigterm-');
+  const port = await getFreePort();
+
+  const child = spawnDummyProcess(t, "console.log('READY'); setInterval(() => {}, 1000);");
+  await waitForChildStdout(child, 'READY');
+
+  const portPidFile = path.join(meshDir, `daemon.${port}.pid`);
+  const defaultPidFile = path.join(meshDir, 'daemon.pid');
+  const record = JSON.stringify({ pid: child.pid, port });
+  fs.writeFileSync(portPidFile, record, 'utf8');
+  fs.writeFileSync(defaultPidFile, record, 'utf8');
+
+  const res = stopDaemon(port);
+  assert.strictEqual(res.status, 'stopped');
+  assert.strictEqual(res.pid, child.pid);
+  assert.strictEqual(fs.existsSync(portPidFile), false);
+  assert.strictEqual(fs.existsSync(defaultPidFile), false);
+});
+
+test('stopDaemon preserves PID files and returns error when target process ignores SIGTERM', async (t) => {
+  if (IS_WIN) {
+    t.skip('POSIX SIGTERM trap semantics do not apply on Windows');
+    return;
+  }
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-stuck-');
+  const port = await getFreePort();
+
+  const child = spawnDummyProcess(
+    t,
+    "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"
+  );
+  await waitForChildStdout(child, 'READY');
+
+  const portPidFile = path.join(meshDir, `daemon.${port}.pid`);
+  const defaultPidFile = path.join(meshDir, 'daemon.pid');
+  const record = JSON.stringify({ pid: child.pid, port });
+  fs.writeFileSync(portPidFile, record, 'utf8');
+  fs.writeFileSync(defaultPidFile, record, 'utf8');
+
+  const res = stopDaemon(port);
+  assert.strictEqual(res.status, 'error');
+  assert.strictEqual(res.pid, child.pid);
+  assert.match(res.error, /did not exit/i);
+  assert.strictEqual(fs.existsSync(portPidFile), true, 'port PID file must be preserved when process stays alive');
+  assert.strictEqual(fs.existsSync(defaultPidFile), true, 'default PID file must be preserved when process stays alive');
+});
+
+test('stopDaemon returns error on non-ESRCH process.kill failures', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-kill-err-');
+  const port = await getFreePort();
+
+  const child = spawnDummyProcess(t, "console.log('READY'); setInterval(() => {}, 1000);");
+  await waitForChildStdout(child, 'READY');
+
+  const portPidFile = path.join(meshDir, `daemon.${port}.pid`);
+  fs.writeFileSync(portPidFile, JSON.stringify({ pid: child.pid, port }), 'utf8');
+
+  const realKill = process.kill;
+  const mockKill = t.mock.method(process, 'kill', (pid, sig) => {
+    if (pid === child.pid && sig === 'SIGTERM') {
+      const err = new Error('operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return realKill.call(process, pid, sig);
+  });
+
+  let res;
+  try {
+    res = stopDaemon(port);
+  } finally {
+    mockKill.mock.restore();
+  }
+
+  assert.strictEqual(res.status, 'error');
+  assert.strictEqual(res.pid, child.pid);
+  assert.match(res.error, /operation not permitted/);
+  assert.strictEqual(fs.existsSync(portPidFile), true);
+});
+
+test('daemonStatus fails closed on wedged/recycled PID, port_conflict, and mismatched health PID', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-wedged-');
+  const child = spawnDummyProcess(t, "console.log('READY'); setInterval(() => {}, 1000);");
+  await waitForChildStdout(child, 'READY');
+
+  // 1. Live non-Intercom process with closed port -> offline (not online)
+  const closedPort = await getFreePort();
+  const portPidFile = path.join(meshDir, `daemon.${closedPort}.pid`);
+  fs.writeFileSync(portPidFile, JSON.stringify({ pid: child.pid, port: closedPort }), 'utf8');
+  const wedgedStatus = daemonStatus(closedPort);
+  assert.strictEqual(wedgedStatus.status, 'offline');
+  assert.strictEqual(wedgedStatus.pid, null);
+
+  // 2. Live process with non-Intercom HTTP server on port -> port_conflict (not online)
+  const nonIntercom = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'text/plain',
+    body: 'other service'
+  });
+  fs.writeFileSync(
+    path.join(meshDir, `daemon.${nonIntercom.port}.pid`),
+    JSON.stringify({ pid: child.pid, port: nonIntercom.port }),
+    'utf8'
+  );
+  const conflictStatus = daemonStatus(nonIntercom.port);
+  assert.strictEqual(conflictStatus.status, 'port_conflict');
+  assert.strictEqual(conflictStatus.pid, null);
+
+  // 3. Live process whose tracked PID does not match the Intercom health payload PID -> offline
+  const otherDaemon = await startHttpMockServer(t, {
+    statusCode: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ status: 'ONLINE', pid: child.pid + 12345 })
+  });
+  fs.writeFileSync(
+    path.join(meshDir, `daemon.${otherDaemon.port}.pid`),
+    JSON.stringify({ pid: child.pid, port: otherDaemon.port }),
+    'utf8'
+  );
+  const mismatchStatus = daemonStatus(otherDaemon.port);
+  assert.strictEqual(mismatchStatus.status, 'offline');
+  assert.strictEqual(mismatchStatus.pid, null);
+  assert.match(mismatchStatus.reason, /does not match tracked pid/i);
+
+  // 4. Legacy numeric-only daemon.pid with no port -> offline
+  fs.writeFileSync(path.join(meshDir, 'daemon.pid'), String(child.pid), 'utf8');
+  const noPortStatus = daemonStatus();
+  assert.strictEqual(noPortStatus.status, 'offline');
+  assert.strictEqual(noPortStatus.pid, null);
+});
+
+test('stopDaemon logs structured SecurityError records when PID files become symlinks during cleanupPidFiles', async (t) => {
+  if (IS_WIN) {
+    t.skip('Symlink test requires POSIX semantics');
+    return;
+  }
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-cleanup-sec-');
+  const port = await getFreePort();
+  const externalTarget = path.join(root, 'external-cleanup-target.txt');
+  fs.writeFileSync(externalTarget, 'keep-me', 'utf8');
+
+  const portPidFile = path.join(meshDir, `daemon.${port}.pid`);
+  const defaultPidFile = path.join(meshDir, 'daemon.pid');
+
+  // Replace default daemon.pid with a symlink right away
+  fs.symlinkSync(externalTarget, defaultPidFile);
+
+  // Spawn a child that swaps its own port PID file to a symlink on SIGTERM right before exiting
+  const swapScript = `
+    const fs = require('fs');
+    const [portPid, target] = process.argv.slice(1);
+    process.on('SIGTERM', () => {
+      try { fs.unlinkSync(portPid); } catch {}
+      try { fs.symlinkSync(target, portPid); } catch {}
+      process.exit(0);
+    });
+    console.log('READY');
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawnDummyProcess(t, swapScript, [portPidFile, externalTarget]);
+  await waitForChildStdout(child, 'READY');
+
+  fs.writeFileSync(portPidFile, JSON.stringify({ pid: child.pid, port }), 'utf8');
+
+  const stderrLines = [];
+  const mockStderr = t.mock.method(process.stderr, 'write', (chunk) => {
+    stderrLines.push(String(chunk));
+    return true;
+  });
+
+  let stopRes;
+  try {
+    stopRes = stopDaemon(port);
+  } finally {
+    mockStderr.mock.restore();
+  }
+
+  assert.strictEqual(stopRes.status, 'stopped');
+  assert.strictEqual(stopRes.pid, child.pid);
+  assert.strictEqual(fs.readFileSync(externalTarget, 'utf8'), 'keep-me');
+
+  const parsedEvents = stderrLines
+    .join('')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      try { return JSON.parse(line); } catch { return null; }
+    })
+    .filter((rec) => rec && rec.event === 'daemon_pid_security_error');
+
+  assert.ok(parsedEvents.length >= 2, `Expected >= 2 daemon_pid_security_error records, got ${parsedEvents.length}`);
+  assert.ok(parsedEvents.some((r) => /SecurityError removing PID file/.test(r.message)));
+  assert.ok(parsedEvents.some((r) => /SecurityError cleaning default PID file/.test(r.message)));
 });
