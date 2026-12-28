@@ -164,7 +164,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
       assert.match(body, /intercom_messages_sent_total\{priority="HIGH",recipient="metrics-sse-agent",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_messages_total\{recipient="metrics-sse-agent",status="delivered_fast_path",type="task_dispatch"\} [1-9]\d*/);
       assert.match(body, /intercom_messages_total\{recipient="metrics-safe-agent",status="delivered_safe_path",type="task_dispatch"\} [1-9]\d*/);
-      assert.match(body, /intercom_fast_queue_delivered_total\{mode="fast-path-sse"\} [1-9]\d*/);
+      assert.match(body, /intercom_fast_queue_delivered_total\{mode="fast_path_sse"\} [1-9]\d*/);
       assert.match(body, /intercom_dlq_enqueued_total\{reason="ETIMEDOUT"\} [1-9]\d*/);
       assert.match(body, /intercom_dlq_enqueued_total\{reason="INVALID_SCHEMA"\} [1-9]\d*/);
       assert.match(body, /intercom_compaction_runs_total [1-9]\d*/);
@@ -225,7 +225,11 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
 
     const rendered = await reg.formatPrometheusAsync();
     assert.ok(rendered.includes('intercom_dlq_poison_messages 2'));
-    assert.ok(rendered.includes('intercom_delivery_latency_ms_bucket{le="+Inf"} 0'));
+    assert.ok(rendered.includes('# HELP intercom_delivery_latency_ms'));
+    assert.ok(rendered.includes('# TYPE intercom_delivery_latency_ms histogram'));
+    assert.ok(!rendered.includes('intercom_delivery_latency_ms_bucket{le='));
+    assert.ok(!rendered.includes('intercom_delivery_latency_ms_sum 0'));
+    assert.ok(!rendered.includes('intercom_delivery_latency_ms_count 0'));
   });
 
   test('Compaction reclaimed bytes metric is emitted with # HELP and # TYPE when compactionRuns > 0', async () => {
@@ -292,7 +296,7 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
 
     const scrape = await httpRequest(daemon.port, 'GET', '/metrics', null, daemon.authToken);
     assert.equal(scrape.statusCode, 200);
-    assert.match(scrape.body, /intercom_fast_queue_delivered_total\{mode="fast-path-memory"\} [3-9]\d*/);
+    assert.match(scrape.body, /intercom_fast_queue_delivered_total\{mode="fast_path_memory"\} [3-9]\d*/);
     assert.match(
       scrape.body,
       /intercom_messages_total\{recipient="fq-disk-fallback-agent",status="delivered_safe_path",type="task_dispatch"\} [1-9]\d*/
@@ -526,5 +530,48 @@ describe('Live Prometheus Metrics Exposition & Hooks', () => {
     assert.ok(!rendered.includes('custom_unbounded_type'));
     assert.ok(!rendered.includes('SUPER_URGENT'));
     assert.ok(!rendered.includes('arbitrary_status'));
+  });
+
+  test('Cold vs warm intercom_delivery_latency_ms avoids unlabeled drift and recordFastQueueDelivery normalizes modes', async () => {
+    const reg = new MetricsRegistry(iso.meshDir);
+
+    // Cold scrape: only # HELP and # TYPE, zero unlabeled bucket/sum/count lines
+    const cold = await reg.formatPrometheusAsync();
+    assert.ok(cold.includes('# HELP intercom_delivery_latency_ms Message delivery latency in milliseconds'));
+    assert.ok(cold.includes('# TYPE intercom_delivery_latency_ms histogram'));
+    assert.ok(!cold.includes('intercom_delivery_latency_ms_bucket'));
+    assert.ok(!cold.includes('intercom_delivery_latency_ms_sum'));
+    assert.ok(!cold.includes('intercom_delivery_latency_ms_count'));
+
+    // Warm scrape: only transport-labeled series appear
+    reg.recordMessageDelivered('task_dispatch', 'worker-a', 'delivered_safe_path', 12.5, 'safe_path_disk');
+    reg.recordMessageDelivered('task_dispatch', 'worker-b', 'delivered_fast_path', 2.0, 'fast_path_sse');
+
+    // Fast-queue mode alias normalization & bounded allowlist
+    reg.recordFastQueueDelivery('fast-path-sse');
+    reg.recordFastQueueDelivery('fast_path_sse');
+    reg.recordFastQueueDelivery('fast-path-memory');
+    reg.recordFastQueueDelivery('fast_path_memory');
+    reg.recordFastQueueDelivery('unbounded-custom-mode');
+
+    const warm = await reg.formatPrometheusAsync();
+    assert.ok(!warm.includes('intercom_delivery_latency_ms_bucket{le='));
+    assert.ok(!warm.includes('intercom_delivery_latency_ms_sum '));
+    assert.ok(!warm.includes('intercom_delivery_latency_ms_count '));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_bucket{transport="safe_path_disk",le="25"} 1'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_bucket{transport="safe_path_disk",le="+Inf"} 1'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_sum{transport="safe_path_disk"} 12.50'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_count{transport="safe_path_disk"} 1'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_bucket{transport="fast_path_sse",le="5"} 1'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_bucket{transport="fast_path_sse",le="+Inf"} 1'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_sum{transport="fast_path_sse"} 2.00'));
+    assert.ok(warm.includes('intercom_delivery_latency_ms_count{transport="fast_path_sse"} 1'));
+
+    assert.ok(warm.includes('intercom_fast_queue_delivered_total{mode="fast_path_sse"} 2'));
+    assert.ok(warm.includes('intercom_fast_queue_delivered_total{mode="fast_path_memory"} 2'));
+    assert.ok(warm.includes('intercom_fast_queue_delivered_total{mode="other"} 1'));
+    assert.ok(!warm.includes('mode="fast-path-sse"'));
+    assert.ok(!warm.includes('mode="fast-path-memory"'));
+    assert.ok(!warm.includes('unbounded-custom-mode'));
   });
 });

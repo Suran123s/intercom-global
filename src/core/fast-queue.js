@@ -342,14 +342,14 @@ class FastQueue extends EventEmitter {
         if (hasSubscribers) {
           this.emit(eventName, envelopeData);
         }
-        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+        try { metrics.recordFastQueueDelivery('fast_path_memory'); } catch {}
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
       if (hasSubscribers) {
         // Active subscriber(s) receive the message immediately; dequeue/do not retain in agentQueues
         this.emit(eventName, envelopeData);
-        try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+        try { metrics.recordFastQueueDelivery('fast_path_memory'); } catch {}
         return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
       }
 
@@ -361,7 +361,7 @@ class FastQueue extends EventEmitter {
       }
       q.push(envelopeData);
       this.agentQueues.set(cleanRecipient, q);
-      try { metrics.recordFastQueueDelivery('fast-path-memory'); } catch {}
+      try { metrics.recordFastQueueDelivery('fast_path_memory'); } catch {}
       return { mode: 'fast-path-memory', delivered: true, inMemory: true, envelope: envelopeData };
     }
 
