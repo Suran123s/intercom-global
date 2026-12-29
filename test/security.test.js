@@ -120,7 +120,7 @@ test('getChannelFile restricts files inside MESH_DIR/channels', (t) => {
   assert.strictEqual(path.basename(file), 'secret.jsonl');
 });
 
-test('PiIntercomClient sanitizes agent name and incoming message sender name', (t) => {
+test('PiIntercomClient sanitizes agent name and incoming message sender name', async (t) => {
   const { meshDir } = withIsolatedMeshEnv(t, 'intercom-sec-pi-');
   const client = new PiIntercomClient({ name: '../../malicious-agent', meshDir, logger: () => {} });
   assert.strictEqual(client.name, 'malicious-agent');
@@ -142,6 +142,7 @@ test('PiIntercomClient sanitizes agent name and incoming message sender name', (
 
   client.sendMessage = () => {};
   client.handleMessage(testMsg);
+  await client.flushInboundQueue();
 
   const inbox = readInbox('malicious-agent');
   assert.strictEqual(inbox.length, 1);

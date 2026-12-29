@@ -1040,6 +1040,217 @@ function readSafeJsonConfigSync(filePath, options = {}) {
   }
 }
 
+async function assertSafeConfigAncestorsAsync(filePath, options = {}) {
+  const resolvedTarget = path.resolve(filePath);
+  const parentDir = path.dirname(resolvedTarget);
+
+  if (options && typeof options.baseDir === 'string' && options.baseDir.trim()) {
+    const resolvedBase = path.resolve(options.baseDir);
+    if (!isPathStrictlyInside(resolvedTarget, resolvedBase)) {
+      return {
+        ok: false,
+        reason: `Unsafe config file "${filePath}": path escapes trusted base directory "${resolvedBase}"`
+      };
+    }
+
+    let baseStat;
+    try {
+      baseStat = await fs.promises.lstat(resolvedBase);
+    } catch (err) {
+      return {
+        ok: false,
+        code: err && err.code,
+        reason: `Unable to stat config base directory "${resolvedBase}": ${err.message}`
+      };
+    }
+    if (baseStat.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: `Unsafe config file "${filePath}": symlinked ancestor "${resolvedBase}" is rejected`
+      };
+    }
+    if (!baseStat.isDirectory()) {
+      return {
+        ok: false,
+        reason: `Unsafe config file "${filePath}": base directory "${resolvedBase}" is not a directory`
+      };
+    }
+
+    const relParent = path.relative(resolvedBase, parentDir);
+    if (relParent && relParent !== '.') {
+      const segments = relParent.split(path.sep).filter(Boolean);
+      let current = resolvedBase;
+      for (const seg of segments) {
+        current = path.join(current, seg);
+        let segStat;
+        try {
+          segStat = await fs.promises.lstat(current);
+        } catch (err) {
+          return {
+            ok: false,
+            code: err && err.code,
+            reason: `Unable to stat config ancestor "${current}": ${err.message}`
+          };
+        }
+        if (segStat.isSymbolicLink()) {
+          return {
+            ok: false,
+            reason: `Unsafe config file "${filePath}": symlinked ancestor "${current}" is rejected`
+          };
+        }
+        if (!segStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: `Unsafe config file "${filePath}": ancestor "${current}" is not a directory`
+          };
+        }
+      }
+    }
+    return { ok: true, resolvedTarget };
+  }
+
+  // Without an explicit baseDir, check immediate parent (and walk from cwd when contained in cwd)
+  // so symlinked parents are rejected without tripping over OS-level symlinks like /tmp or /var on macOS.
+  const cwd = path.resolve(process.cwd());
+  if (isPathStrictlyInside(resolvedTarget, cwd)) {
+    const relParent = path.relative(cwd, parentDir);
+    if (relParent && relParent !== '.') {
+      const segments = relParent.split(path.sep).filter(Boolean);
+      let current = cwd;
+      for (const seg of segments) {
+        current = path.join(current, seg);
+        let segStat;
+        try {
+          segStat = await fs.promises.lstat(current);
+        } catch (err) {
+          return {
+            ok: false,
+            code: err && err.code,
+            reason: `Unable to stat config ancestor "${current}": ${err.message}`
+          };
+        }
+        if (segStat.isSymbolicLink()) {
+          return {
+            ok: false,
+            reason: `Unsafe config file "${filePath}": symlinked ancestor "${current}" is rejected`
+          };
+        }
+        if (!segStat.isDirectory()) {
+          return {
+            ok: false,
+            reason: `Unsafe config file "${filePath}": ancestor "${current}" is not a directory`
+          };
+        }
+      }
+    }
+    return { ok: true, resolvedTarget };
+  }
+
+  let parentStat;
+  try {
+    parentStat = await fs.promises.lstat(parentDir);
+  } catch (err) {
+    return {
+      ok: false,
+      code: err && err.code,
+      reason: `Unable to stat config parent directory "${parentDir}": ${err.message}`
+    };
+  }
+  if (parentStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      reason: `Unsafe config file "${filePath}": symlinked ancestor "${parentDir}" is rejected`
+    };
+  }
+  if (!parentStat.isDirectory()) {
+    return {
+      ok: false,
+      reason: `Unsafe config file "${filePath}": ancestor "${parentDir}" is not a directory`
+    };
+  }
+  return { ok: true, resolvedTarget };
+}
+
+/**
+ * Asynchronously opens a local JSON config file safely using O_RDONLY | O_NOFOLLOW (on POSIX),
+ * validates ancestor non-symlink containment, regular-file type, POSIX uid ownership,
+ * and non-group/world-writable permissions via fh.stat() on the open file handle,
+ * and reads + parses JSON directly from that handle to prevent TOCTOU races.
+ * @param {string} filePath
+ * @param {object} [options]
+ * @param {string} [options.baseDir]
+ * @param {boolean} [options.checkGroupWritable=true]
+ * @param {number} [options.expectedUid]
+ * @returns {Promise<{ ok: boolean, data?: any, stat?: fs.Stats, code?: string, reason?: string }>}
+ */
+async function readSafeJsonConfigAsync(filePath, options = {}) {
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    return { ok: false, reason: 'Invalid config file path' };
+  }
+  const ancestorCheck = await assertSafeConfigAncestorsAsync(filePath, options);
+  if (!ancestorCheck.ok) {
+    return ancestorCheck;
+  }
+  const { resolvedTarget } = ancestorCheck;
+
+  // Pre-check leaf via lstat to reject symlinks (required on Windows without O_NOFOLLOW
+  // and ensures broken symlinks are never misclassified as quiet ENOENT) and non-regular files (e.g. FIFOs).
+  let leafStat;
+  try {
+    leafStat = await fs.promises.lstat(resolvedTarget);
+  } catch (err) {
+    return { ok: false, code: err && err.code, reason: `Unable to stat config file "${filePath}": ${err.message}` };
+  }
+  if (leafStat.isSymbolicLink()) {
+    return { ok: false, reason: `Unsafe config file "${filePath}": symlinks are rejected` };
+  }
+  if (!leafStat.isFile()) {
+    return { ok: false, reason: `Unsafe config file "${filePath}": must be a regular file` };
+  }
+
+  const openFlags = fs.constants.O_RDONLY
+    | (process.platform !== 'win32' && fs.constants && typeof fs.constants.O_NOFOLLOW === 'number'
+      ? fs.constants.O_NOFOLLOW
+      : 0)
+    | (process.platform !== 'win32' && fs.constants && typeof fs.constants.O_NONBLOCK === 'number'
+      ? fs.constants.O_NONBLOCK
+      : 0);
+
+  let fh;
+  try {
+    fh = await fs.promises.open(resolvedTarget, openFlags);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      return { ok: false, code: 'ELOOP', reason: `Unsafe config file "${filePath}": symlinks are rejected` };
+    }
+    return { ok: false, code: err && err.code, reason: `Unable to open config file "${filePath}": ${err.message}` };
+  }
+
+  let raw;
+  let st;
+  try {
+    st = await fh.stat();
+    const statCheck = validateConfigFileStat(filePath, st, options);
+    if (!statCheck.ok) {
+      return statCheck;
+    }
+    raw = await fh.readFile('utf8');
+  } catch (err) {
+    return { ok: false, code: err && err.code, reason: `Unable to read config file "${filePath}": ${err.message}` };
+  } finally {
+    try {
+      await fh.close();
+    } catch {}
+  }
+
+  try {
+    const data = JSON.parse(raw);
+    return { ok: true, data, stat: st };
+  } catch (err) {
+    return { ok: false, code: 'JSON_PARSE_ERROR', reason: `Invalid JSON in config file "${filePath}": ${err.message}` };
+  }
+}
+
 module.exports = {
   UNSAFE_CMD_ARG_REGEX,
   UNSAFE_COMMAND_CHARS_REGEX,
@@ -1062,5 +1273,7 @@ module.exports = {
   authorizeCloudWake,
   assertSafeConfigFile,
   readSafeJsonConfigSync,
+  assertSafeConfigAncestorsAsync,
+  readSafeJsonConfigAsync,
   SlidingWindowRateLimiter
 };

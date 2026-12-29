@@ -4203,14 +4203,13 @@ async function ackMessage(agentName, messageId, options = {}) {
   if (typeof messageId !== 'string' || !messageId.trim()) return false;
   const targetId = messageId.trim();
   const meshDir = (options && options.meshDir) || getMeshDir();
-  const inboxDir = getInboxDir(cleanRecipient, meshDir);
+  const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
   const isAntigravity = cleanRecipient.toLowerCase() === 'antigravity';
   const lockOpts = { meshDir };
   if (options && typeof options.timeoutMs === 'number') lockOpts.timeoutMs = options.timeoutMs;
   if (options && typeof options.ttlMs === 'number') lockOpts.ttlMs = options.ttlMs;
 
   const findTargetFile = async () => {
-    if (!fs.existsSync(inboxDir)) return null;
     let files;
     try {
       files = await retryNtfsOperation(() => fs.promises.readdir(inboxDir));
@@ -5353,7 +5352,7 @@ function clearInboxSync(agentName, options = {}) {
 async function clearInbox(agentName, options = {}) {
   const cleanRecipient = validateAgentName(agentName);
   const meshDir = (options && options.meshDir) || getMeshDir();
-  const inboxDir = getInboxDir(cleanRecipient, meshDir);
+  const inboxDir = await getInboxDirAsync(cleanRecipient, meshDir);
   const tempTtlMs = (options && Number.isFinite(options.tempTtlMs)) ? options.tempTtlMs : 60000;
   const isAntigravity = cleanRecipient.toLowerCase() === 'antigravity';
   const lockOpts = { meshDir };

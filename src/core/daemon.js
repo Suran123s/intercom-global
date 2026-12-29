@@ -458,6 +458,7 @@ class IntercomDaemon {
    */
   async handleSend(body = {}, principal = null) {
     const startMs = performance.now();
+    const rawBody = body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       const err = new Error('Request body must be a JSON object');
       err.statusCode = 400;
@@ -619,12 +620,20 @@ class IntercomDaemon {
     const resolvedRecipient = envelope.recipient;
 
     if (principal && principal.role === 'agent' && String(envelope.type || '').toLowerCase() === 'interrupt' && resolvedRecipient !== principal.agent) {
-      const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
-      const acl = loadMcpAcl();
-      if (!isAclAuthorized(acl, principal.agent, 'interrupt', resolvedRecipient)) {
-        const err = new Error(`Forbidden: agent "${principal.agent}" is not authorized to interrupt "${resolvedRecipient}"`);
-        err.statusCode = 403;
-        throw err;
+      const mcpServer = require('../mcp/server');
+      const preVerified = rawBody && rawBody[mcpServer.INTERRUPT_ACL_VERIFIED];
+      const alreadyAuthorized = Boolean(
+        preVerified &&
+        preVerified.agent === principal.agent &&
+        preVerified.target === resolvedRecipient
+      );
+      if (!alreadyAuthorized) {
+        const acl = await mcpServer.loadMcpAclAsync();
+        if (!mcpServer.isAclAuthorized(acl, principal.agent, 'interrupt', resolvedRecipient)) {
+          const err = new Error(`Forbidden: agent "${principal.agent}" is not authorized to interrupt "${resolvedRecipient}"`);
+          err.statusCode = 403;
+          throw err;
+        }
       }
     }
 
@@ -895,12 +904,20 @@ class IntercomDaemon {
     const cleanAgent = validateAgentName(agent);
 
     if (principal && principal.role === 'agent' && cleanAgent !== principal.agent) {
-      const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
-      const acl = loadMcpAcl();
-      if (!isAclAuthorized(acl, principal.agent, 'interrupt', cleanAgent)) {
-        const err = new Error(`Forbidden: agent "${principal.agent}" is not authorized to interrupt "${cleanAgent}"`);
-        err.statusCode = 403;
-        throw err;
+      const mcpServer = require('../mcp/server');
+      const preVerified = reqBody && reqBody[mcpServer.INTERRUPT_ACL_VERIFIED];
+      const alreadyAuthorized = Boolean(
+        preVerified &&
+        preVerified.agent === principal.agent &&
+        preVerified.target === cleanAgent
+      );
+      if (!alreadyAuthorized) {
+        const acl = await mcpServer.loadMcpAclAsync();
+        if (!mcpServer.isAclAuthorized(acl, principal.agent, 'interrupt', cleanAgent)) {
+          const err = new Error(`Forbidden: agent "${principal.agent}" is not authorized to interrupt "${cleanAgent}"`);
+          err.statusCode = 403;
+          throw err;
+        }
       }
     }
 

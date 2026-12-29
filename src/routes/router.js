@@ -648,11 +648,17 @@ async function handleIntercomSend(req, res, ctx) {
       if (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '') {
         const cleanTarget = validateAgentName(String(rawTarget));
         if (cleanTarget !== ctx.principal.agent) {
-          const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
-          const acl = loadMcpAcl();
-          if (!isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanTarget)) {
+          const mcpServer = require('../mcp/server');
+          const acl = await mcpServer.loadMcpAclAsync();
+          if (!mcpServer.isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanTarget)) {
             throw createForbiddenError(`Forbidden: agent "${ctx.principal.agent}" is not authorized to interrupt "${cleanTarget}"`);
           }
+          Object.defineProperty(effectiveBody, mcpServer.INTERRUPT_ACL_VERIFIED, {
+            value: { agent: ctx.principal.agent, target: cleanTarget },
+            enumerable: false,
+            configurable: false,
+            writable: false
+          });
         }
       }
     }
@@ -974,12 +980,16 @@ async function handleInterrupt(req, res, ctx) {
     const agent = reqBody.agent || reqBody.target;
     const cleanAgent = validateAgentName(agent);
 
+    let interruptAclVerified = false;
+    let interruptAclMarkerSymbol = null;
     if (ctx.principal && ctx.principal.role === 'agent' && cleanAgent !== ctx.principal.agent) {
-      const { loadMcpAcl, isAclAuthorized } = require('../mcp/server');
-      const acl = loadMcpAcl();
-      if (!isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanAgent)) {
+      const mcpServer = require('../mcp/server');
+      const acl = await mcpServer.loadMcpAclAsync();
+      if (!mcpServer.isAclAuthorized(acl, ctx.principal.agent, 'interrupt', cleanAgent)) {
         throw createForbiddenError(`Forbidden: agent "${ctx.principal.agent}" is not authorized to interrupt "${cleanAgent}"`);
       }
+      interruptAclVerified = true;
+      interruptAclMarkerSymbol = mcpServer.INTERRUPT_ACL_VERIFIED;
     }
 
     const effectiveBody = (ctx.principal && ctx.principal.role === 'agent')
@@ -992,6 +1002,14 @@ async function handleInterrupt(req, res, ctx) {
           }
         }
       : reqBody;
+    if (interruptAclVerified && interruptAclMarkerSymbol) {
+      Object.defineProperty(effectiveBody, interruptAclMarkerSymbol, {
+        value: { agent: ctx.principal.agent, target: cleanAgent },
+        enumerable: false,
+        configurable: false,
+        writable: false
+      });
+    }
     if (typeof ctx.handleInterrupt === 'function') {
       const result = await ctx.handleInterrupt(effectiveBody, ctx.principal);
       return sendJson(res, 200, result);
