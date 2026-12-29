@@ -22,6 +22,7 @@ const {
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
   validateAllowedCommand,
   validateSpawnArgs,
+  sanitizeChildEnv,
   validateTrustedSender,
   sanitizeStdinPayload
 } = require('../core/policy');
@@ -120,7 +121,8 @@ function startSessionBridge(agentName = 'cli-agent', sessionId = 's-' + Math.ran
 
   const child = spawn(validatedCommand, validatedArgs, {
     stdio: ['pipe', process.stdout, process.stderr],
-    shell: false
+    shell: false,
+    env: sanitizeChildEnv(process.env)
   });
 
   let closed = false;
