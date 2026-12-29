@@ -234,7 +234,7 @@ function migrateLegacyDlqSync() {
           const id = validateAgentName(rawId);
           const targetFile = resolveSafePath(dlqDir, `${id}.json`);
           if (!fs.existsSync(targetFile)) {
-            atomicWriteFileSync(targetFile, JSON.stringify(item, null, 2), { baseDir: dlqDir });
+            atomicWriteFileSync(targetFile, JSON.stringify(item, null, 2), { baseDir: dlqDir, fsync: true });
             count++;
           }
         }
@@ -393,7 +393,7 @@ function enqueueDlq(msgObj, failureReason) {
       incrementRetries: true
     });
 
-    atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2), { baseDir: dlqDir });
+    atomicWriteFileSync(targetFile, JSON.stringify(entry, null, 2), { baseDir: dlqDir, fsync: true });
     metrics.recordDlqEnqueue(entry.failureReason);
 
     logStructuredError({

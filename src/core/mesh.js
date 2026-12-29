@@ -257,25 +257,44 @@ function sanitizeWindowsPath(baseDir, userInput) {
 }
 
 /**
+ * Normalizes encoding/options for mesh atomic writes and dynamically resolves
+ * omitted `fsync` from `INTERCOM_FSYNC_MODE` (`strict` => true, otherwise false)
+ * while preserving explicit caller overrides (`{ fsync: true }` / `{ fsync: false }`).
+ * @param {string|object} [encodingOrOpts='utf8']
+ * @returns {object}
+ */
+function resolveAtomicWriteOptions(encodingOrOpts = 'utf8') {
+  const opts = typeof encodingOrOpts === 'string'
+    ? { encoding: encodingOrOpts }
+    : (encodingOrOpts && typeof encodingOrOpts === 'object' ? { ...encodingOrOpts } : {});
+  if (opts.fsync === undefined) {
+    opts.fsync = getFsyncMode() === 'strict';
+  }
+  return opts;
+}
+
+/**
  * Atomically writes data to targetPath via a unique temporary file + rename with NTFS retry,
  * owner-only POSIX modes (0o700 dirs, 0o600 files), and symlink defense.
+ * Honors INTERCOM_FSYNC_MODE when opts.fsync is omitted.
  * @param {string} targetPath
  * @param {string|Buffer} data
- * @param {string|object} [encoding='utf8']
+ * @param {string|object} [encodingOrOpts='utf8']
  */
-async function atomicWriteFile(targetPath, data, encoding = 'utf8') {
-  return safeAtomicWriteFile(targetPath, data, encoding);
+async function atomicWriteFile(targetPath, data, encodingOrOpts = 'utf8') {
+  return safeAtomicWriteFile(targetPath, data, resolveAtomicWriteOptions(encodingOrOpts));
 }
 
 /**
  * Synchronous atomic write via unique temporary file + rename with NTFS retry,
  * owner-only POSIX modes (0o700 dirs, 0o600 files), and symlink defense.
+ * Honors INTERCOM_FSYNC_MODE when opts.fsync is omitted.
  * @param {string} targetPath
  * @param {string|Buffer} data
- * @param {string|object} [encoding='utf8']
+ * @param {string|object} [encodingOrOpts='utf8']
  */
-function atomicWriteFileSync(targetPath, data, encoding = 'utf8') {
-  return safeAtomicWriteFileSync(targetPath, data, encoding);
+function atomicWriteFileSync(targetPath, data, encodingOrOpts = 'utf8') {
+  return safeAtomicWriteFileSync(targetPath, data, resolveAtomicWriteOptions(encodingOrOpts));
 }
 
 /**
