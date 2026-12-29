@@ -761,12 +761,44 @@ describe('IntercomDaemon — Scoped Token Issuance, SSE Isolation, Inbox & Sende
       assert.equal(cancelBody.result.status, 'CANCELED');
     }
 
-    // 5. Observer can read any task via REST GET, but remains blocked on POST /a2a/sendMessage (403)
+    // 5. Observer can read any task via REST GET and JSON-RPC tasks/get,
+    //    gets JSON-RPC FORBIDDEN on JSON-RPC message/send and tasks/cancel,
+    //    and gets HTTP 403 on flat REST POST /a2a/sendMessage
     const obsGet = await fetch(`${base}/a2a/tasks/${bobCarolTask.taskId}`, {
       headers: { Authorization: `Bearer ${observerToken}` }
     });
     assert.equal(obsGet.status, 200);
     assert.equal((await obsGet.json()).taskId, bobCarolTask.taskId);
+
+    const obsRpcGet = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${observerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'obs-rpc-get',
+        method: 'tasks/get',
+        params: { id: bobCarolTask.taskId }
+      })
+    });
+    assert.equal(obsRpcGet.status, 200);
+    const obsRpcGetBody = await obsRpcGet.json();
+    assert.equal(obsRpcGetBody.error, undefined);
+    assert.equal(obsRpcGetBody.result.taskId, bobCarolTask.taskId);
+
+    const obsSendRpc = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${observerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'obs-send',
+        method: 'message/send',
+        params: { recipient: 'carol', message: { content: { text: 'observer write' } } }
+      })
+    });
+    assert.equal(obsSendRpc.status, 200);
+    const obsSendRpcBody = await obsSendRpc.json();
+    assert.equal(obsSendRpcBody.result, undefined);
+    assert.equal(obsSendRpcBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
 
     const obsCancelHttp = await fetch(`${base}/a2a/sendMessage`, {
       method: 'POST',
@@ -778,7 +810,20 @@ describe('IntercomDaemon — Scoped Token Issuance, SSE Isolation, Inbox & Sende
         params: { id: bobCarolTask.taskId }
       })
     });
-    assert.equal(obsCancelHttp.status, 403);
+    assert.equal(obsCancelHttp.status, 200);
+    const obsCancelBody = await obsCancelHttp.json();
+    assert.equal(obsCancelBody.result, undefined);
+    assert.equal(obsCancelBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+    const obsFlatRest = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${observerToken}` },
+      body: JSON.stringify({
+        recipient: 'carol',
+        text: 'observer flat REST write'
+      })
+    });
+    assert.equal(obsFlatRest.status, 403);
 
     // 6. Admin can read and cancel bob->carol
     const adminGet = await fetch(`${base}/a2a/tasks/${bobCarolTask.taskId}`, {
@@ -800,6 +845,171 @@ describe('IntercomDaemon — Scoped Token Issuance, SSE Isolation, Inbox & Sende
     const adminCancelBody = await adminCancel.json();
     assert.equal(adminCancelBody.error, undefined);
     assert.equal(adminCancelBody.result.status, 'CANCELED');
+  });
+
+  test('centralizes A2A JSON-RPC auth for strict-mode master admin, omitted-sender agent binding, and 403 -> -32003 mapping', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-scoped-a2a-strict-');
+    clearA2ATaskCache();
+    const daemon = new IntercomDaemon({ port: 0, strictAgentAuth: true });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const base = `http://127.0.0.1:${daemon.port}`;
+    const aliceToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' }).token;
+    const observerToken = issueScopedToken(daemon.authToken, { scope: 'observer' }).token;
+
+    // 1. Scoped agent omitting sender succeeds on flat REST and binds task.sender to principal.agent
+    const flatOmittedRes = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        recipient: 'bob',
+        text: 'flat REST omitted sender'
+      })
+    });
+    assert.equal(flatOmittedRes.status, 200);
+    const flatOmittedTask = await flatOmittedRes.json();
+    assert.equal(flatOmittedTask.sender, 'alice');
+    assert.equal((await getA2ATaskAsync(flatOmittedTask.taskId)).sender, 'alice');
+
+    // 2. Scoped agent omitting sender succeeds on JSON-RPC message/send and binds task.sender to principal.agent
+    const rpcOmittedRes = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'rpc-omitted-sender',
+        method: 'message/send',
+        params: {
+          recipient: 'bob',
+          message: { content: { text: 'JSON-RPC omitted sender' } }
+        }
+      })
+    });
+    assert.equal(rpcOmittedRes.status, 200);
+    const rpcOmittedBody = await rpcOmittedRes.json();
+    assert.equal(rpcOmittedBody.error, undefined);
+    assert.equal(rpcOmittedBody.result.sender, 'alice');
+    assert.equal((await getA2ATaskAsync(rpcOmittedBody.result.taskId)).sender, 'alice');
+
+    // 3. Master admin under strictAgentAuth succeeds on JSON-RPC tasks/get,
+    //    is rejected with JSON-RPC FORBIDDEN on message/send and tasks/cancel,
+    //    and is rejected with HTTP 403 on flat REST POST /a2a/sendMessage
+    const strictAdminGet = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.authToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'strict-admin-get',
+        method: 'tasks/get',
+        params: { id: rpcOmittedBody.result.taskId }
+      })
+    });
+    assert.equal(strictAdminGet.status, 200);
+    const strictAdminGetBody = await strictAdminGet.json();
+    assert.equal(strictAdminGetBody.error, undefined);
+    assert.equal(strictAdminGetBody.result.taskId, rpcOmittedBody.result.taskId);
+
+    const strictAdminSend = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.authToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'strict-admin-send',
+        method: 'message/send',
+        params: { recipient: 'bob', text: 'strict admin send' }
+      })
+    });
+    assert.equal(strictAdminSend.status, 200);
+    const strictAdminSendBody = await strictAdminSend.json();
+    assert.equal(strictAdminSendBody.result, undefined);
+    assert.equal(strictAdminSendBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+    const strictAdminCancel = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.authToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'strict-admin-cancel',
+        method: 'tasks/cancel',
+        params: { id: rpcOmittedBody.result.taskId }
+      })
+    });
+    assert.equal(strictAdminCancel.status, 200);
+    const strictAdminCancelBody = await strictAdminCancel.json();
+    assert.equal(strictAdminCancelBody.result, undefined);
+    assert.equal(strictAdminCancelBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+    const strictAdminFlat = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.authToken}` },
+      body: JSON.stringify({
+        recipient: 'bob',
+        text: 'strict admin flat REST'
+      })
+    });
+    assert.equal(strictAdminFlat.status, 403);
+
+    // 4. Observer token also succeeds on JSON-RPC tasks/get under strictAgentAuth
+    const obsStrictGet = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${observerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'obs-strict-get',
+        method: 'tasks/get',
+        params: { id: rpcOmittedBody.result.taskId }
+      })
+    });
+    assert.equal(obsStrictGet.status, 200);
+    const obsStrictGetBody = await obsStrictGet.json();
+    assert.equal(obsStrictGetBody.error, undefined);
+    assert.equal(obsStrictGetBody.result.taskId, rpcOmittedBody.result.taskId);
+
+    // 5. Scoped agent sending mismatched explicit sender gets HTTP 403 on flat REST
+    //    and JSON-RPC -32003 (FORBIDDEN) on message/send without emitting a2a_internal_error
+    const flatSpoofRes = await fetch(`${base}/a2a/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        sender: 'bob',
+        recipient: 'carol',
+        text: 'spoofed flat REST'
+      })
+    });
+    assert.equal(flatSpoofRes.status, 403);
+
+    const stderrChunks = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk, encoding, cb) => {
+      stderrChunks.push(String(chunk));
+      if (typeof encoding === 'function') encoding();
+      else if (typeof cb === 'function') cb();
+      return true;
+    };
+    try {
+      const rpcSpoofRes = await fetch(`${base}/a2a/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'rpc-spoof-sender',
+          method: 'message/send',
+          params: {
+            sender: 'bob',
+            recipient: 'carol',
+            message: { content: { text: 'spoofed JSON-RPC' } }
+          }
+        })
+      });
+      assert.equal(rpcSpoofRes.status, 200);
+      const rpcSpoofBody = await rpcSpoofRes.json();
+      assert.equal(rpcSpoofBody.result, undefined);
+      assert.equal(rpcSpoofBody.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+    } finally {
+      process.stderr.write = origWrite;
+    }
+    assert.equal(stderrChunks.join('').includes('a2a_internal_error'), false);
   });
 });
 
