@@ -353,3 +353,126 @@ test('MetricsRegistry exposes controller counters in Prometheus format with boun
   assert.match(text, /# TYPE intercom_controller_config_errors_total counter/);
   assert.match(text, /intercom_controller_config_errors_total\{reason="parse_error",source="agents_config"\} 1/);
 });
+
+test('Interrupter skips Tier 3 mesh attempt metrics on HTTP 200 success and records matching mesh counts on offline fallback and mesh mode', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-obs-mesh-guard-');
+
+  const okServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({
+      status: 'INTERRUPTED',
+      details: {
+        interrupted: true,
+        method: 'mesh+safe_path_envelope+safe_path_flag_file',
+        details: {
+          tiersExecuted: ['mesh', 'safe_path_envelope', 'safe_path_flag_file']
+        }
+      }
+    }));
+  });
+  const okPort = await listenEphemeral(okServer);
+  t.after(() => closeServer(okServer));
+
+  const onlineInterrupter = new Interrupter({ port: okPort, meshDir });
+
+  // 1. auto, jsonrpc (no stream), and jsonrpc (fallbackToMesh: true) succeeding via HTTP 200
+  const httpCases = [
+    { label: 'auto', options: { mode: 'auto' } },
+    { label: 'jsonrpc-no-stream', options: { mode: 'jsonrpc' } },
+    {
+      label: 'jsonrpc-fallbackToMesh',
+      options: {
+        mode: 'jsonrpc',
+        fallbackToMesh: true,
+        stream: { destroyed: false, write() {} }
+      }
+    }
+  ];
+
+  for (const tc of httpCases) {
+    const beforeAttempted = getCounterValue('intercom_controller_interrupt_total', {
+      tier: 'mesh',
+      status: 'attempted'
+    });
+    const beforeSucceeded = getCounterValue('intercom_controller_interrupt_total', {
+      tier: 'mesh',
+      status: 'succeeded'
+    });
+
+    const res = await onlineInterrupter.interruptAgent('worker-http', `http-ok-${tc.label}`, tc.options);
+    assert.equal(res.interrupted, true, `${tc.label} should succeed`);
+    assert.ok(
+      !res.details.tiersAttempted.includes('mesh'),
+      `${tc.label} must not record local mesh attempt when HTTP succeeded`
+    );
+    assert.ok(
+      res.details.tiersExecuted.includes('out_of_band_http_daemon'),
+      `${tc.label} should record out_of_band_http_daemon in tiersExecuted`
+    );
+    assert.ok(
+      res.details.tiersExecuted.includes('mesh'),
+      `${tc.label} should preserve daemon-confirmed mesh tier in tiersExecuted`
+    );
+
+    const attemptedDelta = getCounterValue('intercom_controller_interrupt_total', {
+      tier: 'mesh',
+      status: 'attempted'
+    }) - beforeAttempted;
+    const succeededDelta = getCounterValue('intercom_controller_interrupt_total', {
+      tier: 'mesh',
+      status: 'succeeded'
+    }) - beforeSucceeded;
+    assert.equal(attemptedDelta, 0, `${tc.label} must not increment client mesh attempted counter on HTTP 200`);
+    assert.equal(succeededDelta, 0, `${tc.label} must not increment client mesh succeeded counter on HTTP 200`);
+    assert.equal(attemptedDelta, succeededDelta, `${tc.label} mesh attempted and succeeded deltas must match`);
+  }
+
+  // 2. Offline HTTP fallback still records matching attempted and succeeded mesh counts
+  const offlinePort = await getFreePort();
+  const offlineInterrupter = new Interrupter({ port: offlinePort, meshDir });
+  const beforeOfflineAttempted = getCounterValue('intercom_controller_interrupt_total', {
+    tier: 'mesh',
+    status: 'attempted'
+  });
+  const beforeOfflineSucceeded = getCounterValue('intercom_controller_interrupt_total', {
+    tier: 'mesh',
+    status: 'succeeded'
+  });
+
+  const offlineRes = await offlineInterrupter.interruptAgent('worker-offline', 'offline-fallback', { mode: 'auto' });
+  assert.equal(offlineRes.interrupted, true);
+  assert.ok(offlineRes.details.tiersAttempted.includes('mesh'));
+  assert.ok(offlineRes.details.tiersExecuted.includes('mesh'));
+  assert.equal(
+    getCounterValue('intercom_controller_interrupt_total', { tier: 'mesh', status: 'attempted' }),
+    beforeOfflineAttempted + 1
+  );
+  assert.equal(
+    getCounterValue('intercom_controller_interrupt_total', { tier: 'mesh', status: 'succeeded' }),
+    beforeOfflineSucceeded + 1
+  );
+
+  // 3. Direct mode: 'mesh' still records matching attempted and succeeded mesh counts
+  const beforeMeshAttempted = getCounterValue('intercom_controller_interrupt_total', {
+    tier: 'mesh',
+    status: 'attempted'
+  });
+  const beforeMeshSucceeded = getCounterValue('intercom_controller_interrupt_total', {
+    tier: 'mesh',
+    status: 'succeeded'
+  });
+
+  const meshRes = await onlineInterrupter.interruptAgent('worker-mesh', 'direct-mesh', { mode: 'mesh' });
+  assert.equal(meshRes.interrupted, true);
+  assert.ok(meshRes.details.tiersAttempted.includes('mesh'));
+  assert.ok(meshRes.details.tiersExecuted.includes('mesh'));
+  assert.equal(
+    getCounterValue('intercom_controller_interrupt_total', { tier: 'mesh', status: 'attempted' }),
+    beforeMeshAttempted + 1
+  );
+  assert.equal(
+    getCounterValue('intercom_controller_interrupt_total', { tier: 'mesh', status: 'succeeded' }),
+    beforeMeshSucceeded + 1
+  );
+});
