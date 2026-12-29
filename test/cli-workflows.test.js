@@ -1050,6 +1050,25 @@ test('bin/intercom.js metrics queries live daemon in a separate process and fall
   );
   assert.strictEqual(liveJson.process?.pid, process.pid);
 
+  // 2b. Live daemon HTTP 401 auth mismatch in --json mode reports daemonRunning: true, fallbackReason, stderr notice, and full snapshot schema
+  const mismatchEnv = {
+    ...childEnv,
+    INTERCOM_API_TOKEN: 'wrong-operator-token'
+  };
+  const authMismatchRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics', '--json'], { env: mismatchEnv, timeout: 10000 });
+  assert.match(authMismatchRun.stderr, /\[INTERCOM NOTICE\].*HTTP 401.*local filesystem fallback/i);
+  const authMismatchJson = JSON.parse(authMismatchRun.stdout);
+  assert.strictEqual(authMismatchJson.daemonRunning, true);
+  assert.strictEqual(authMismatchJson.source, 'local-fallback');
+  assert.strictEqual(authMismatchJson.fallbackReason, 'HTTP 401');
+  assert.strictEqual(typeof authMismatchJson.activeMailboxes, 'number');
+  assert.ok(authMismatchJson.mailboxCounts && typeof authMismatchJson.mailboxCounts === 'object');
+  assert.ok(Array.isArray(authMismatchJson.counters));
+  assert.ok(Array.isArray(authMismatchJson.histograms));
+  assert.ok(Array.isArray(authMismatchJson.gauges));
+  assert.ok(authMismatchJson.compaction && typeof authMismatchJson.compaction === 'object');
+  assert.ok(authMismatchJson.process && typeof authMismatchJson.process === 'object');
+
   // 3. Stop daemon and verify offline fallback in both --json and Prometheus modes
   if (sseReq) {
     sseReq.destroy();
@@ -1059,15 +1078,22 @@ test('bin/intercom.js metrics queries live daemon in a separate process and fall
   daemonStopped = true;
 
   const offlineJsonRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics', '--json'], { env: childEnv, timeout: 10000 });
+  assert.match(offlineJsonRun.stderr, /\[INTERCOM NOTICE\].*daemon offline.*local filesystem fallback/i);
   const offlineJson = JSON.parse(offlineJsonRun.stdout);
   assert.strictEqual(offlineJson.daemonRunning, false);
   assert.strictEqual(offlineJson.source, 'local-fallback');
+  assert.strictEqual(offlineJson.fallbackReason, 'daemon offline');
   assert.strictEqual(typeof offlineJson.activeMailboxes, 'number');
   assert.ok(offlineJson.mailboxCounts && typeof offlineJson.mailboxCounts === 'object');
   assert.ok(offlineJson.mailboxCounts['cli-metrics-sse-peer'] >= 1);
   assert.strictEqual(typeof offlineJson.dlqCount, 'number');
   assert.strictEqual(typeof offlineJson.dlqPoisonCount, 'number');
   assert.strictEqual(typeof offlineJson.activeLocks, 'number');
+  assert.ok(Array.isArray(offlineJson.counters));
+  assert.ok(Array.isArray(offlineJson.histograms));
+  assert.ok(Array.isArray(offlineJson.gauges));
+  assert.ok(offlineJson.compaction && typeof offlineJson.compaction === 'object');
+  assert.ok(offlineJson.process && typeof offlineJson.process === 'object');
 
   const offlineTextRun = await execFileAsync(process.execPath, [CLI_BIN, 'metrics'], { env: childEnv, timeout: 10000 });
   assert.match(offlineTextRun.stdout, /# HELP intercom_messages_total/);

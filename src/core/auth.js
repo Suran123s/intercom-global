@@ -457,6 +457,44 @@ function isStrictAgentAuthEnabled(override = undefined) {
 }
 
 /**
+ * Evaluates whether an authenticated principal is authorized for an operator endpoint.
+ * - When requireMasterAdmin is true (e.g. /api/intercom/doctor or forced metrics rescans),
+ *   only master admin tokens (role === 'admin' && isMaster === true) are permitted.
+ * - Otherwise (e.g. cached /metrics reads), 'admin' and 'observer' roles are permitted,
+ *   while scoped 'agent' tokens and unrecognized roles are rejected with HTTP 403.
+ */
+function authorizeOperatorPrincipal(principal, { requireMasterAdmin = false } = {}) {
+  if (!principal || typeof principal !== 'object') {
+    return { allowed: false, statusCode: 401, error: 'Unauthorized' };
+  }
+  if (requireMasterAdmin) {
+    if (principal.role === 'admin' && principal.isMaster === true) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: 'Forbidden: master admin token required'
+    };
+  }
+  if (principal.role === 'admin' || principal.role === 'observer') {
+    return { allowed: true };
+  }
+  if (principal.role === 'agent') {
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: 'Forbidden: agent token is not authorized for operator metrics'
+    };
+  }
+  return {
+    allowed: false,
+    statusCode: 403,
+    error: 'Forbidden: unsupported token scope'
+  };
+}
+
+/**
  * Verifies whether an incoming HTTP request carries a valid bearer token.
  * Backward-compatible wrapper around authenticateRequest.
  */
@@ -588,6 +626,7 @@ module.exports = {
   issueScopedToken,
   verifyScopedToken,
   authenticateRequest,
+  authorizeOperatorPrincipal,
   isStrictAgentAuthEnabled,
   isAuthorizedRequest,
   getSecurityHeaders,

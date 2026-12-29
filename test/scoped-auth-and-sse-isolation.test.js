@@ -14,6 +14,7 @@ const {
   issueScopedToken,
   verifyScopedToken,
   authenticateRequest,
+  authorizeOperatorPrincipal,
   isAuthorizedRequest,
   loadAuthToken,
   loadAgentAuthToken,
@@ -235,6 +236,35 @@ describe('Scoped HMAC-SHA256 Token Primitives (src/core/auth.js)', () => {
     delete process.env.INTERCOM_AGENT_TOKEN;
     assert.equal(loadAgentAuthToken(), 'master-api-token');
     assert.deepEqual(getAgentAuthHeaders(), { Authorization: 'Bearer master-api-token' });
+  });
+
+  test('authorizeOperatorPrincipal enforces tiered master-admin vs admin/observer access', () => {
+    const masterAdmin = { role: 'admin', isMaster: true };
+    const scopedAdmin = { role: 'admin', isMaster: false };
+    const observer = { role: 'observer', isMaster: false };
+    const agent = { role: 'agent', agent: 'alice', isMaster: false };
+    const unknown = { role: 'custom', isMaster: false };
+
+    // Missing principal fails closed with 401
+    assert.equal(authorizeOperatorPrincipal(null).statusCode, 401);
+    assert.equal(authorizeOperatorPrincipal(undefined, { requireMasterAdmin: true }).statusCode, 401);
+
+    // Operator metrics read tier (admin or observer)
+    assert.equal(authorizeOperatorPrincipal(masterAdmin).allowed, true);
+    assert.equal(authorizeOperatorPrincipal(scopedAdmin).allowed, true);
+    assert.equal(authorizeOperatorPrincipal(observer).allowed, true);
+    assert.equal(authorizeOperatorPrincipal(agent).allowed, false);
+    assert.equal(authorizeOperatorPrincipal(agent).statusCode, 403);
+    assert.equal(authorizeOperatorPrincipal(unknown).allowed, false);
+    assert.equal(authorizeOperatorPrincipal(unknown).statusCode, 403);
+
+    // Master admin-only tier (doctor and forced metrics rescans)
+    assert.equal(authorizeOperatorPrincipal(masterAdmin, { requireMasterAdmin: true }).allowed, true);
+    for (const denied of [scopedAdmin, observer, agent, unknown]) {
+      const res = authorizeOperatorPrincipal(denied, { requireMasterAdmin: true });
+      assert.equal(res.allowed, false);
+      assert.equal(res.statusCode, 403);
+    }
   });
 });
 
@@ -496,6 +526,88 @@ describe('IntercomDaemon — Scoped Token Issuance, SSE Isolation, Inbox & Sende
         assert.equal(res.status, 403, `${ep} must return 403 for non-admin token`);
       }
     }
+  });
+
+  test('enforces tiered operator roles on /api/intercom/doctor, /metrics, /api/intercom/metrics, and forced refresh', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-scoped-operator-metrics-');
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const base = `http://127.0.0.1:${daemon.port}`;
+    const aliceToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' }).token;
+    const observerToken = issueScopedToken(daemon.authToken, { scope: 'observer' }).token;
+    const scopedAdminToken = issueScopedToken(daemon.authToken, { scope: 'admin' }).token;
+
+    // 1. GET /api/intercom/doctor is master-admin-only (403 for agent, observer, scoped admin; 200 for master admin)
+    for (const [label, token] of [['agent', aliceToken], ['observer', observerToken], ['scoped-admin', scopedAdminToken]]) {
+      const res = await fetch(`${base}/api/intercom/doctor`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(res.status, 403, `/api/intercom/doctor must return 403 for ${label} token`);
+    }
+    const adminDoctor = await fetch(`${base}/api/intercom/doctor`, {
+      headers: { Authorization: `Bearer ${daemon.authToken}` }
+    });
+    assert.equal(adminDoctor.status, 200);
+
+    // 2. GET /metrics and GET /api/intercom/metrics (text & JSON): 403 for agent, 200 for observer & master admin
+    for (const ep of ['/metrics', '/api/intercom/metrics', '/metrics?format=json', '/api/intercom/metrics?format=json']) {
+      const agentRes = await fetch(`${base}${ep}`, {
+        headers: { Authorization: `Bearer ${aliceToken}` }
+      });
+      assert.equal(agentRes.status, 403, `${ep} must return 403 for agent token`);
+
+      const obsRes = await fetch(`${base}${ep}`, {
+        headers: { Authorization: `Bearer ${observerToken}` }
+      });
+      assert.equal(obsRes.status, 200, `${ep} must return 200 for observer token`);
+
+      const adminRes = await fetch(`${base}${ep}`, {
+        headers: { Authorization: `Bearer ${daemon.authToken}` }
+      });
+      assert.equal(adminRes.status, 200, `${ep} must return 200 for master admin token`);
+    }
+
+    // 3. Forced rescans (refresh=1 / refresh=true): 403 for agent, observer, scoped admin; 200 for master admin
+    for (const ep of [
+      '/metrics?format=json&refresh=1',
+      '/metrics?format=json&refresh=true',
+      '/api/intercom/metrics?format=json&refresh=1',
+      '/metrics?refresh=1',
+      '/metrics?refresh=true'
+    ]) {
+      for (const [label, token] of [['agent', aliceToken], ['observer', observerToken], ['scoped-admin', scopedAdminToken]]) {
+        const deniedRes = await fetch(`${base}${ep}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        assert.equal(deniedRes.status, 403, `${ep} must return 403 for ${label} token`);
+      }
+
+      const allowedRes = await fetch(`${base}${ep}`, {
+        headers: { Authorization: `Bearer ${daemon.authToken}` }
+      });
+      assert.equal(allowedRes.status, 200, `${ep} must return 200 for master admin token`);
+    }
+
+    // 4. Unknown role fails closed with HTTP 403 on handleGetMetrics
+    const metricsRoute = routes.find((r) => r.method === 'GET' && r.route === '/metrics');
+    assert.ok(metricsRoute);
+    let capturedStatus = null;
+    let capturedBody = '';
+    const fakeRes = {
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+      writeHead(code) { capturedStatus = code; this.headersSent = true; },
+      end(chunk) { capturedBody = String(chunk || ''); this.writableEnded = true; }
+    };
+    await metricsRoute.handler({}, fakeRes, {
+      parsedUrl: new URL(`http://127.0.0.1:${daemon.port}/metrics`),
+      principal: { role: 'unknown-role', isMaster: false }
+    });
+    assert.equal(capturedStatus, 403);
+    assert.match(capturedBody, /unsupported token scope/i);
   });
 
   test('INTERCOM_STRICT_AGENT_AUTH=true rejects raw master tokens on agent SSE & send while allowing scoped agent tokens and admin ops', async (t) => {
@@ -891,5 +1003,34 @@ describe('CLI INTERCOM_AGENT_TOKEN Integration', () => {
     );
 
     assert.match(stdout, /DELIVERED_SAFE_PATH|DELIVERED_FAST_PATH/, 'CLI should authenticate via INTERCOM_AGENT_TOKEN and deliver through daemon');
+  });
+
+  test('intercom metrics uses INTERCOM_API_TOKEN (getAuthHeaders) instead of INTERCOM_AGENT_TOKEN', async (t) => {
+    const { meshDir } = withIsolatedMeshEnv(t, 'intercom-cli-metrics-op-token-');
+    const daemon = new IntercomDaemon({ port: 0 });
+    await daemon.start();
+    t.after(() => daemon.stop());
+
+    const aliceToken = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' }).token;
+    const cliPath = path.join(__dirname, '..', 'bin', 'intercom.js');
+
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [cliPath, 'metrics', '--json'],
+      {
+        env: {
+          ...process.env,
+          INTERCOM_MESH_DIR: meshDir,
+          INTERCOM_PORT: String(daemon.port),
+          INTERCOM_API_TOKEN: daemon.authToken,
+          INTERCOM_AGENT_TOKEN: aliceToken
+        }
+      }
+    );
+
+    assert.equal(stderr.trim(), '');
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.daemonRunning, true);
+    assert.equal(parsed.source, 'daemon');
   });
 });

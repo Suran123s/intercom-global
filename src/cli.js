@@ -30,7 +30,7 @@ const { interruptAgent } = require('./core/interrupter');
 const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
 const { runDoctorDiagnostics } = require('./core/doctor');
 const { fetchLoopbackDaemon, METRICS_MAX_DAEMON_RESPONSE_BYTES } = require('./core/daemon-client');
-const { getAgentAuthHeaders } = require('./core/auth');
+const { getAuthHeaders, getAgentAuthHeaders } = require('./core/auth');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 const { metrics, logStructuredError } = require('./core/metrics');
 const {
@@ -883,7 +883,7 @@ async function run(rawArgv = process.argv.slice(2)) {
             : `http://127.0.0.1:${port}/metrics`;
           try {
             const res = await fetchLoopbackDaemon(endpoint, {
-              headers: getAgentAuthHeaders(port),
+              headers: getAuthHeaders(port),
               timeoutMs: 1500,
               maxBytes: METRICS_MAX_DAEMON_RESPONSE_BYTES,
               responseType: flags.json ? 'json' : 'text',
@@ -910,16 +910,16 @@ async function run(rawArgv = process.argv.slice(2)) {
         }
 
         const { metrics } = require('./core/metrics');
+        console.error(`[INTERCOM NOTICE] Live daemon on port ${port} did not respond (${fallbackReason}); showing local filesystem fallback metrics.`);
         if (flags.json) {
-          const gauges = await metrics.gatherFilesystemGauges(getMeshDir(), { includeMailboxCounts: true, forceRefresh: true });
+          const snapshot = await metrics.getJsonSnapshotAsync({ forceRefresh: true });
           console.log(JSON.stringify({
-            ...gauges,
-            mailboxCounts: Object.fromEntries(gauges.mailboxCounts || []),
-            daemonRunning: false,
-            source: 'local-fallback'
+            daemonRunning: Boolean(daemonStatus.running),
+            source: 'local-fallback',
+            fallbackReason,
+            ...snapshot
           }, null, 2));
         } else {
-          console.error(`[INTERCOM NOTICE] Live daemon on port ${port} did not respond (${fallbackReason}); showing local filesystem fallback metrics.`);
           console.log(await metrics.formatPrometheusAsync({ forceRefresh: true }));
         }
         break;

@@ -849,6 +849,11 @@
         enterAuthRequiredState('Authentication required. Enter daemon Bearer token.', healthController);
         return;
       }
+      if (res.status === 403) {
+        hasLoadedHealth = true;
+        renderHealthAdminRequired();
+        return;
+      }
       if (res.ok) {
         const h = await res.json();
         hasLoadedHealth = true;
@@ -870,6 +875,15 @@
     if (lastRenderSnapshots.health === '__AUTH_REQUIRED__') return;
     lastRenderSnapshots.health = '__AUTH_REQUIRED__';
     el.replaceChildren(createEl('div', 'muted-note', 'Authentication required — enter Bearer token to inspect runtime health.'));
+  }
+
+  function renderHealthAdminRequired() {
+    const el = document.getElementById('health-list');
+    if (!el) return;
+    lastHealthStates = null;
+    if (lastRenderSnapshots.health === '__ADMIN_REQUIRED__') return;
+    lastRenderSnapshots.health = '__ADMIN_REQUIRED__';
+    el.replaceChildren(createEl('div', 'muted-note', 'Admin token required — runtime health diagnostics require a master admin Bearer token.'));
   }
 
   function parseValidPort(val) {

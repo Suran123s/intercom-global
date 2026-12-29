@@ -1059,6 +1059,9 @@ test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channe
         return { ok: true, status: 200, json: async () => [{ name: 'general', total: 1 }] };
       }
     }
+    if (mode === 'doctor-403' && u.includes('/api/intercom/doctor')) {
+      return { ok: false, status: 403, json: async () => ({ error: 'Forbidden: master admin token required' }) };
+    }
     if (mode === '503') {
       return { ok: false, status: 503, json: async () => ({ error: 'Unavailable' }) };
     }
@@ -1235,8 +1238,15 @@ test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channe
   assert.match(collectText(dlqList), /Clean — no failed messages/);
   harness.api.disconnectSSE();
 
-  // 6. Non-401 failures (network error and HTTP 503) still render offline/error states
+  // 6. HTTP 403 on /api/intercom/doctor renders explicit admin-token-required state without false offline badges
   harness.sandbox.fetch = mockFetch;
+  mode = 'doctor-403';
+  await harness.api.loadHealth();
+  assert.match(collectText(healthList), /Admin token required/i);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 0);
+  assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-action')).length, 0);
+
+  // 7. Non-401/403 failures (network error and HTTP 503) still render offline/error states
   mode = '503';
   await harness.api.loadHealth();
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-offline')).length, 4);

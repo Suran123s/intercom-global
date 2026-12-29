@@ -16,6 +16,7 @@ const {
   initServerAuthToken,
   cleanupServerAuthToken,
   verifyBearerToken,
+  issueScopedToken,
   sanitizeInterruptOptions,
   validateLoopbackHost
 } = require('../src/core/auth');
@@ -313,6 +314,66 @@ test('Bearer auth: standalone startMetricsServer enforces auth, Host validation,
   assert.match(metricsBody, /intercom_http_requests_total\{method="GET",route="\/metrics",status="500"\} [1-9]\d*/);
   assert.ok(!metricsBody.includes('secret-path'), 'Raw 404 path must not leak into route labels');
   assert.match(metricsBody, /intercom_background_errors_total\{subsystem="metrics_server"\} [2-9]\d*/);
+});
+
+test('Bearer auth: standalone startMetricsServer enforces tiered operator roles on / and /metrics', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-auth-metrics-roles-');
+  const port = await getFreePort();
+  const server = startMetricsServer(port, '127.0.0.1');
+  await new Promise((resolve) => {
+    if (server.listening) resolve();
+    else server.once('listening', resolve);
+  });
+  t.after(() => closeServer(server));
+
+  const agentToken = issueScopedToken(server.authToken, { scope: 'agent', agent: 'alice' }).token;
+  const observerToken = issueScopedToken(server.authToken, { scope: 'observer' }).token;
+  const scopedAdminToken = issueScopedToken(server.authToken, { scope: 'admin' }).token;
+
+  // Missing / invalid tokens -> 401
+  for (const reqPath of ['/', '/metrics']) {
+    const noAuth = await fetch(`http://127.0.0.1:${port}${reqPath}`);
+    assert.strictEqual(noAuth.status, 401);
+    const badAuth = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: 'Bearer invalid-token' }
+    });
+    assert.strictEqual(badAuth.status, 401);
+  }
+
+  // Scoped agent token -> 403 on /, /metrics, JSON, and forced refresh
+  for (const reqPath of ['/', '/metrics', '/?format=json', '/metrics?format=json', '/metrics?format=json&refresh=1', '/metrics?refresh=true']) {
+    const agentRes = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: `Bearer ${agentToken}` }
+    });
+    assert.strictEqual(agentRes.status, 403, `Standalone metrics ${reqPath} must reject agent token with 403`);
+  }
+
+  // Scoped observer token -> 200 on cached reads, 403 on forced refresh
+  for (const reqPath of ['/', '/metrics', '/?format=json', '/metrics?format=json']) {
+    const obsRes = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: `Bearer ${observerToken}` }
+    });
+    assert.strictEqual(obsRes.status, 200, `Standalone metrics ${reqPath} must allow observer token with 200`);
+  }
+  for (const reqPath of ['/?format=json&refresh=1', '/metrics?format=json&refresh=1', '/metrics?format=json&refresh=true', '/metrics?refresh=1']) {
+    const obsRefresh = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: `Bearer ${observerToken}` }
+    });
+    assert.strictEqual(obsRefresh.status, 403, `Standalone metrics ${reqPath} must reject observer forced refresh with 403`);
+
+    const scopedAdminRefresh = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: `Bearer ${scopedAdminToken}` }
+    });
+    assert.strictEqual(scopedAdminRefresh.status, 403, `Standalone metrics ${reqPath} must reject scoped non-master admin refresh with 403`);
+  }
+
+  // Master admin token -> 200 on all /, /metrics, JSON, and forced refresh requests
+  for (const reqPath of ['/', '/metrics', '/?format=json', '/metrics?format=json&refresh=1', '/metrics?format=json&refresh=true', '/metrics?refresh=1']) {
+    const adminRes = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+      headers: { Authorization: `Bearer ${server.authToken}` }
+    });
+    assert.strictEqual(adminRes.status, 200, `Standalone metrics ${reqPath} must allow master admin token with 200`);
+  }
 });
 
 test('Daemon lifecycle: stopDaemon in daemon.js and daemon-manager.js authenticate automatically', async (t) => {

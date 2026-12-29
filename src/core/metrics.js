@@ -1438,7 +1438,8 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
   const {
     initServerAuthToken,
     cleanupServerAuthToken,
-    isAuthorizedRequest,
+    authenticateRequest,
+    authorizeOperatorPrincipal,
     getSecurityHeaders,
     validateLoopbackHost
   } = require('./auth');
@@ -1472,7 +1473,8 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
       return;
     }
 
-    if (!isAuthorizedRequest(req, authInit.token)) {
+    const authResult = authenticateRequest(req, authInit.token);
+    if (!authResult.authorized) {
       route = 'unauthorized';
       res.writeHead(401, getSecurityHeaders({
         'Content-Type': 'application/json',
@@ -1494,11 +1496,17 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
 
     if (parsedUrl.pathname === '/metrics' || parsedUrl.pathname === '/') {
       route = '/metrics';
+      const refreshParam = (parsedUrl.searchParams.get('refresh') || '').toLowerCase();
+      const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+      const authz = authorizeOperatorPrincipal(authResult.principal, { requireMasterAdmin: forceRefresh });
+      if (!authz.allowed) {
+        res.writeHead(authz.statusCode, getSecurityHeaders({ 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: authz.error }));
+        return;
+      }
       try {
         const format = (parsedUrl.searchParams.get('format') || '').toLowerCase();
         if (format === 'json') {
-          const refreshParam = (parsedUrl.searchParams.get('refresh') || '').toLowerCase();
-          const forceRefresh = refreshParam === '1' || refreshParam === 'true';
           const snapshot = await metrics.getJsonSnapshotAsync(forceRefresh ? { forceRefresh: true } : {});
           res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'application/json; charset=utf-8' }));
           res.end(JSON.stringify({
@@ -1508,7 +1516,7 @@ function startMetricsServer(port = 9102, host = '127.0.0.1', options = {}) {
           }));
           return;
         }
-        const payload = await metrics.formatPrometheusAsync();
+        const payload = await metrics.formatPrometheusAsync(forceRefresh ? { forceRefresh: true } : {});
         res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
         res.end(payload);
       } catch (err) {
