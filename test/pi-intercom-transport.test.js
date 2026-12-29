@@ -552,11 +552,28 @@ test('tryAutoSpawnPiBroker spawns cleanly on valid owner-only layout and falls b
   const fixture = createSafePiBrokerFixture(t, { includeSharedTsx: true, includeLocalTsx: false });
   const { spawnCalls, warnings } = stubSpawnAndWarn(t);
 
+  const prevNodeOpts = process.env.NODE_OPTIONS;
+  const prevApiToken = process.env.INTERCOM_API_TOKEN;
+  const prevPiToken = process.env.PI_INTERCOM_TOKEN;
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.INTERCOM_API_TOKEN = 'admin-secret';
+  process.env.PI_INTERCOM_TOKEN = 'pi-secret';
+  t.after(() => {
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prevNodeOpts;
+    if (prevApiToken === undefined) delete process.env.INTERCOM_API_TOKEN; else process.env.INTERCOM_API_TOKEN = prevApiToken;
+    if (prevPiToken === undefined) delete process.env.PI_INTERCOM_TOKEN; else process.env.PI_INTERCOM_TOKEN = prevPiToken;
+  });
+
   assert.strictEqual(tryAutoSpawnPiBroker(), true);
   assert.strictEqual(spawnCalls.length, 1);
   assert.strictEqual(spawnCalls[0].cmd, process.execPath);
   assert.deepStrictEqual(spawnCalls[0].args, [fixture.tsxCli, fixture.brokerPath]);
   assert.strictEqual(spawnCalls[0].opts.cwd, fixture.extensionDir);
+  assert.ok(spawnCalls[0].opts.env, 'Expected tryAutoSpawnPiBroker to pass sanitized env');
+  assert.strictEqual(Object.getPrototypeOf(spawnCalls[0].opts.env), null);
+  assert.strictEqual(spawnCalls[0].opts.env.NODE_OPTIONS, undefined);
+  assert.strictEqual(spawnCalls[0].opts.env.INTERCOM_API_TOKEN, undefined);
+  assert.strictEqual(spawnCalls[0].opts.env.PI_INTERCOM_TOKEN, undefined);
   assert.strictEqual(warnings.length, 0);
 
   // Fallback to tsxLocal when tsxCli is missing (ENOENT)
