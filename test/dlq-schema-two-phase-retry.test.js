@@ -19,6 +19,7 @@ const {
   deleteDlqMessage,
   migrateLegacyDlqSync,
   getMessageStatus,
+  getMessageStatusAsync,
   getDlqDir,
   getDlqFile
 } = require('../src/core/dlq');
@@ -805,5 +806,153 @@ describe('Unified DLQ Schema & Two-Phase Claim-and-Deliver Retry', () => {
     const afterPollTick = getCounterVal('intercom_dlq_io_errors_total', { operation: 'poll_tick' });
     assert.equal(afterPollTick - beforePollTick, 1, 'Expected _immediateTimer catch to record poll_tick IO error');
     assert.ok(stderrChunks.some((line) => line.includes('dlq_poll_tick_error')), 'Expected structured poll_tick error log');
+  });
+
+  test('processDlqOnce normalizes legacy expired_<epochMs>_<id>.json to <id>.json in poison/ so O(1) getMessageStatus and getMessageStatusAsync return DLQ_POISONED', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-legacy-expired-poison-norm-');
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(dlqDir, { recursive: true });
+
+    const recipient = 'legacy_poison_target';
+    const msgId = 'msg-exp-42';
+    const legacyFilename = `expired_1700000000000_${msgId}.json`;
+    const legacyDlqPath = path.join(dlqDir, legacyFilename);
+
+    fs.writeFileSync(legacyDlqPath, JSON.stringify({
+      id: msgId,
+      from: 'legacy_sender',
+      to: recipient,
+      deadLetterReason: 'EXPIRED_TTL',
+      failureReason: 'EXPIRED_TTL',
+      lastError: 'EXPIRED_TTL',
+      isTransient: false,
+      retries: 0,
+      retryCount: 0,
+      enqueuedAt: new Date(1700000000000).toISOString()
+    }, null, 2), 'utf8');
+
+    // Before sweep, both sync and async status lookups report DLQ_FAILED
+    const beforeSync = getMessageStatus(recipient, msgId);
+    const beforeAsync = await getMessageStatusAsync(recipient, msgId);
+    assert.ok(beforeSync);
+    assert.equal(beforeSync.status, 'DLQ_FAILED');
+    assert.ok(beforeAsync);
+    assert.equal(beforeAsync.status, 'DLQ_FAILED');
+
+    const daemon = new DlqRetryDaemon(ctx.meshDir);
+    await daemon.processDlqOnce();
+
+    assert.equal(daemon.stats.poisoned, 1);
+    assert.equal(fs.existsSync(legacyDlqPath), false, 'Legacy expired_ file must be removed from dlq/');
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, legacyFilename)), false, 'Poisoned valid legacy file must not keep expired_ prefix');
+    assert.equal(fs.existsSync(path.join(daemon.poisonDir, `${msgId}.json`)), true, 'Poisoned valid legacy file must be normalized to <id>.json');
+
+    const afterSync = getMessageStatus(recipient, msgId);
+    const afterAsync = await getMessageStatusAsync(recipient, msgId);
+    assert.ok(afterSync, 'getMessageStatus must return poisoned legacy expired message');
+    assert.equal(afterSync.status, 'DLQ_POISONED');
+    assert.equal(afterSync.id, msgId);
+    assert.equal(afterSync.failureReason, 'EXPIRED_TTL');
+    assert.ok(afterAsync, 'getMessageStatusAsync must return poisoned legacy expired message');
+    assert.equal(afterAsync.status, 'DLQ_POISONED');
+    assert.equal(afterAsync.id, msgId);
+    assert.equal(afterAsync.failureReason, 'EXPIRED_TTL');
+  });
+
+  test('processDlqOnce normalizes legacy expired_ filenames across TTL-expired, max-retries, and Phase 3 fatal retry quarantine paths', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-legacy-expired-all-paths-');
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(dlqDir, { recursive: true });
+    const recipient = 'legacy_paths_target';
+
+    // 1. Phase 1 TTL-expired transient item
+    const ttlId = 'msg-exp-ttl-1';
+    fs.writeFileSync(path.join(dlqDir, `expired_1700000000001_${ttlId}.json`), JSON.stringify({
+      id: ttlId,
+      from: 'sender',
+      to: recipient,
+      lastError: 'EBUSY: transient',
+      isTransient: true,
+      retries: 0,
+      retryCount: 0,
+      expiresAt: Date.now() - 5000
+    }, null, 2), 'utf8');
+
+    // 2. Phase 1 max retries exceeded
+    const exhaustedId = 'msg-exp-exhausted-2';
+    fs.writeFileSync(path.join(dlqDir, `expired_1700000000002_${exhaustedId}.json`), JSON.stringify({
+      id: exhaustedId,
+      from: 'sender',
+      to: recipient,
+      lastError: 'EBUSY: transient',
+      isTransient: true,
+      retries: 3,
+      retryCount: 3
+    }, null, 2), 'utf8');
+
+    // 3. Phase 3 fatal delivery failure
+    const phase3FatalId = 'msg-exp-phase3-fatal-3';
+    fs.writeFileSync(path.join(dlqDir, `expired_1700000000003_${phase3FatalId}.json`), JSON.stringify({
+      id: phase3FatalId,
+      from: 'sender',
+      to: recipient,
+      lastError: 'EBUSY: transient',
+      isTransient: true,
+      retries: 0,
+      retryCount: 0,
+      payload: { test: true }
+    }, null, 2), 'utf8');
+
+    const daemon = new DlqRetryDaemon(ctx.meshDir, { maxRetries: 3 });
+    await daemon.processDlqOnce(async () => {
+      throw new Error('INVALID_SCHEMA: fatal error during phase 2 delivery');
+    });
+
+    assert.equal(daemon.stats.poisoned, 3);
+    for (const id of [ttlId, exhaustedId, phase3FatalId]) {
+      assert.equal(fs.existsSync(path.join(daemon.poisonDir, `${id}.json`)), true, `Expected normalized poison file ${id}.json`);
+      const syncStatus = getMessageStatus(recipient, id);
+      const asyncStatus = await getMessageStatusAsync(recipient, id);
+      assert.equal(syncStatus && syncStatus.status, 'DLQ_POISONED');
+      assert.equal(asyncStatus && asyncStatus.status, 'DLQ_POISONED');
+    }
+  });
+
+  test('processDlqOnce keeps corrupt, non-object, and invalid-id expired_* files on their original filename in poison/', async (t) => {
+    const ctx = withIsolatedMeshEnv(t, 'dlq-legacy-expired-corrupt-');
+    const daemon = new DlqRetryDaemon(ctx.meshDir);
+
+    const corruptExpired = 'expired_1700000000010_corrupt.json';
+    const nonObjExpired = 'expired_1700000000011_array.json';
+    const invalidIdExpired = 'expired_1700000000012_badid.json';
+    const missingIdExpired = 'expired_1700000000013_noid.json';
+
+    fs.writeFileSync(path.join(daemon.dlqDir, corruptExpired), '{broken json', 'utf8');
+    fs.writeFileSync(path.join(daemon.dlqDir, nonObjExpired), '["not-an-object"]', 'utf8');
+    fs.writeFileSync(path.join(daemon.dlqDir, invalidIdExpired), JSON.stringify({
+      id: '../escape-attempt',
+      to: 'agent_a',
+      lastError: 'INVALID_SCHEMA',
+      isTransient: false
+    }, null, 2), 'utf8');
+    fs.writeFileSync(path.join(daemon.dlqDir, missingIdExpired), JSON.stringify({
+      to: 'agent_a',
+      lastError: 'INVALID_SCHEMA',
+      isTransient: false
+    }, null, 2), 'utf8');
+
+    const origStderrWrite = process.stderr.write;
+    process.stderr.write = () => true;
+    try {
+      await daemon.processDlqOnce();
+    } finally {
+      process.stderr.write = origStderrWrite;
+    }
+
+    assert.equal(daemon.stats.poisoned, 4);
+    for (const filename of [corruptExpired, nonObjExpired, invalidIdExpired, missingIdExpired]) {
+      assert.equal(fs.existsSync(path.join(daemon.dlqDir, filename)), false, `${filename} must be moved out of dlq/`);
+      assert.equal(fs.existsSync(path.join(daemon.poisonDir, filename)), true, `${filename} must keep its original filename in dlq/poison/`);
+    }
   });
 });

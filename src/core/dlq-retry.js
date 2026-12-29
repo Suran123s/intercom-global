@@ -181,13 +181,26 @@ class DlqRetryDaemon {
     }, { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir });
   }
 
-  async _moveToPoison(filePath, file) {
+  async _moveToPoison(filePath, file, messageId = null) {
     try {
       safeMkdirSync(this.poisonDir, { recursive: true, mode: DIR_MODE, baseDir: this.dlqDir });
     } catch (err) {
       if (err instanceof SecurityError) throw err;
     }
-    const poisonPath = resolveSafePath(this.poisonDir, file);
+    let targetFile = file;
+    if (
+      typeof file === 'string' &&
+      file.startsWith('expired_') &&
+      (typeof messageId === 'string' || typeof messageId === 'number')
+    ) {
+      try {
+        const safeId = validateAgentName(String(messageId));
+        targetFile = `${safeId}.json`;
+      } catch {
+        targetFile = file;
+      }
+    }
+    const poisonPath = resolveSafePath(this.poisonDir, targetFile);
     await retryNtfsOperation(() => safeRename(filePath, poisonPath, { baseDir: this.dlqDir }));
   }
 
@@ -318,7 +331,7 @@ class DlqRetryDaemon {
           // 1. Permanent / Fatal Error -> move to poison immediately
           if (!transient) {
             try {
-              await this._moveToPoison(filePath, file);
+              await this._moveToPoison(filePath, file, item.id);
               this.stats.poisoned++;
               try { metrics.recordDlqPoisoned(errorReason || 'FATAL_ERROR'); } catch {}
             } catch (moveErr) {
@@ -356,7 +369,7 @@ class DlqRetryDaemon {
                 baseDir: this.dlqDir,
                 fsync: true
               });
-              await this._moveToPoison(filePath, file);
+              await this._moveToPoison(filePath, file, expiredRecord.id);
               this.stats.poisoned++;
               try { metrics.recordDlqPoisoned('EXPIRED_TTL'); } catch {}
             } catch (moveErr) {
@@ -382,7 +395,7 @@ class DlqRetryDaemon {
           // 5. Exceeded max retries -> move to poison
           if (retryCount >= this.maxRetries) {
             try {
-              await this._moveToPoison(filePath, file);
+              await this._moveToPoison(filePath, file, item.id);
               this.stats.poisoned++;
               try { metrics.recordDlqPoisoned('MAX_RETRIES_EXCEEDED'); } catch {}
             } catch (moveErr) {
@@ -523,7 +536,7 @@ class DlqRetryDaemon {
                 baseDir: this.dlqDir,
                 fsync: true
               });
-              await this._moveToPoison(filePath, file);
+              await this._moveToPoison(filePath, file, expiredRecord.id ?? item.id);
               this.stats.poisoned++;
               try { metrics.recordDlqPoisoned('EXPIRED_TTL'); } catch {}
             } catch (moveErr) {
@@ -591,7 +604,7 @@ class DlqRetryDaemon {
                 baseDir: this.dlqDir,
                 fsync: true
               });
-              await this._moveToPoison(filePath, file);
+              await this._moveToPoison(filePath, file, updated.id ?? item.id);
               this.stats.poisoned++;
               try { metrics.recordDlqPoisoned(deliveryError || errMsg); } catch {}
             } catch (moveErr) {
