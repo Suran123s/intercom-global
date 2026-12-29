@@ -15,7 +15,7 @@ const {
   waitForUnread,
   listActiveMailboxes,
   validateAgentName,
-  updateDiscreteEnvelopeSync,
+  getInboxFile,
   checkAndMarkRead,
   HandoffCoordinator
 } = require('./core/mesh');
@@ -56,7 +56,8 @@ const BOOLEAN_FLAGS = new Set([
   'offline',
   'vars',
   'write',
-  'in-place', 'inPlace'
+  'in-place', 'inPlace',
+  'all'
 ]);
 
 function coerceBooleanFlagValue(rawVal) {
@@ -964,7 +965,8 @@ async function run(rawArgv = process.argv.slice(2)) {
           process.exitCode = 1;
           return;
         }
-        const msgs = await readInbox(agent);
+        const readOpts = flags.all ? {} : { deliverableOnly: true };
+        const msgs = await readInbox(agent, readOpts);
         const formatted = msgs.map(m => {
           const raw = m.toJSON ? m.toJSON() : m;
           return {
@@ -984,32 +986,16 @@ async function run(rawArgv = process.argv.slice(2)) {
           process.exitCode = 1;
           return;
         }
-        const legacyUnread = checkAndMarkRead(agent) || [];
-        const discreteMsgs = await readInbox(agent);
-        const discreteUnread = [];
-        const nowIso = new Date().toISOString();
-        for (const m of discreteMsgs) {
-          const raw = m.toJSON ? m.toJSON() : m;
-          if (raw.read === true) continue;
-          let updated = null;
-          if (raw.id) {
-            try {
-              updated = updateDiscreteEnvelopeSync(agent, String(raw.id), (env) => ({
-                ...env,
-                read: true,
-                readAt: env.readAt || nowIso
-              }));
-            } catch {}
-          }
-          const finalRaw = updated || { ...raw, read: true, readAt: raw.readAt || nowIso };
-          discreteUnread.push({
-            ...finalRaw,
-            message: (finalRaw.payload && finalRaw.payload.message) || finalRaw.message || '',
+        const unread = checkAndMarkRead(agent) || [];
+        const formatted = unread.map(m => {
+          const raw = m && m.toJSON ? m.toJSON() : m;
+          return {
+            ...raw,
+            message: (raw && raw.payload && raw.payload.message) || (raw && raw.message) || '',
             read: true
-          });
-        }
-        const combined = [...legacyUnread, ...discreteUnread];
-        console.log(JSON.stringify(combined));
+          };
+        });
+        console.log(JSON.stringify(formatted));
         break;
       }
 
@@ -1669,6 +1655,16 @@ async function startFileMeshWatcher(agentName, options = {}) {
   const seenTimestamps = new Map();
   let evictedWatermarkMs = -1;
   let lastDirMtimeMs = -1;
+  let lastLegacyMtimeMs;
+
+  const statMtimeOrNull = (targetPath) => {
+    try {
+      return fs.statSync(targetPath).mtimeMs;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      return undefined;
+    }
+  };
 
   const sleepCancellable = (ms) => new Promise((resolve) => {
     if (signal && signal.aborted) return resolve();
@@ -1686,15 +1682,20 @@ async function startFileMeshWatcher(agentName, options = {}) {
 
   while (!signal || !signal.aborted) {
     try {
-      const inboxDir = path.join(getMeshDir(), 'inbox', agentName);
-      let currentDirMtimeMs = -1;
-      try {
-        if (fs.existsSync(inboxDir)) {
-          currentDirMtimeMs = fs.statSync(inboxDir).mtimeMs;
-        }
-      } catch {}
+      const meshDir = getMeshDir();
+      const inboxDir = path.join(meshDir, 'inbox', agentName);
+      const legacyFile = getInboxFile(agentName, meshDir);
+      const currentDirMtimeMs = statMtimeOrNull(inboxDir);
+      const currentLegacyMtimeMs = statMtimeOrNull(legacyFile);
 
-      if (currentDirMtimeMs > 0 && currentDirMtimeMs === lastDirMtimeMs && seenIds.size > 0) {
+      const dirUnchanged = typeof currentDirMtimeMs === 'number'
+        && currentDirMtimeMs > 0
+        && currentDirMtimeMs === lastDirMtimeMs;
+      const legacyUnchanged = currentLegacyMtimeMs !== undefined
+        && lastLegacyMtimeMs !== undefined
+        && currentLegacyMtimeMs === lastLegacyMtimeMs;
+
+      if (dirUnchanged && legacyUnchanged && seenIds.size > 0) {
         await sleepCancellable(500);
         continue;
       }
@@ -1702,11 +1703,11 @@ async function startFileMeshWatcher(agentName, options = {}) {
       const msgs = await waitForUnread(agentName, 5000);
       if (signal && signal.aborted) break;
 
-      try {
-        if (fs.existsSync(inboxDir)) {
-          lastDirMtimeMs = fs.statSync(inboxDir).mtimeMs;
-        }
-      } catch {}
+      const nextDirMtimeMs = statMtimeOrNull(inboxDir);
+      if (typeof nextDirMtimeMs === 'number') {
+        lastDirMtimeMs = nextDirMtimeMs;
+      }
+      lastLegacyMtimeMs = statMtimeOrNull(legacyFile);
 
       const currentIds = new Set(msgs.map(m => m && m.id).filter(Boolean));
       for (const oldId of Array.from(seenIds)) {
