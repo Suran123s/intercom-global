@@ -1137,7 +1137,7 @@ function collectExistingDiscreteIdsSync(inboxDir, meshDir) {
       if (!ENVELOPE_FILENAME_REGEX.test(f)) continue;
       const sepIdx = f.indexOf('_');
       if (sepIdx > 0) {
-        existingIds.add(f.slice(sepIdx + 1, -5));
+        existingIds.add(f.slice(sepIdx + 1, -5).toLowerCase());
       }
     }
   } catch (err) {
@@ -1202,12 +1202,13 @@ function migrateLegacyMailboxSync(agentName, options = {}) {
           const item = parsed[idx];
           if (!item || typeof item !== 'object') continue;
           const env = buildMigratedEnvelope(clean, item, idx, fallbackBaseEpochMs);
-          if (existingIds.has(env.id)) continue;
+          const normalizedId = String(env.id).toLowerCase();
+          if (existingIds.has(normalizedId)) continue;
           const written = writeMessageSync(clean, env, { meshDir, _skipLegacyMigration: true });
           if (!written || !written.path || !fs.existsSync(written.path)) {
             throw new Error(`Migration verification failed for discrete envelope "${env.id}"`);
           }
-          existingIds.add(env.id);
+          existingIds.add(normalizedId);
           count++;
         }
         retryNtfsOperationSync(() => {
@@ -1283,13 +1284,14 @@ async function migrateLegacyMailboxAsync(agentName, options = {}) {
           const item = parsed[idx];
           if (!item || typeof item !== 'object') continue;
           const env = buildMigratedEnvelope(clean, item, idx, fallbackBaseEpochMs);
-          if (existingIds.has(env.id)) continue;
+          const normalizedId = String(env.id).toLowerCase();
+          if (existingIds.has(normalizedId)) continue;
           const written = await writeMessage(clean, env, { meshDir, _skipLegacyMigration: true });
           if (!written || !written.path) {
             throw new Error(`Migration verification failed for discrete envelope "${env.id}"`);
           }
           await fs.promises.access(written.path);
-          existingIds.add(env.id);
+          existingIds.add(normalizedId);
           count++;
         }
         await retryNtfsOperation(async () => {
@@ -1351,7 +1353,7 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
     : [...discreteEnvelopes];
   const seenIds = new Set();
   for (const env of discreteEnvelopes) {
-    if (env && env.id) seenIds.add(String(env.id));
+    if (env && env.id) seenIds.add(String(env.id).toLowerCase());
   }
 
   const fallbackBaseEpochMs = Math.max(0, Date.now() - legacyItems.length);
@@ -1359,10 +1361,12 @@ function mergeDiscreteAndLegacyMessages(discreteEnvelopes, legacyItems, cleanRec
     const item = legacyItems[idx];
     if (!item || typeof item !== 'object') continue;
     const rawId = (typeof item.id === 'string' && item.id.trim()) ? item.id.trim() : '';
-    if (rawId && seenIds.has(rawId)) continue;
+    const normalizedRawId = rawId ? rawId.toLowerCase() : '';
+    if (normalizedRawId && seenIds.has(normalizedRawId)) continue;
     const normalized = buildMigratedEnvelope(cleanRecipient, item, idx, fallbackBaseEpochMs);
-    if (seenIds.has(normalized.id)) continue;
-    seenIds.add(normalized.id);
+    const normalizedId = String(normalized.id).toLowerCase();
+    if (seenIds.has(normalizedId)) continue;
+    seenIds.add(normalizedId);
     if (unreadOnly && isEnvelopeRead(normalized)) continue;
     merged.push(normalized);
   }
