@@ -15,9 +15,79 @@ const { performance } = require('perf_hooks');
 const { createIsolatedMeshEnv } = require('../test/helpers/isolated-env');
 const { IntercomDaemon } = require('../src/core/daemon');
 
+// Calibrated from test/perf/latency-regressions.test.js (SSE_P95_TARGET_MS = 25)
+// and steady-state runs with CI-safe headroom for shared runner scheduling spikes.
+const SSE_P95_TARGET_MS = 25;
+
 function parsePositiveInt(val, fallback) {
   const n = Number.parseInt(String(val ?? ''), 10);
   return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function parsePositiveNumber(val, fallback) {
+  if (val === undefined || val === null || String(val).trim() === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function resolveThresholds(overrides = {}, env = process.env) {
+  const isCI = Boolean(env.CI || env.NODE_V8_COVERAGE);
+  return {
+    maxDirectP95Ms: parsePositiveNumber(
+      overrides.maxDirectP95Ms ?? env.SSE_MAX_DIRECT_P95_MS,
+      isCI ? SSE_P95_TARGET_MS * 3 : SSE_P95_TARGET_MS * 2
+    ),
+    maxBroadcastP95Ms: parsePositiveNumber(
+      overrides.maxBroadcastP95Ms ?? env.SSE_MAX_BROADCAST_P95_MS,
+      isCI ? SSE_P95_TARGET_MS * 4 : SSE_P95_TARGET_MS * 3
+    ),
+    maxOverallP95Ms: parsePositiveNumber(
+      overrides.maxOverallP95Ms ?? env.SSE_MAX_OVERALL_P95_MS,
+      isCI ? SSE_P95_TARGET_MS * 4 : SSE_P95_TARGET_MS * 3
+    ),
+    minDirectDeliveriesPerSec: parsePositiveNumber(
+      overrides.minDirectDeliveriesPerSec ?? env.SSE_MIN_DIRECT_DPS,
+      isCI ? 30 : 50
+    ),
+    minOverallDeliveriesPerSec: parsePositiveNumber(
+      overrides.minOverallDeliveriesPerSec ?? env.SSE_MIN_OVERALL_DPS,
+      isCI ? 50 : 100
+    )
+  };
+}
+
+function evaluateThresholds(summary, thresholds) {
+  const violations = [];
+  if (summary.direct.p95Ms > thresholds.maxDirectP95Ms) {
+    violations.push(
+      `direct.p95Ms (${summary.direct.p95Ms}ms) exceeded maxDirectP95Ms (${thresholds.maxDirectP95Ms}ms)`
+    );
+  }
+  if (summary.broadcast.p95Ms > thresholds.maxBroadcastP95Ms) {
+    violations.push(
+      `broadcast.p95Ms (${summary.broadcast.p95Ms}ms) exceeded maxBroadcastP95Ms (${thresholds.maxBroadcastP95Ms}ms)`
+    );
+  }
+  if (summary.overall.p95Ms > thresholds.maxOverallP95Ms) {
+    violations.push(
+      `overall.p95Ms (${summary.overall.p95Ms}ms) exceeded maxOverallP95Ms (${thresholds.maxOverallP95Ms}ms)`
+    );
+  }
+  if (summary.direct.deliveriesPerSec < thresholds.minDirectDeliveriesPerSec) {
+    violations.push(
+      `direct.deliveriesPerSec (${summary.direct.deliveriesPerSec}/s) fell below minDirectDeliveriesPerSec (${thresholds.minDirectDeliveriesPerSec}/s)`
+    );
+  }
+  if (summary.overall.deliveriesPerSec < thresholds.minOverallDeliveriesPerSec) {
+    violations.push(
+      `overall.deliveriesPerSec (${summary.overall.deliveriesPerSec}/s) fell below minOverallDeliveriesPerSec (${thresholds.minOverallDeliveriesPerSec}/s)`
+    );
+  }
+  return {
+    passed: violations.length === 0,
+    thresholds,
+    violations
+  };
 }
 
 function parseCliArgs(argv = process.argv.slice(2)) {
@@ -304,6 +374,7 @@ async function runSseFanoutBenchmark(options = {}) {
 
     const allLatencies = [...directLatencies, ...broadcastLatencies];
     const totalDurationMs = directDurationMs + broadcastDurationMs;
+    const thresholds = resolveThresholds(options.thresholds);
 
     const summary = {
       benchmark: 'sse_fanout',
@@ -318,6 +389,11 @@ async function runSseFanoutBenchmark(options = {}) {
       broadcast: summarizeLatencies(broadcastLatencies, broadcastDurationMs),
       overall: summarizeLatencies(allLatencies, totalDurationMs)
     };
+
+    const evaluation = evaluateThresholds(summary, thresholds);
+    summary.thresholds = evaluation.thresholds;
+    summary.passed = evaluation.passed;
+    summary.violations = evaluation.violations;
 
     if (!cfg.jsonOnly) {
       console.log('--- FAST-PATH SSE FANOUT BENCHMARK ---');
@@ -337,6 +413,7 @@ async function runSseFanoutBenchmark(options = {}) {
         `p50=${summary.overall.p50Ms}ms p95=${summary.overall.p95Ms}ms p99=${summary.overall.p99Ms}ms ` +
         `(${summary.overall.deliveriesPerSec} deliveries/sec)`
       );
+      console.log(`Thresholds: ${summary.passed ? 'PASS' : 'FAIL'}`);
     }
     console.log(JSON.stringify(summary));
 
@@ -352,14 +429,23 @@ async function runSseFanoutBenchmark(options = {}) {
 
 if (require.main === module) {
   const opts = parseCliArgs(process.argv.slice(2));
-  runSseFanoutBenchmark(opts).catch((err) => {
-    console.error('[SSE BENCHMARK ERROR]', err);
-    process.exitCode = 1;
-  });
+  runSseFanoutBenchmark(opts)
+    .then((summary) => {
+      if (!summary.passed) {
+        console.error('[SSE BENCHMARK THRESHOLD BREACH]', summary.violations.join('; '));
+        process.exitCode = 1;
+      }
+    })
+    .catch((err) => {
+      console.error('[SSE BENCHMARK ERROR]', err);
+      process.exitCode = 1;
+    });
 }
 
 module.exports = {
   runSseFanoutBenchmark,
   summarizeLatencies,
-  percentile
+  percentile,
+  resolveThresholds,
+  evaluateThresholds
 };
