@@ -93,7 +93,23 @@ const NODE_FORBIDDEN_FLAGS = new Set([
   '--experimental-config-file',
   '--entry-url',
   '--experimental-default-config-file',
-  '--debug-port'
+  '--debug-port',
+  '--openssl-config',
+  '--build-snapshot-config',
+  '--snapshot-blob',
+  '--experimental-sea-config',
+  '--redirect-warnings',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--diagnostic-dir',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--trace-event-file-pattern',
+  '--localstorage-file',
+  '--tls-keylog'
 ]);
 
 const NODE_FORBIDDEN_SHORT_FLAG_CHARS = /[epri]/;
@@ -111,37 +127,23 @@ const NODE_VALUE_FLAGS = new Set([
   '--max-semi-space-size',
   '--max-http-header-size',
   '--stack-size',
-  '--openssl-config',
   '--icu-data-dir',
-  '--redirect-warnings',
-  '--report-dir',
-  '--report-directory',
-  '--report-filename',
   '--report-signal',
   '--title',
   '--heapsnapshot-signal',
-  '--diagnostic-dir',
   '--disable-warning',
   '--dns-result-order',
   '--unhandled-rejections',
-  '--cpu-prof-dir',
-  '--cpu-prof-name',
   '--cpu-prof-interval',
-  '--heap-prof-dir',
-  '--heap-prof-name',
   '--heap-prof-interval',
   '--v8-pool-size',
   '--trace-event-categories',
-  '--trace-event-file-pattern',
   '--tls-cipher-list',
   '--network-family-autoselection-attempt-timeout',
-  '--build-snapshot-config',
-  '--snapshot-blob',
   '--allow-fs-read',
   '--allow-fs-write',
   '--disable-proto',
   '--heapsnapshot-near-heap-limit',
-  '--localstorage-file',
   '--max-old-space-size-percentage',
   '--secure-heap',
   '--secure-heap-min',
@@ -157,14 +159,37 @@ const NODE_VALUE_FLAGS = new Set([
   '--test-shard',
   '--test-skip-pattern',
   '--test-timeout',
-  '--tls-keylog',
   '--trace-require-module',
   '--use-largepages',
   '--watch-kill-signal',
   '--watch-path',
   '--experimental-default-type',
-  '--experimental-sea-config',
   '--experimental-test-isolation'
+]);
+
+const CHILD_ENV_FORBIDDEN_LOADER_VARS = new Set([
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'BASH_ENV'
+]);
+
+const CHILD_ENV_CONTROL_PLANE_SECRETS = new Set([
+  'INTERCOM_API_TOKEN',
+  'INTERCOM_CLOUD_WAKE_TOKEN',
+  'INTERCOM_SHUTDOWN_TOKEN',
+  'INTERCOM_MCP_ACL',
+  'INTERCOM_MCP_ACL_FILE',
+  'DEVIN_API_KEY',
+  'PI_INTERCOM_TOKEN',
+  'PI_INTERCOM_SECRET_FILE'
 ]);
 
 const DEFAULT_TRUSTED_SENDERS = new Set([
@@ -1040,6 +1065,69 @@ function readSafeJsonConfigSync(filePath, options = {}) {
   }
 }
 
+/**
+ * Clones a source environment object into a fresh null-prototype object while stripping
+ * runtime/dynamic-loader injection variables and (by default) Intercom control-plane secrets.
+ * Matches keys case-insensitively on Windows and by exact match on POSIX.
+ * Never mutates sourceEnv or process.env.
+ *
+ * @param {Record<string, string|undefined>} [sourceEnv=process.env]
+ * @param {object} [options]
+ * @param {'child'|'daemon'} [options.mode='child']
+ * @param {boolean} [options.stripSecrets]
+ * @param {Record<string, string|number|boolean|null|undefined>} [options.overrides]
+ * @param {string} [options.platform=process.platform]
+ * @returns {Record<string, string>}
+ */
+function sanitizeChildEnv(sourceEnv = process.env, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const platform = typeof opts.platform === 'string' && opts.platform ? opts.platform : process.platform;
+  const isWindows = platform === 'win32';
+  const stripSecrets = opts.stripSecrets !== undefined
+    ? Boolean(opts.stripSecrets)
+    : opts.mode !== 'daemon';
+
+  const matchesSet = (key, set) => (isWindows ? set.has(key.toUpperCase()) : set.has(key));
+  const isBlockedLoaderKey = (key) => matchesSet(key, CHILD_ENV_FORBIDDEN_LOADER_VARS);
+  const isBlockedSecretKey = (key) => stripSecrets && matchesSet(key, CHILD_ENV_CONTROL_PLANE_SECRETS);
+
+  const sanitized = Object.create(null);
+
+  if (sourceEnv && typeof sourceEnv === 'object') {
+    for (const key of Object.keys(sourceEnv)) {
+      if (!key || PROTOTYPE_POLLUTION_KEYS.has(key)) continue;
+      if (isBlockedLoaderKey(key) || isBlockedSecretKey(key)) continue;
+      const val = sourceEnv[key];
+      if (val === undefined) continue;
+      sanitized[key] = val;
+    }
+  }
+
+  if (opts.overrides && typeof opts.overrides === 'object' && !Array.isArray(opts.overrides)) {
+    for (const key of Object.keys(opts.overrides)) {
+      if (!key || PROTOTYPE_POLLUTION_KEYS.has(key)) continue;
+      // Never allow overrides to re-introduce NODE_OPTIONS or dynamic loader injection variables
+      if (isBlockedLoaderKey(key)) continue;
+      if (isWindows) {
+        const upperKey = key.toUpperCase();
+        for (const existingKey of Object.keys(sanitized)) {
+          if (existingKey.toUpperCase() === upperKey) {
+            delete sanitized[existingKey];
+          }
+        }
+      }
+      const val = opts.overrides[key];
+      if (val === undefined || val === null) {
+        delete sanitized[key];
+      } else {
+        sanitized[key] = String(val);
+      }
+    }
+  }
+
+  return sanitized;
+}
+
 module.exports = {
   UNSAFE_CMD_ARG_REGEX,
   UNSAFE_COMMAND_CHARS_REGEX,
@@ -1048,9 +1136,12 @@ module.exports = {
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
   NODE_FORBIDDEN_FLAGS,
+  CHILD_ENV_FORBIDDEN_LOADER_VARS,
+  CHILD_ENV_CONTROL_PLANE_SECRETS,
   DEFAULT_TRUSTED_SENDERS,
   validateAllowedCommand,
   validateSpawnArgs,
+  sanitizeChildEnv,
   validateTrustedSender,
   sanitizeStdinPayload,
   createSafeProfileMap,
