@@ -1783,7 +1783,8 @@ async function runDoctor() {
     brokerTimeoutMs: 400,
     includeRegistry: true,
     includeMailboxes: true,
-    mailboxMode: 'totals'
+    mailboxMode: 'totals',
+    forceRefresh: true
   });
   const { port, meshDir, storage, activeLocks, dlqCount, dlqPoisonCount, issues } = diag;
   const daemon = diag.services.intercomDaemon;

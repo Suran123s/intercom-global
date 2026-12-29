@@ -223,15 +223,18 @@ async function getAgentState(agentName) {
 
 /**
  * Lists all active agents in registry
- * @param {object} options { staleThresholdMs: 120000, checkPid: true }
+ * @param {object} options { staleThresholdMs: 120000, checkPid: true, meshDir?: string }
  * @returns {Promise<object[]>}
  */
 async function listActiveAgents(options = {}) {
-  const meshDir = getMeshDir();
+  const opts = options && typeof options === 'object' ? options : {};
+  const meshDir = typeof opts.meshDir === 'string' && opts.meshDir.trim()
+    ? opts.meshDir
+    : getMeshDir();
   const regDir = path.join(meshDir, 'registry');
 
-  const staleThresholdMs = options.staleThresholdMs ?? 120000;
-  const checkPid = options.checkPid !== false;
+  const staleThresholdMs = opts.staleThresholdMs ?? 120000;
+  const checkPid = opts.checkPid !== false;
   let dirEntries;
   try {
     dirEntries = await safeReaddir(regDir, { baseDir: meshDir });
