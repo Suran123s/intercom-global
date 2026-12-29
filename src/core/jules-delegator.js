@@ -50,10 +50,29 @@ const DEFAULT_RESERVATION_TTL_MS = 60 * 1000; // 60 seconds for in-flight dispat
 const ACTIVE_REMOTE_STATUSES = new Set(['EXECUTING', 'PLANNING', 'QUEUED', 'TESTING']);
 const TERMINAL_REMOTE_STATUSES = new Set(['COMPLETED', 'DONE', 'FAILED', 'ERROR', 'CANCELLED', 'CANCELED']);
 
+function parseStrictInt(val) {
+  if (typeof val === 'number') {
+    if (!Number.isInteger(val)) return null;
+    return val === 0 ? 0 : val;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed === '') return null;
+    const n = Number(trimmed);
+    if (!Number.isInteger(n)) return null;
+    return n === 0 ? 0 : n;
+  }
+  return null;
+}
+
 function parsePositiveInt(val, fallback) {
-  if (val === undefined || val === null || val === '') return fallback;
-  const n = parseInt(String(val), 10);
-  return Number.isInteger(n) && n >= 0 ? n : fallback;
+  const n = parseStrictInt(val);
+  return n !== null && n > 0 ? n : fallback;
+}
+
+function parseNonNegativeInt(val, fallback) {
+  const n = parseStrictInt(val);
+  return n !== null && n >= 0 ? n : fallback;
 }
 
 function getJulesLimits() {
@@ -71,32 +90,35 @@ function getJulesLimits() {
   }
 
   return {
-    MAX_FILES: parsePositiveInt(process.env.JULES_MAX_FILES, fileConfig.MAX_FILES ?? JULES_LIMITS.MAX_FILES),
-    MAX_CONCURRENT_SESSIONS: parsePositiveInt(
+    MAX_FILES: parsePositiveInt(
+      process.env.JULES_MAX_FILES,
+      parsePositiveInt(fileConfig.MAX_FILES, JULES_LIMITS.MAX_FILES)
+    ),
+    MAX_CONCURRENT_SESSIONS: parseNonNegativeInt(
       process.env.JULES_MAX_CONCURRENT_SESSIONS,
-      fileConfig.MAX_CONCURRENT_SESSIONS ?? JULES_LIMITS.MAX_CONCURRENT_SESSIONS
+      parseNonNegativeInt(fileConfig.MAX_CONCURRENT_SESSIONS, JULES_LIMITS.MAX_CONCURRENT_SESSIONS)
     ),
-    MAX_DAILY_SESSIONS: parsePositiveInt(
+    MAX_DAILY_SESSIONS: parseNonNegativeInt(
       process.env.JULES_MAX_DAILY_SESSIONS,
-      fileConfig.MAX_DAILY_SESSIONS ?? JULES_LIMITS.MAX_DAILY_SESSIONS
+      parseNonNegativeInt(fileConfig.MAX_DAILY_SESSIONS, JULES_LIMITS.MAX_DAILY_SESSIONS)
     ),
-    HEAVY_LOC_THRESHOLD: parsePositiveInt(
+    HEAVY_LOC_THRESHOLD: parseNonNegativeInt(
       process.env.JULES_HEAVY_LOC_THRESHOLD,
-      fileConfig.HEAVY_LOC_THRESHOLD ?? JULES_LIMITS.HEAVY_LOC_THRESHOLD
+      parseNonNegativeInt(fileConfig.HEAVY_LOC_THRESHOLD, JULES_LIMITS.HEAVY_LOC_THRESHOLD)
     ),
-    EXTENSIVE_TEST_THRESHOLD: parsePositiveInt(
+    EXTENSIVE_TEST_THRESHOLD: parseNonNegativeInt(
       process.env.JULES_EXTENSIVE_TEST_THRESHOLD,
-      fileConfig.EXTENSIVE_TEST_THRESHOLD ?? JULES_LIMITS.EXTENSIVE_TEST_THRESHOLD
+      parseNonNegativeInt(fileConfig.EXTENSIVE_TEST_THRESHOLD, JULES_LIMITS.EXTENSIVE_TEST_THRESHOLD)
     )
   };
 }
 
 function getSessionTtlMs() {
-  return parsePositiveInt(process.env.JULES_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
+  return parseNonNegativeInt(process.env.JULES_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
 }
 
 function getReservationTtlMs() {
-  return parsePositiveInt(process.env.JULES_RESERVATION_TTL_MS, DEFAULT_RESERVATION_TTL_MS);
+  return parseNonNegativeInt(process.env.JULES_RESERVATION_TTL_MS, DEFAULT_RESERVATION_TTL_MS);
 }
 
 function getLedgerPath() {
@@ -290,6 +312,9 @@ function classifyTask(taskSpec = {}, options = {}) {
  * @returns {string[][]}
  */
 function partitionFiles(files, maxPerChunk = getJulesLimits().MAX_FILES) {
+  if (!Number.isInteger(maxPerChunk) || maxPerChunk <= 0) {
+    throw new RangeError(`maxPerChunk must be a positive integer (received: ${maxPerChunk})`);
+  }
   if (!Array.isArray(files)) return [];
   const chunks = [];
   for (let i = 0; i < files.length; i += maxPerChunk) {
