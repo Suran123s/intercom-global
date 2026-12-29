@@ -76,6 +76,48 @@ describe('Milestone 3 Suite 8: Session Ledger Sync & Path Sanitization (#72, #73
     assert.equal(staleAttempt.status, 'idle', 'Stale update is rejected and newer state preserved');
   });
 
+  test('#72: Rejects untimestamped updates over existing timestamped records and merges partial updates non-destructively', () => {
+    const initial = ledger.recordSession({
+      sessionId: 'sess_merge_01',
+      harness: 'claude',
+      model: 'claude-sonnet-4',
+      status: 'completed',
+      taskIds: ['t-100'],
+      metadata: { branch: 'main' },
+      updatedAt: '2026-11-01T12:00:00Z'
+    });
+
+    // Update lacking updatedAt must be rejected rather than fabricating current time
+    const untimestampedAttempt = ledger.recordSession({
+      sessionId: 'sess_merge_01',
+      status: 'active',
+      model: null,
+      taskIds: [],
+      metadata: {}
+    });
+
+    assert.equal(untimestampedAttempt.status, 'completed');
+    assert.equal(untimestampedAttempt.model, 'claude-sonnet-4');
+    assert.deepEqual(untimestampedAttempt.taskIds, ['t-100']);
+    assert.deepEqual(untimestampedAttempt.metadata, { branch: 'main' });
+    assert.equal(untimestampedAttempt.updatedAt, initial.updatedAt);
+
+    // Newer update with omitted/undefined fields preserves existing values
+    const partialUpdate = ledger.recordSession({
+      sessionId: 'sess_merge_01',
+      status: 'archived',
+      model: undefined,
+      taskIds: undefined,
+      updatedAt: '2026-11-01T13:00:00Z'
+    });
+
+    assert.equal(partialUpdate.status, 'archived');
+    assert.equal(partialUpdate.model, 'claude-sonnet-4');
+    assert.deepEqual(partialUpdate.taskIds, ['t-100']);
+    assert.deepEqual(partialUpdate.metadata, { branch: 'main' });
+    assert.equal(partialUpdate.updatedAt, '2026-11-01T13:00:00Z');
+  });
+
   // #72: Multi-Harness Session Listing & Filtering
   test('#72: Lists and filters session ledger by harness, status, and agent', () => {
     ledger.recordSession({ sessionId: 's_oc', harness: 'opencode', agent: 'worker', status: 'active', updatedAt: '2026-11-01T10:00:00Z' });
