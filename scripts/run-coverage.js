@@ -4,6 +4,7 @@ const { spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fileURLToPath } = require('url');
 
 const MIN_SCOPED_NODE = { major: 22, minor: 8, patch: 0 };
 const TEST_GLOBS = [
@@ -156,16 +157,42 @@ function buildCoverageArgs(options = {}) {
 
 function normalizeLcovFilePath(rawPath, rootDir = process.cwd()) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
-  const trimmed = rawPath.trim();
-  const normalizedRoot = path.resolve(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  let trimmed = rawPath.trim();
+  if (trimmed.startsWith('file://')) {
+    try {
+      trimmed = fileURLToPath(trimmed);
+    } catch {
+      // Keep original string if malformed file URL
+    }
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const rootCandidates = [resolvedRoot];
+  try {
+    const realRoot = fs.realpathSync(resolvedRoot);
+    if (realRoot && realRoot !== resolvedRoot) {
+      rootCandidates.push(realRoot);
+    }
+  } catch {
+    // rootDir may not exist in synthetic unit tests
+  }
   const slashPath = trimmed.replace(/\\/g, '/');
   let rel = slashPath;
-  if (slashPath === normalizedRoot) {
-    rel = '';
-  } else if (slashPath.startsWith(`${normalizedRoot}/`)) {
-    rel = slashPath.slice(normalizedRoot.length + 1);
-  } else if (path.isAbsolute(trimmed)) {
-    rel = path.relative(rootDir, trimmed).replace(/\\/g, '/');
+  let matched = false;
+  for (const candidate of rootCandidates) {
+    const normalizedRoot = candidate.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (slashPath === normalizedRoot) {
+      rel = '';
+      matched = true;
+      break;
+    }
+    if (slashPath.startsWith(`${normalizedRoot}/`)) {
+      rel = slashPath.slice(normalizedRoot.length + 1);
+      matched = true;
+      break;
+    }
+  }
+  if (!matched && path.isAbsolute(trimmed)) {
+    rel = path.relative(resolvedRoot, trimmed).replace(/\\/g, '/');
   }
   return rel.replace(/^\.\//, '');
 }

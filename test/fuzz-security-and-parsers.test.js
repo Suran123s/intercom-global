@@ -120,7 +120,14 @@ function createPrng(seed) {
 }
 
 function makeTempDir(t, prefix = 'intercom-sec-fuzz-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const rawDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = (() => {
+    try {
+      return fs.realpathSync(rawDir);
+    } catch {
+      return rawDir;
+    }
+  })();
   t.after(() => {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -817,6 +824,7 @@ describe(`Security & Parser Fuzzing Suite (FUZZ_SEED=${FUZZ_SEED})`, () => {
       cachePath: tmpCache,
       force: true,
       sources: [{ id: 'npm_pkg', url: 'https://registry.npmjs.org/@advance/intercom-global', kind: 'npm' }],
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       fetchImpl: async () => ({
         ok: true,
         status: 200,
@@ -1094,6 +1102,39 @@ describe(`Security & Parser Fuzzing Suite (FUZZ_SEED=${FUZZ_SEED})`, () => {
     fs.mkdirSync(existingDirTarget);
     await assert.rejects(() => safeAtomicWriteFile(existingDirTarget, 'fail', { fsync: false }));
     assert.throws(() => safeAtomicWriteFileSync(existingDirTarget, 'fail', { fsync: false }));
+
+    // Additional deterministic safe-fs.js branches: retry exhaustion, ENOTDIR non-ENOENT error propagation,
+    // and sync loose-dir tightening
+    await assert.rejects(() => retryNtfsOperation(async () => {
+      const e = new Error('always busy');
+      e.code = 'EPERM';
+      throw e;
+    }, 1), /always busy/);
+    assert.throws(() => retryNtfsOperationSync(() => {
+      const e = new Error('always busy sync');
+      e.code = 'EBUSY';
+      throw e;
+    }, 1), /always busy sync/);
+    assert.throws(() => retryNtfsOperationSync(() => {
+      const e = new Error('fatal sync');
+      e.code = 'EINVAL';
+      throw e;
+    }, 2), /fatal sync/);
+
+    const fileAsParent = path.join(baseDir, 'file-as-parent.txt');
+    safeWriteFileSync(fileAsParent, 'x', { baseDir });
+    await assert.rejects(() => assertNoSymlinkPath(path.join(fileAsParent, 'child.txt'), baseDir));
+    assert.throws(() => assertNoSymlinkPathSync(path.join(fileAsParent, 'child.txt'), baseDir));
+    await assert.rejects(() => assertNoSymlinkPath(path.join(fileAsParent, 'child.txt')));
+    assert.throws(() => assertNoSymlinkPathSync(path.join(fileAsParent, 'child.txt')));
+
+    if (process.platform !== 'win32') {
+      const looseSyncDir = path.join(baseDir, 'loose-sync-sub');
+      fs.mkdirSync(looseSyncDir, { mode: 0o755 });
+      fs.chmodSync(looseSyncDir, 0o755);
+      safeMkdirSync(looseSyncDir, { baseDir, recursive: true });
+      assert.equal(fs.lstatSync(looseSyncDir).mode & 0o777, DIR_MODE);
+    }
   });
 
   test('Targeted branch coverage for live-scraper.js parsers, model ranking, cache, and hydration', async () => {

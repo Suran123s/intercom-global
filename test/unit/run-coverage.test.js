@@ -197,6 +197,7 @@ test('parseLcovReport and normalizeLcovFilePath parse per-file line and branch p
   ].join('\n');
 
   assert.equal(normalizeLcovFilePath('/repo/src/core/policy.js', '/repo'), 'src/core/policy.js');
+  assert.equal(normalizeLcovFilePath('file:///repo/src/core/policy.js', '/repo'), 'src/core/policy.js');
   const parsed = parseLcovReport(sampleLcov, '/repo');
   assert.equal(parsed.get('src/core/policy.js').linePct, 95);
   assert.equal(parsed.get('src/core/policy.js').branchPct, 88);
