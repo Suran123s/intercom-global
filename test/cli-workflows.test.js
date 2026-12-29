@@ -410,6 +410,160 @@ test('daemon covers status (online/offline), start (already running), stop (offl
   await daemonPromise;
 });
 
+test('daemon stop CLI handles port conflicts, recycled PIDs, surviving SIGTERM-trapping daemons, stale PIDs, and normal stop', async (t) => {
+  const cap = captureConsole(t);
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'cli-daemon-stop-hardening-');
+  const childProcess = require('child_process');
+  const binFile = path.join(__dirname, '..', 'bin', 'intercom.js');
+  const { startDaemon } = require('../src/core/daemon-manager');
+
+  const waitReady = (child) => new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for READY (got: ${out})`)), 2000);
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+      if (out.includes('READY')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`Child exited early (code=${code}, signal=${signal})`));
+    });
+  });
+
+  // 1. Port conflict: non-Intercom HTTP server in child process receives zero Authorization headers and CLI exits 1
+  const reqLogFile = path.join(root, 'cli-blocker-reqs.jsonl');
+  const blockerPort = await new Promise((resolve, reject) => {
+    const srvScript = `
+      const http = require('http');
+      const fs = require('fs');
+      const logFile = process.argv[1];
+      const server = http.createServer((req, res) => {
+        fs.appendFileSync(logFile, JSON.stringify({ url: req.url, authorization: req.headers.authorization || null }) + '\\n', 'utf8');
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('other app');
+      });
+      server.listen(0, '127.0.0.1', () => process.stdout.write('PORT:' + server.address().port + '\\n'));
+    `;
+    const srvChild = childProcess.spawn(process.execPath, ['-e', srvScript, reqLogFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    t.after(() => { try { process.kill(srvChild.pid, 'SIGKILL'); } catch {} });
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for blocker server (got: ${out})`)), 3000);
+    srvChild.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+      const m = /PORT:(\d+)/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    });
+  });
+  fs.writeFileSync(path.join(meshDir, 'daemon.token'), 'shared-default-secret', 'utf8');
+
+  cap.reset();
+  process.exitCode = 0;
+  await run(['daemon', 'stop', '--port', String(blockerPort)]);
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(cap.err(), /Port conflict/i);
+  const blockerReqs = fs.existsSync(reqLogFile)
+    ? fs.readFileSync(reqLogFile, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+    : [];
+  assert.ok(blockerReqs.length >= 1, 'Expected health probe to hit blocker server');
+  for (const r of blockerReqs) {
+    assert.strictEqual(r.authorization, null);
+    assert.notStrictEqual(r.url, '/api/intercom/shutdown');
+  }
+
+  // 2. Stale dead PID file: cleaned up, prints not running, exitCode 0
+  const stalePort = await getFreePort();
+  const stalePortPid = path.join(meshDir, `daemon.${stalePort}.pid`);
+  const defaultPid = path.join(meshDir, 'daemon.pid');
+  fs.writeFileSync(stalePortPid, JSON.stringify({ pid: 999999, port: stalePort }), 'utf8');
+  fs.writeFileSync(defaultPid, JSON.stringify({ pid: 999999, port: stalePort }), 'utf8');
+
+  cap.reset();
+  process.exitCode = 0;
+  await run(['daemon', 'stop', '--port', String(stalePort)]);
+  assert.strictEqual(process.exitCode, 0);
+  assert.match(cap.out(), /No running daemon found/);
+  assert.strictEqual(fs.existsSync(stalePortPid), false);
+  assert.strictEqual(fs.existsSync(defaultPid), false);
+
+  // 3. Recycled / non-Intercom live PID: CLI exits 1 and leaves process alive
+  const recycledPort = await getFreePort();
+  const dummy = childProcess.spawn(process.execPath, ['-e', "console.log('READY'); setInterval(() => {}, 1000);"], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true
+  });
+  t.after(() => { try { process.kill(dummy.pid, 'SIGKILL'); } catch {} });
+  await waitReady(dummy);
+  fs.writeFileSync(path.join(meshDir, `daemon.${recycledPort}.pid`), JSON.stringify({ pid: dummy.pid, port: recycledPort }), 'utf8');
+
+  cap.reset();
+  process.exitCode = 0;
+  await run(['daemon', 'stop', '--port', String(recycledPort)]);
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(cap.err(), /unverified process/i);
+  assert.doesNotThrow(() => process.kill(dummy.pid, 0));
+
+  // 4. Surviving SIGTERM-trapping wedged Intercom daemon: preserves PID files and exits 1
+  if (process.platform !== 'win32') {
+    const stuckPort = await getFreePort();
+    const preload = path.join(root, `cli-stuck-${stuckPort}.js`);
+    fs.writeFileSync(
+      preload,
+      `
+        const Module = require('module');
+        const origLoad = Module._load;
+        Module._load = function(request, parent, isMain) {
+          if (request === '../src/cli') return { run: () => {} };
+          return origLoad.apply(this, arguments);
+        };
+        process.on('SIGTERM', () => {});
+        console.log('READY');
+        setInterval(() => {}, 1000);
+      `,
+      'utf8'
+    );
+    const stuckChild = childProcess.spawn(process.execPath, ['-r', preload, binFile, '__daemon_run', `--port=${stuckPort}`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    t.after(() => { try { process.kill(stuckChild.pid, 'SIGKILL'); } catch {} });
+    await waitReady(stuckChild);
+
+    const stuckPortPid = path.join(meshDir, `daemon.${stuckPort}.pid`);
+    fs.writeFileSync(stuckPortPid, JSON.stringify({ pid: stuckChild.pid, port: stuckPort }), 'utf8');
+    fs.writeFileSync(defaultPid, JSON.stringify({ pid: stuckChild.pid, port: stuckPort }), 'utf8');
+
+    cap.reset();
+    process.exitCode = 0;
+    await run(['daemon', 'stop', '--port', String(stuckPort)]);
+    assert.strictEqual(process.exitCode, 1);
+    assert.match(cap.err(), /did not exit/i);
+    assert.strictEqual(fs.existsSync(stuckPortPid), true, 'port PID file must remain intact');
+    assert.strictEqual(fs.existsSync(defaultPid), true, 'default PID file must remain intact');
+    assert.doesNotThrow(() => process.kill(stuckChild.pid, 0));
+  }
+
+  // 5. Normal live daemon shutdown via CLI
+  const livePort = await getFreePort();
+  const started = startDaemon(livePort);
+  assert.strictEqual(started.status, 'started');
+  t.after(() => { try { process.kill(started.pid, 'SIGKILL'); } catch {} });
+
+  cap.reset();
+  process.exitCode = 0;
+  await run(['daemon', 'stop', '--port', String(livePort)]);
+  assert.strictEqual(process.exitCode, 0);
+  assert.match(cap.out(), /Daemon stopped successfully/);
+});
+
 test('register, interrupt, compact, peers (online & offline), and metrics (text & json)', async (t) => {
   const cap = captureConsole(t);
   const offlinePort = await getFreePort();

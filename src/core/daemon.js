@@ -19,7 +19,7 @@ const {
   FILE_MODE,
   SecurityError
 } = require('./mesh');
-const { normalizePort } = require('./daemon-log');
+const { normalizePort, isProcessZombie, isIntercomDaemonProcess } = require('./daemon-log');
 const { metrics, logStructuredError } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { handleRequest, parseJsonBody, sendError, sendJson } = require('../routes/router');
@@ -1086,7 +1086,7 @@ function requestHttpShutdown(port, timeoutMs = 1500) {
       port,
       path: '/api/intercom/shutdown',
       method: 'POST',
-      headers: getAuthHeaders(port),
+      headers: getAuthHeaders(port, getMeshDir(), { allowDefaultFallback: false }),
       timeout: timeoutMs
     }, (res) => {
       res.resume();
@@ -1100,6 +1100,7 @@ function requestHttpShutdown(port, timeoutMs = 1500) {
 
 function isPidAlive(pid) {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  if (isProcessZombie(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -1109,7 +1110,9 @@ function isPidAlive(pid) {
 }
 
 /**
- * Stops running daemon cleanly via HTTP shutdown before SIGTERM, respecting port argument
+ * Stops running daemon cleanly via HTTP shutdown before SIGTERM, respecting port argument.
+ * Verifies daemon health before sending bearer credentials and verifies process identity
+ * before sending SIGTERM, preserving PID files if an external process survives.
  */
 async function stopDaemon(port = getPort()) {
   const normalizedPort = normalizePort(port);
@@ -1123,32 +1126,105 @@ async function stopDaemon(port = getPort()) {
   const pidData = portData || matchingDefault;
   const targetPort = (pidData && pidData.port) || normalizedPort;
 
-  // 1. Attempt graceful HTTP shutdown first (critical on Windows where SIGTERM is hard TerminateProcess)
-  const gracefulSent = targetPort ? await requestHttpShutdown(targetPort, 1500) : false;
-  if (gracefulSent) {
+  const cleanupPidFiles = () => {
+    try { unlinkIgnoreEnoent(portPidFile, meshDir); } catch {}
+    if (matchingDefault) {
+      try { unlinkIgnoreEnoent(defaultPidFile, meshDir); } catch {}
+    }
+  };
+
+  // No PID file on disk: only issue HTTP shutdown if health probe confirms an online Intercom daemon
+  if (!pidData) {
+    const status = await getDaemonStatus(targetPort, { timeoutMs: 500 });
+    if (!status.running) {
+      return false;
+    }
+    const gracefulSent = await requestHttpShutdown(targetPort, 1500);
+    if (!gracefulSent) {
+      return false;
+    }
     const deadline = Date.now() + 1000;
     while (Date.now() < deadline) {
-      if (pidData && pidData.pid !== process.pid && !isPidAlive(pidData.pid)) break;
-      if (pidData && pidData.pid === process.pid && !fs.existsSync(portPidFile)) break;
-      await new Promise(r => setTimeout(r, 50));
+      const check = await getDaemonStatus(targetPort, { timeoutMs: 200 });
+      if (!check.running) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return true;
+  }
+
+  // Dead external PID: clean stale PID files and report not stopped (false)
+  if (pidData.pid !== process.pid && !isPidAlive(pidData.pid)) {
+    cleanupPidFiles();
+    return false;
+  }
+
+  // 1. Probe daemon health before sending bearer credentials or signaling
+  const status = await getDaemonStatus(targetPort, { timeoutMs: 500 });
+  if (status.conflict) {
+    return false;
+  }
+
+  const healthPid = status.running && status.details ? status.details.pid : null;
+  if (status.running && healthPid !== pidData.pid) {
+    return false;
+  }
+
+  const verifiedByHealth = Boolean(status.running && healthPid === pidData.pid);
+
+  // 2. Attempt graceful HTTP shutdown only when health probe verified this Intercom daemon
+  let gracefulSent = false;
+  if (verifiedByHealth) {
+    gracefulSent = await requestHttpShutdown(targetPort, 1500);
+    if (gracefulSent) {
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline) {
+        if (pidData.pid !== process.pid && !isPidAlive(pidData.pid)) break;
+        if (pidData.pid === process.pid && !fs.existsSync(portPidFile)) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
     }
   }
 
-  // 2. Fallback to SIGTERM if an external daemon process is still alive
-  let killed = false;
-  if (pidData && pidData.pid !== process.pid && isPidAlive(pidData.pid)) {
-    try {
-      process.kill(pidData.pid, 'SIGTERM');
-      killed = true;
-    } catch {}
+  // Preserve in-process HTTP shutdown test behavior without signaling process.pid
+  if (pidData.pid === process.pid) {
+    if (!gracefulSent) {
+      return false;
+    }
+    cleanupPidFiles();
+    return true;
   }
 
-  try { unlinkIgnoreEnoent(portPidFile, meshDir); } catch {}
-  if (matchingDefault) {
-    try { unlinkIgnoreEnoent(defaultPidFile, meshDir); } catch {}
+  // External daemon exited cleanly via HTTP shutdown
+  if (!isPidAlive(pidData.pid)) {
+    cleanupPidFiles();
+    return true;
   }
 
-  return Boolean(gracefulSent || killed || pidData);
+  // 3. Fallback to SIGTERM only after verifying ownership (health probe or OS process identity)
+  const verifiedOwnership = verifiedByHealth || isIntercomDaemonProcess(pidData.pid, targetPort);
+  if (!verifiedOwnership) {
+    return false;
+  }
+
+  try {
+    process.kill(pidData.pid, 'SIGTERM');
+  } catch (err) {
+    if (!err || err.code !== 'ESRCH') {
+      return false;
+    }
+  }
+
+  const killDeadline = Date.now() + 500;
+  while (Date.now() < killDeadline && isPidAlive(pidData.pid)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+
+  if (isPidAlive(pidData.pid)) {
+    return false;
+  }
+
+  cleanupPidFiles();
+  return true;
 }
 
 /**

@@ -79,15 +79,20 @@ function unlinkIfMatchesSync(filePath, expectedToken) {
 /**
  * Resolves the active bearer token for local clients.
  * Priority: INTERCOM_API_TOKEN env var -> port-specific token file -> default daemon.token file.
+ * When options.allowDefaultFallback is false and a specific port is provided, refuses to fall back
+ * to the shared default daemon.token file.
  */
-function loadAuthToken(port = null, meshDir = getMeshDir()) {
+function loadAuthToken(port = null, meshDir = getMeshDir(), options = {}) {
+  const allowDefaultFallback = !options || options.allowDefaultFallback !== false;
   const envToken = process.env.INTERCOM_API_TOKEN && process.env.INTERCOM_API_TOKEN.trim();
   if (envToken) {
     return envToken;
   }
-  if (port !== null && port !== undefined && Number.isInteger(Number(port)) && Number(port) > 0) {
+  const hasSpecificPort = port !== null && port !== undefined && Number.isInteger(Number(port)) && Number(port) > 0;
+  if (hasSpecificPort) {
     const portToken = readTokenFileSync(getPortTokenPath(Number(port), meshDir));
     if (portToken) return portToken;
+    if (!allowDefaultFallback) return null;
   }
   return readTokenFileSync(getDefaultTokenPath(meshDir));
 }
@@ -107,8 +112,8 @@ function loadAgentAuthToken(port = null, meshDir = getMeshDir()) {
 /**
  * Returns Authorization header object if a local bearer token is available.
  */
-function getAuthHeaders(port = null, meshDir = getMeshDir()) {
-  const token = loadAuthToken(port, meshDir);
+function getAuthHeaders(port = null, meshDir = getMeshDir(), options = {}) {
+  const token = loadAuthToken(port, meshDir, options);
   if (!token) return {};
   return { Authorization: `Bearer ${token}` };
 }

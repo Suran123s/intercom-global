@@ -2,6 +2,7 @@
 // Shared port validation and bounded, symlink-safe daemon log sink helpers
 const fs = require('fs');
 const path = require('path');
+const childProcess = require('child_process');
 const { getMeshDir } = require('../config');
 const {
   DIR_MODE,
@@ -507,6 +508,246 @@ function isProcessZombie(pid) {
   }
 }
 
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require',
+  '--import',
+  '--loader', '--experimental-loader',
+  '-C', '--conditions',
+  '--env-file', '--env-file-if-exists',
+  '--title',
+  '--input-type',
+  '--redirect-warnings',
+  '--diagnostic-dir',
+  '--heapsnapshot-signal',
+  '--inspect', '--inspect-brk', '--inspect-port',
+  '--max-old-space-size', '--max-semi-space-size',
+  '--openssl-config', '--icu-data-dir'
+]);
+
+const NODE_EVAL_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
+/**
+ * Splits a command-line string into argv tokens, honoring single/double quotes.
+ * @param {string|string[]} cmdline
+ * @returns {string[]}
+ */
+function tokenizeCommandLine(cmdline) {
+  if (Array.isArray(cmdline)) {
+    return cmdline.map((t) => String(t)).filter((t) => t.length > 0);
+  }
+  if (typeof cmdline !== 'string' || !cmdline.trim()) {
+    return [];
+  }
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < cmdline.length; i++) {
+    const ch = cmdline[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < cmdline.length && (cmdline[i + 1] === '"' || cmdline[i + 1] === '\\')) {
+        current += cmdline[++i];
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/**
+ * Reads the OS command line for a PID synchronously, failing closed (returning null)
+ * whenever the process cannot be inspected or does not exist.
+ * @param {number} pid
+ * @returns {string[]|string|null}
+ */
+function readProcessCommandLineSync(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      if (!raw) return null;
+      const tokens = raw.split('\0').filter((t) => t.length > 0);
+      return tokens.length > 0 ? tokens : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === 'win32') {
+    try {
+      const psScript = `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`;
+      const out = childProcess.execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          encoding: 'utf8',
+          timeout: 1000,
+          maxBuffer: 64 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true
+        }
+      );
+      const trimmed = (out || '').trim();
+      return trimmed || null;
+    } catch {
+      return null;
+    }
+  }
+  // macOS and other POSIX platforms
+  try {
+    const out = childProcess.execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+      encoding: 'utf8',
+      timeout: 500,
+      maxBuffer: 64 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const trimmed = (out || '').trim();
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies whether a process command line corresponds to an Intercom daemon process
+ * (optionally matching a specific target TCP port). Fails closed on ambiguous inputs.
+ * @param {string|string[]|null} cmdlineOrArgs
+ * @param {number|string|null} [expectedPort]
+ * @returns {boolean}
+ */
+function matchesIntercomDaemonCommandLine(cmdlineOrArgs, expectedPort = null) {
+  const tokens = tokenizeCommandLine(cmdlineOrArgs);
+  if (tokens.length < 2) {
+    return false;
+  }
+
+  let targetPort = null;
+  if (expectedPort !== null && expectedPort !== undefined) {
+    try {
+      targetPort = normalizePort(expectedPort);
+    } catch {
+      return false;
+    }
+  }
+
+  const exeName = path.win32.basename(tokens[0]).toLowerCase().replace(/\.exe$/, '');
+  const isNodeExe = exeName === 'node' || exeName === 'nodejs' || exeName === 'iojs';
+  const isIntercomExe = exeName === 'intercom' || exeName === 'intercom.cmd' || exeName === 'intercom.ps1';
+  if (!isNodeExe && !isIntercomExe) {
+    return false;
+  }
+
+  let appArgs;
+  if (isNodeExe) {
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (!tok.startsWith('-')) {
+        break;
+      }
+      const eqPos = tok.indexOf('=');
+      const flagName = eqPos === -1 ? tok : tok.slice(0, eqPos);
+      if (NODE_EVAL_FLAGS.has(flagName)) {
+        return false;
+      }
+      if (eqPos === -1 && NODE_VALUE_FLAGS.has(flagName)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+    }
+    if (idx >= tokens.length) {
+      return false;
+    }
+    const scriptToken = tokens[idx];
+    const isIntercomScript =
+      /(^|[\\/])(bin[\\/])?intercom(\.js)?$/i.test(scriptToken) ||
+      /(^|[\\/])src[\\/]cli\.js$/i.test(scriptToken);
+    if (!isIntercomScript) {
+      return false;
+    }
+    appArgs = tokens.slice(idx + 1);
+  } else {
+    appArgs = tokens.slice(1);
+  }
+
+  if (appArgs.length === 0) {
+    return false;
+  }
+
+  const isDaemonRunInternal = appArgs[0] === '__daemon_run';
+  const isDaemonRunForeground = appArgs[0] === 'daemon' && appArgs[1] === 'run';
+  const isServerAlias = appArgs[0] === 'server';
+  if (!isDaemonRunInternal && !isDaemonRunForeground && !isServerAlias) {
+    return false;
+  }
+
+  // Extract explicit --port / -p argument if present
+  let cmdPort = null;
+  for (let i = 0; i < appArgs.length; i++) {
+    const arg = appArgs[i];
+    if (arg.startsWith('--port=')) {
+      try { cmdPort = normalizePort(arg.slice('--port='.length)); } catch { return false; }
+    } else if (arg.startsWith('-p=')) {
+      try { cmdPort = normalizePort(arg.slice('-p='.length)); } catch { return false; }
+    } else if ((arg === '--port' || arg === '-p') && i + 1 < appArgs.length) {
+      try { cmdPort = normalizePort(appArgs[++i]); } catch { return false; }
+    }
+  }
+
+  if (targetPort !== null) {
+    if (cmdPort !== null) {
+      return cmdPort === targetPort;
+    }
+    if (isDaemonRunInternal) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Cross-platform OS process identity check confirming that `pid` is a live Intercom
+ * daemon process (and matches `port` when specified). Fails closed when identity
+ * cannot be confirmed.
+ * @param {number} pid
+ * @param {number|string|null} [port]
+ * @returns {boolean}
+ */
+function isIntercomDaemonProcess(pid, port = null) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (isProcessZombie(pid)) {
+    return false;
+  }
+  const cmdline = readProcessCommandLineSync(pid);
+  if (!cmdline) {
+    return false;
+  }
+  return matchesIntercomDaemonCommandLine(cmdline, port);
+}
+
 module.exports = {
   DEFAULT_DAEMON_LOG_MAX_BYTES,
   DEFAULT_DAEMON_LOG_TAIL_BYTES,
@@ -521,5 +762,8 @@ module.exports = {
   openDaemonLogFdSync,
   closeFdSafe,
   readDaemonLogTailSync,
-  isProcessZombie
+  isProcessZombie,
+  readProcessCommandLineSync,
+  matchesIntercomDaemonCommandLine,
+  isIntercomDaemonProcess
 };
