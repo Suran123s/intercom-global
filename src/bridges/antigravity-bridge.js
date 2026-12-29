@@ -423,12 +423,22 @@ function fingerprintsMatch(a, b) {
   );
 }
 
+function clonePlainEnvelope(envelope) {
+  if (!envelope || typeof envelope !== 'object') return envelope;
+  return typeof structuredClone === 'function'
+    ? structuredClone(envelope)
+    : JSON.parse(JSON.stringify(envelope));
+}
+
 function getCachedEnvelope(filePath, fingerprint) {
   const cached = agFileCache.get(filePath);
   if (cached && fingerprintsMatch(cached.fingerprint, fingerprint)) {
     agFileCache.delete(filePath);
     agFileCache.set(filePath, cached);
-    return cached;
+    return {
+      fingerprint: cached.fingerprint,
+      message: clonePlainEnvelope(cached.message)
+    };
   }
   return null;
 }
@@ -440,7 +450,10 @@ function setCachedEnvelope(filePath, fingerprint, message) {
     const oldest = agFileCache.keys().next().value;
     if (oldest !== undefined) agFileCache.delete(oldest);
   }
-  agFileCache.set(filePath, { fingerprint, message });
+  agFileCache.set(filePath, {
+    fingerprint,
+    message: clonePlainEnvelope(message)
+  });
 }
 
 function invalidateCachedEnvelope(dir, filePath) {

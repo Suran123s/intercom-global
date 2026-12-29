@@ -1123,10 +1123,23 @@ test('readAntigravityInboxSync detects in-place envelope edits without directory
   const firstRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
   assert.deepStrictEqual(firstRead.map((m) => m.id), ['msg-cache-stale']);
 
-  // Second read with unchanged file must return same object reference from agFileCache (no re-parse)
-  const secondRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  // Second read with unchanged file must reuse agFileCache (zero disk opens) and return an isolated clone
+  let syncOpenCount = 0;
+  const origOpenSync = fs.openSync;
+  fs.openSync = function wrappedOpenSync(targetPath, ...args) {
+    if (String(targetPath) === filePath) syncOpenCount++;
+    return origOpenSync.call(this, targetPath, ...args);
+  };
+  let secondRead;
+  try {
+    secondRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  } finally {
+    fs.openSync = origOpenSync;
+  }
+  assert.strictEqual(syncOpenCount, 0, 'unchanged file should be served from agFileCache without re-opening');
   assert.strictEqual(secondRead.length, 1);
-  assert.strictEqual(secondRead[0], firstRead[0], 'unchanged file should reuse cached parsed envelope');
+  assert.deepStrictEqual(secondRead[0], firstRead[0], 'unchanged file should return equal envelope contents');
+  assert.notStrictEqual(secondRead[0], firstRead[0], 'cached envelope must be cloned to isolate caller mutations');
 
   // Modify file in place without creating/removing files in directory (directory mtimeMs unchanged)
   const dirStatBefore = fs.lstatSync(globalDir);
@@ -1440,6 +1453,104 @@ test('syncDualMailboxes enables lock renewal, aborts immediately on leaseLost, a
   );
   const wsFilesAfterAbort = fs.readdirSync(workspaceDir).filter((f) => f.endsWith('.json'));
   assert.strictEqual(wsFilesAfterAbort.length, 1, 'Remaining files must not be mutated after leaseLost');
+});
+
+test('agFileCache isolates caller mutations from subsequent readAntigravityInboxSync, syncDualMailboxesSync, and syncDualMailboxes calls', async (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-cache-clone-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const prevCwd = process.cwd();
+  process.chdir(workspaceRoot);
+  t.after(() => process.chdir(prevCwd));
+
+  const [globalDir, workspaceDir] = getDualMailboxDirs({ meshDir, workspaceRoot });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  // 1. Sync path: populate globalDir only, read twice, mutate both cache-miss and cache-hit results
+  const syncFileName = `${Date.now()}_cache-iso-sync.json`;
+  const syncOriginal = {
+    id: 'cache-iso-sync',
+    epochMs: Date.now(),
+    status: 'PENDING',
+    payload: { message: 'original-sync-msg', nested: { count: 1, tags: ['a'] } },
+    metadata: { source: 'global' }
+  };
+  fs.writeFileSync(path.join(globalDir, syncFileName), JSON.stringify(syncOriginal, null, 2), 'utf8');
+
+  const firstRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.strictEqual(firstRead.length, 1);
+  assert.strictEqual(firstRead[0].id, 'cache-iso-sync');
+
+  // Returned objects must remain mutable, and mutating them must not poison agFileCache
+  firstRead[0].status = 'COMPLETED';
+  firstRead[0].read = true;
+  firstRead[0].payload.message = 'poisoned-on-miss';
+  firstRead[0].payload.nested.count = 999;
+  firstRead[0].payload.nested.tags.push('poison');
+  firstRead[0].metadata.read = true;
+
+  const secondRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.strictEqual(secondRead.length, 1, 'Mutation on cache-miss read must not hide message on next read');
+  assert.strictEqual(secondRead[0].status, 'PENDING');
+  assert.strictEqual(secondRead[0].read, undefined);
+  assert.strictEqual(secondRead[0].payload.message, 'original-sync-msg');
+  assert.strictEqual(secondRead[0].payload.nested.count, 1);
+  assert.deepStrictEqual(secondRead[0].payload.nested.tags, ['a']);
+  assert.strictEqual(secondRead[0].metadata.read, undefined);
+
+  // Mutate the cache-hit object as well
+  secondRead[0].status = 'ACKNOWLEDGED';
+  secondRead[0].read = true;
+  secondRead[0].payload.message = 'poisoned-on-hit';
+  secondRead[0].payload.nested.count = 777;
+
+  const thirdRead = readAntigravityInboxSync({ meshDir, workspaceRoot });
+  assert.strictEqual(thirdRead.length, 1, 'Mutation on cache-hit read must not hide message on subsequent read');
+  assert.strictEqual(thirdRead[0].status, 'PENDING');
+  assert.strictEqual(thirdRead[0].payload.message, 'original-sync-msg');
+  assert.strictEqual(thirdRead[0].payload.nested.count, 1);
+
+  // syncDualMailboxesSync must still see PENDING/unread in agFileCache and replicate to workspaceDir
+  const syncReport = syncDualMailboxesSync({ meshDir, workspaceRoot });
+  assert.strictEqual(syncReport.copiedToWorkspace, 1, 'syncDualMailboxesSync must replicate unpoisoned envelope');
+  const replicatedWorkspace = JSON.parse(fs.readFileSync(path.join(workspaceDir, syncFileName), 'utf8'));
+  assert.strictEqual(replicatedWorkspace.status, 'PENDING');
+  assert.strictEqual(replicatedWorkspace.payload.message, 'original-sync-msg');
+
+  // 2. Async path: populate workspaceDir only, read and mutate, then verify syncDualMailboxes replicates to globalDir
+  const asyncFileName = `${Date.now() + 10}_cache-iso-async.json`;
+  const asyncOriginal = {
+    id: 'cache-iso-async',
+    epochMs: Date.now() + 10,
+    status: 'PENDING',
+    payload: { message: 'original-async-msg', nested: { ok: true } },
+    metadata: { source: 'workspace' }
+  };
+  fs.writeFileSync(path.join(workspaceDir, asyncFileName), JSON.stringify(asyncOriginal, null, 2), 'utf8');
+
+  const asyncRead1 = readAntigravityInboxSync({ meshDir, workspaceRoot }).find(m => m.id === 'cache-iso-async');
+  assert.ok(asyncRead1);
+  asyncRead1.status = 'COMPLETED';
+  asyncRead1.read = true;
+  asyncRead1.payload.message = 'poisoned-async-miss';
+  asyncRead1.payload.nested.ok = false;
+
+  const asyncRead2 = readAntigravityInboxSync({ meshDir, workspaceRoot }).find(m => m.id === 'cache-iso-async');
+  assert.ok(asyncRead2);
+  assert.strictEqual(asyncRead2.status, 'PENDING');
+  assert.strictEqual(asyncRead2.payload.message, 'original-async-msg');
+  assert.strictEqual(asyncRead2.payload.nested.ok, true);
+  asyncRead2.status = 'ACKNOWLEDGED';
+  asyncRead2.payload.message = 'poisoned-async-hit';
+
+  const asyncReport = await syncDualMailboxes({ meshDir, workspaceRoot });
+  assert.strictEqual(asyncReport.copiedToGlobal, 1, 'syncDualMailboxes must replicate unpoisoned envelope');
+  const replicatedGlobal = JSON.parse(fs.readFileSync(path.join(globalDir, asyncFileName), 'utf8'));
+  assert.strictEqual(replicatedGlobal.status, 'PENDING');
+  assert.strictEqual(replicatedGlobal.payload.message, 'original-async-msg');
+  assert.strictEqual(replicatedGlobal.payload.nested.ok, true);
 });
 
 

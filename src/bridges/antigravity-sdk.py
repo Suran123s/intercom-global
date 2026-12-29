@@ -714,10 +714,11 @@ except ImportError:
     sdk_available = False
 
 
-def _read_ack_tombstones(mesh_dir: Path, clean_agent: str, ttl_ms: int = DEFAULT_TOMBSTONE_TTL_MS) -> set:
-    """Read non-expired acknowledgement tombstone IDs from <mesh_dir>/tombstones/<clean_agent>.json."""
+def _read_ack_tombstones(mesh_dir: Path, agent_name: str, ttl_ms: int = DEFAULT_TOMBSTONE_TTL_MS) -> set:
+    """Read non-expired acknowledgement tombstone IDs from <mesh_dir>/tombstones/<agent_name>.json."""
     tombstones = set()
-    tombstone_file = mesh_dir / "tombstones" / f"{clean_agent}.json"
+    validated_agent = validate_agent_name(agent_name)
+    tombstone_file = mesh_dir / "tombstones" / f"{validated_agent}.json"
     if not _is_contained_path(tombstone_file, mesh_dir):
         return tombstones
     if not tombstone_file.exists() or tombstone_file.is_symlink():
@@ -847,24 +848,24 @@ def check_inbox(
     now_ms = time.time() * 1000.0
     mesh_dir = get_mesh_dir()
     validated_agent = validate_agent_name(agent_name)
-    clean_agent = validated_agent.lower()
+    legacy_agent = validated_agent.lower()
 
     # Load active (non-expired) acknowledgement tombstones
-    tombstones = _read_ack_tombstones(mesh_dir, clean_agent)
+    tombstones = _read_ack_tombstones(mesh_dir, validated_agent)
 
     # 1. Discrete Inboxes (Configured/Global Mesh & Local Workspace)
     cwd = Path.cwd()
     candidate_inboxes = [
-        (mesh_dir / "inbox" / clean_agent, mesh_dir),
-        (cwd / ".agents" / "mesh" / "inbox" / clean_agent, cwd),
+        (mesh_dir / "inbox" / validated_agent, mesh_dir),
+        (cwd / ".agents" / "mesh" / "inbox" / validated_agent, cwd),
     ]
     if not os.environ.get("INTERCOM_MESH_DIR", "").strip():
         home_dir = os.environ.get("USERPROFILE") or os.environ.get("HOME")
         if home_dir:
             home_mesh_dir = Path(home_dir) / ".intercom-global" / "mesh"
-            candidate_inboxes.append((home_mesh_dir / "inbox" / clean_agent, home_mesh_dir))
+            candidate_inboxes.append((home_mesh_dir / "inbox" / validated_agent, home_mesh_dir))
             if home_mesh_dir.resolve() != mesh_dir.resolve():
-                tombstones |= _read_ack_tombstones(home_mesh_dir, clean_agent)
+                tombstones |= _read_ack_tombstones(home_mesh_dir, validated_agent)
 
     # Deduplicate resolved paths while preserving order and enforcing containment
     unique_inboxes = []
@@ -946,11 +947,11 @@ def check_inbox(
     seen_ids = suppressed_ids | unread_ids
 
     # 2. Legacy Monolithic Fallback (mesh/<agent_name>.json)
-    legacy_file = mesh_dir / f"{clean_agent}.json"
+    legacy_file = mesh_dir / f"{legacy_agent}.json"
     if legacy_file.exists() and _is_contained_path(legacy_file, mesh_dir):
         try:
             with with_lock(
-                get_legacy_inbox_lock_key(clean_agent),
+                get_legacy_inbox_lock_key(legacy_agent),
                 ttl_ms=lock_ttl_ms,
                 timeout_ms=lock_timeout_ms,
                 mesh_dir=mesh_dir,

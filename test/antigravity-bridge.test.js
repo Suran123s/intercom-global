@@ -10,7 +10,13 @@ const {
   routeMessageToAntigravity,
   readAntigravityInboxSync
 } = require('../src/bridges/antigravity-bridge');
-const { withLock, ensureMeshDirs } = require('../src/core/mesh');
+const {
+  withLock,
+  ensureMeshDirs,
+  writeMessageSync,
+  recordAckTombstonesSync,
+  getInboxFile
+} = require('../src/core/mesh');
 const { SecurityError } = require('../src/core/safe-fs');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
@@ -557,4 +563,126 @@ print("RUNTIME_REJECTED_OK")
   // 3. Node ensureMeshDirs rejects symlink and dangling symlink with SecurityError
   assert.throws(() => ensureMeshDirs(symlinkMesh), SecurityError);
   assert.throws(() => ensureMeshDirs(danglingMesh), SecurityError);
+});
+
+test('antigravity-sdk.py: preserves exact mixed-case agent names for discrete inboxes and tombstones while keeping lowercase legacy fallback', (t) => {
+  const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-ag-py-mixed-case-');
+  const workspaceRoot = path.join(root, 'workspace');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const agentName = 'AgentAlpha';
+  const msgGlobalKeep = writeMessageSync(
+    agentName,
+    { sender: 'node-orch', payload: { message: 'Keep global' } },
+    { meshDir }
+  );
+  const msgGlobalTomb = writeMessageSync(
+    agentName,
+    { sender: 'node-orch', payload: { message: 'Tombstoned global' } },
+    { meshDir }
+  );
+
+  // Verify Node wrote using exact validated casing
+  assert.ok(
+    msgGlobalKeep.path.includes(path.join('inbox', agentName)),
+    `Expected exact-case discrete inbox path, got ${msgGlobalKeep.path}`
+  );
+
+  // Write a workspace discrete message using exact validated casing
+  const wsInbox = path.join(workspaceRoot, '.agents', 'mesh', 'inbox', agentName);
+  fs.mkdirSync(wsInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(wsInbox, '1700000000003_mixed-ws-keep.json'),
+    JSON.stringify({
+      id: 'mixed-ws-keep',
+      sender: 'ws-orch',
+      payload: { message: 'Keep workspace' }
+    }),
+    'utf8'
+  );
+
+  // Record tombstone via Node (writes tombstones/AgentAlpha.json)
+  recordAckTombstonesSync(agentName, [msgGlobalTomb.messageId], { meshDir });
+  assert.strictEqual(
+    fs.existsSync(path.join(meshDir, 'tombstones', `${agentName}.json`)),
+    true,
+    'Node should write exact-case tombstone file'
+  );
+
+  // Write legacy monolithic file via Node getInboxFile (lowercase agentalpha.json)
+  const legacyPath = getInboxFile(agentName, meshDir);
+  assert.strictEqual(path.basename(legacyPath), 'agentalpha.json');
+  fs.writeFileSync(
+    legacyPath,
+    JSON.stringify(
+      [
+        {
+          id: 'mixed-legacy-keep',
+          from: 'legacy-sender',
+          message: 'Legacy lowercase fallback message',
+          read: false
+        }
+      ],
+      null,
+      2
+    ),
+    'utf8'
+  );
+
+  const pyScript = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ag_sdk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+msgs = mod.check_inbox(sys.argv[2])
+print(json.dumps([m.get("id") for m in msgs]))
+`;
+
+  const out = execFileSync('python3', ['-B', '-c', pyScript, PY_SDK_PATH, agentName], {
+    cwd: workspaceRoot,
+    env: { ...process.env, INTERCOM_MESH_DIR: meshDir },
+    encoding: 'utf8'
+  });
+  const ids = JSON.parse(out.trim());
+  assert.ok(ids.includes(msgGlobalKeep.messageId), `Expected ${msgGlobalKeep.messageId} in ${JSON.stringify(ids)}`);
+  assert.ok(ids.includes('mixed-ws-keep'), `Expected mixed-ws-keep in ${JSON.stringify(ids)}`);
+  assert.ok(ids.includes('mixed-legacy-keep'), `Expected mixed-legacy-keep in ${JSON.stringify(ids)}`);
+  assert.strictEqual(
+    ids.includes(msgGlobalTomb.messageId),
+    false,
+    `Expected tombstoned message to be suppressed, got ${JSON.stringify(ids)}`
+  );
+
+  // Legacy monolithic file should be marked read after Python check_inbox
+  const legacyAfter = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+  assert.strictEqual(legacyAfter[0].read, true);
+
+  // Verify home mesh fallback (when INTERCOM_MESH_DIR is unset) also preserves exact casing
+  const fakeHome = path.join(root, 'fake-home');
+  const homeMeshDir = path.join(fakeHome, '.intercom-global', 'mesh');
+  ensureMeshDirs(homeMeshDir);
+  const homeKeep = writeMessageSync(
+    agentName,
+    { sender: 'home-orch', payload: { message: 'Home keep' } },
+    { meshDir: homeMeshDir }
+  );
+  const homeTomb = writeMessageSync(
+    agentName,
+    { sender: 'home-orch', payload: { message: 'Home tomb' } },
+    { meshDir: homeMeshDir }
+  );
+  recordAckTombstonesSync(agentName, [homeTomb.messageId], { meshDir: homeMeshDir });
+
+  const envWithoutMeshDir = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+  delete envWithoutMeshDir.INTERCOM_MESH_DIR;
+  const emptyCwd = path.join(root, 'empty-cwd');
+  fs.mkdirSync(emptyCwd, { recursive: true });
+
+  const homeOut = execFileSync('python3', ['-B', '-c', pyScript, PY_SDK_PATH, agentName], {
+    cwd: emptyCwd,
+    env: envWithoutMeshDir,
+    encoding: 'utf8'
+  });
+  const homeIds = JSON.parse(homeOut.trim());
+  assert.deepStrictEqual(homeIds, [homeKeep.messageId]);
 });
