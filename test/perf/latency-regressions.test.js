@@ -32,7 +32,7 @@ const {
   acquireLock,
   releaseLock
 } = require('../../src/core/mesh');
-const { enqueueDlq } = require('../../src/core/dlq');
+const { enqueueDlq, getDlqAsync, clearDlqAsync, getDlqDir } = require('../../src/core/dlq');
 const { getA2ATasksDir, clearA2ATaskCache } = require('../../src/bridges/a2a');
 const { FastQueue } = require('../../src/core/fast-queue');
 const { createIsolatedMeshEnv, withIsolatedMeshEnv } = require('../helpers/isolated-env');
@@ -731,6 +731,51 @@ describe('Isolated Performance Regression Suite', () => {
     assert.ok(
       outcome.durationMs < 5.0,
       `Cold-start first in-memory dispatch took ${outcome.durationMs.toFixed(3)}ms, expected < 5.0ms`
+    );
+  });
+
+  test('6. Batched DLQ scan and clear: 600-file getDlqAsync stays <200ms and clearDlqAsync stays <400ms', async (t) => {
+    withIsolatedMeshEnv(t, 'intercom-perf-dlq-600-');
+    const dlqDir = getDlqDir();
+    fs.mkdirSync(dlqDir, { recursive: true, mode: 0o700 });
+
+    const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    for (let i = 0; i < 600; i++) {
+      const id = `perf_dlq_${String(i).padStart(4, '0')}`;
+      fs.writeFileSync(
+        path.join(dlqDir, `${id}.json`),
+        JSON.stringify({
+          id,
+          to: `worker_${i % 4}`,
+          from: 'coordinator',
+          message: `DLQ payload #${i}`,
+          enqueuedAt: new Date(baseMs + (599 - i) * 1000).toISOString()
+        }),
+        'utf8'
+      );
+    }
+
+    const scanStart = performance.now();
+    const scanned = await getDlqAsync();
+    const scanMs = performance.now() - scanStart;
+
+    assert.equal(scanned.length, 600);
+    assert.equal(scanned[0].id, 'perf_dlq_0599');
+    assert.equal(scanned[599].id, 'perf_dlq_0000');
+    assert.ok(
+      scanMs < 200,
+      `Expected 600-file getDlqAsync < 200ms, got ${scanMs.toFixed(2)}ms`
+    );
+
+    const clearStart = performance.now();
+    await clearDlqAsync();
+    const clearMs = performance.now() - clearStart;
+
+    const remaining = fs.readdirSync(dlqDir).filter((f) => f.endsWith('.json') || f.startsWith('.tmp'));
+    assert.equal(remaining.length, 0);
+    assert.ok(
+      clearMs < 400,
+      `Expected 600-file clearDlqAsync < 400ms, got ${clearMs.toFixed(2)}ms`
     );
   });
 });
