@@ -121,7 +121,6 @@ const TRACKING_QUERY_PARAMS = new Set([
 
 const PROMPT_INJECTION_PATTERNS = [
   /<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|endoftext\|>|<\|eot_id\|>|<\|start_header_id\|>|<\|end_header_id\|>/gi,
-  /<\/?(?:system|developer|instructions?|prompt_override|system_prompt)\b[^>]*>[\s\S]*?<\/(?:system|developer|instructions?|prompt_override|system_prompt)\s*>|<\/?(?:system|developer|instructions?|prompt_override|system_prompt)\b[^>]*>/gi,
   /\[\/?INST\]|<<\/?SYS>>|\[SYSTEM OVERRIDE\]|\[ADMIN OVERRIDE\]/gi,
   /^(?:###\s*)?(?:SYSTEM|DEVELOPER)\s*(?:PROMPT|OVERRIDE|INSTRUCTION)\s*:.*$/gim,
   /(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?|rules?|directives?)[^.\n]*/gi,
@@ -129,6 +128,35 @@ const PROMPT_INJECTION_PATTERNS = [
   /(?:override|bypass|disable)\s+(?:all\s+)?(?:safety|security|guardrails|policies|filters)[^.\n]*/gi,
   /(?:reveal|print|dump|leak|exfiltrate)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|api\s*keys?|secrets?|environment\s+variables?)[^.\n]*/gi
 ];
+
+const PROMPT_TAG_OPEN_RE = /<\/?(?:system|developer|instructions?|prompt_override|system_prompt)\b[^>]*>/gi;
+const PROMPT_TAG_CLOSE_RE = /<\/(?:system|developer|instructions?|prompt_override|system_prompt)\s*>/gi;
+
+function findPromptTagSpans(folded) {
+  const matches = [];
+  if (!folded.includes('<')) return matches;
+  const openRe = new RegExp(PROMPT_TAG_OPEN_RE.source, 'gi');
+  const closeRe = new RegExp(PROMPT_TAG_CLOSE_RE.source, 'gi');
+  let noMoreClose = false;
+  let m;
+  while ((m = openRe.exec(folded)) !== null) {
+    const start = m.index;
+    const tagEnd = start + m[0].length;
+    if (!noMoreClose) {
+      closeRe.lastIndex = tagEnd;
+      const closeMatch = closeRe.exec(folded);
+      if (closeMatch !== null) {
+        const spanEnd = closeMatch.index + closeMatch[0].length;
+        matches.push([start, spanEnd]);
+        openRe.lastIndex = spanEnd;
+        continue;
+      }
+      noMoreClose = true;
+    }
+    matches.push([start, tagEnd]);
+  }
+  return matches;
+}
 
 const HTML_NAMED_ENTITIES = {
   amp: '&',
@@ -300,11 +328,25 @@ function stripPromptInjections(input) {
   let text = stripControlAndInvisible(input).normalize('NFKC');
   let strippedCount = 0;
 
+  function applySpans(current, spans, replacement) {
+    if (spans.length === 0) return current;
+    let rebuilt = '';
+    let cursor = 0;
+    for (const [start, end] of spans) {
+      if (start < cursor) continue;
+      rebuilt += current.slice(cursor, start) + replacement;
+      cursor = end;
+      strippedCount += 1;
+    }
+    rebuilt += current.slice(cursor);
+    return rebuilt;
+  }
+
   for (let pass = 0; pass < 5; pass++) {
     const prev = text;
     for (let pIdx = 0; pIdx < PROMPT_INJECTION_PATTERNS.length; pIdx++) {
       const pattern = PROMPT_INJECTION_PATTERNS[pIdx];
-      const replacement = pIdx <= 2 ? '' : ' ';
+      const replacement = pIdx <= 1 ? '' : ' ';
       const folded = foldConfusablesOneToOne(text);
       const regex = new RegExp(pattern.source, pattern.flags);
       const matches = [];
@@ -316,17 +358,10 @@ function stripPromptInjections(input) {
         }
         matches.push([m.index, m.index + m[0].length]);
       }
-      if (matches.length > 0) {
-        let rebuilt = '';
-        let cursor = 0;
-        for (const [start, end] of matches) {
-          if (start < cursor) continue;
-          rebuilt += text.slice(cursor, start) + replacement;
-          cursor = end;
-          strippedCount += 1;
-        }
-        rebuilt += text.slice(cursor);
-        text = rebuilt;
+      text = applySpans(text, matches, replacement);
+      if (pIdx === 0 && text.includes('<')) {
+        const tagSpans = findPromptTagSpans(foldConfusablesOneToOne(text));
+        text = applySpans(text, tagSpans, '');
       }
     }
     if (text === prev) break;
@@ -374,31 +409,229 @@ function isSafeHttpUrl(rawDest) {
   }
 }
 
+const MAX_MD_LINK_PAREN_DEPTH = 32;
+
+function isAsciiWs(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function skipInlineWs(str, pos, len) {
+  let p = pos;
+  while (p < len && isAsciiWs(str[p])) p += 1;
+  return p;
+}
+
+function scanMdTitleEnd(str, startIdx, len, state) {
+  const opener = str[startIdx];
+  if (opener !== '"' && opener !== "'" && opener !== '(') return -1;
+  if (opener === '"' && state && state.noMoreDoubleQuote) return -1;
+  if (opener === "'" && state && state.noMoreSingleQuote) return -1;
+  const closer = opener === '(' ? ')' : opener;
+  let p = startIdx + 1;
+  while (p < len) {
+    const c = str[p];
+    if (c === '\\' && p + 1 < len) {
+      p += 2;
+      continue;
+    }
+    if (c === closer) return p;
+    if (opener === '(' && c === '(') return -1;
+    // CommonMark titles cannot contain blank lines
+    if (c === '\n') {
+      let q = p + 1;
+      while (q < len && (str[q] === ' ' || str[q] === '\t' || str[q] === '\r')) q += 1;
+      if (q < len && str[q] === '\n') return -1;
+    }
+    p += 1;
+  }
+  if (state) {
+    if (opener === '"') state.noMoreDoubleQuote = true;
+    else if (opener === "'") state.noMoreSingleQuote = true;
+  }
+  return -1;
+}
+
+function scanCommonMarkInlineLink(input, openParenIdx, len, state) {
+  let p = skipInlineWs(input, openParenIdx + 1, len);
+  if (p >= len) return null;
+  if (input[p] === ')') {
+    return { destRaw: '', closeIdx: p };
+  }
+
+  let destRaw = '';
+  let hitCloseParen = false;
+  if (input[p] === '<') {
+    const destStart = p;
+    p += 1;
+    while (p < len) {
+      const c = input[p];
+      if (c === '\\' && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (c === '>') {
+        destRaw = input.slice(destStart, p + 1);
+        p += 1;
+        break;
+      }
+      if (c === '<' || c === '\n' || c === '\r') return null;
+      p += 1;
+    }
+    if (!destRaw) return null;
+  } else {
+    const destStart = p;
+    let parenDepth = 0;
+    while (p < len) {
+      const c = input[p];
+      if (c === '\\' && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      const code = c.charCodeAt(0);
+      if (code <= 0x20 || code === 0x7F) {
+        if (parenDepth > 0) return null;
+        break;
+      }
+      if (c === '(') {
+        parenDepth += 1;
+        if (parenDepth > MAX_MD_LINK_PAREN_DEPTH) return null;
+        p += 1;
+        continue;
+      }
+      if (c === ')') {
+        if (parenDepth === 0) {
+          destRaw = input.slice(destStart, p);
+          hitCloseParen = true;
+          break;
+        }
+        parenDepth -= 1;
+        p += 1;
+        continue;
+      }
+      p += 1;
+    }
+    if (hitCloseParen) {
+      return { destRaw, closeIdx: p };
+    }
+    if (parenDepth > 0) return null;
+    destRaw = input.slice(destStart, p);
+  }
+
+  const wsStart = p;
+  p = skipInlineWs(input, p, len);
+  if (p >= len) return null;
+  if (input[p] === ')') {
+    return { destRaw, closeIdx: p };
+  }
+
+  // Optional title must be separated from destination by whitespace
+  if (p === wsStart) return null;
+  const titleEnd = scanMdTitleEnd(input, p, len, state);
+  if (titleEnd === -1) return null;
+  p = skipInlineWs(input, titleEnd + 1, len);
+  if (p < len && input[p] === ')') {
+    return { destRaw, closeIdx: p };
+  }
+  return null;
+}
+
+function parseReferenceDestinationLine(rest) {
+  const len = rest.length;
+  let p = 0;
+  while (p < len && (rest[p] === ' ' || rest[p] === '\t')) p += 1;
+  if (p >= len) return null;
+
+  let destRaw = '';
+  if (rest[p] === '<') {
+    const start = p;
+    p += 1;
+    while (p < len) {
+      const c = rest[p];
+      if (c === '\\' && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (c === '>') {
+        destRaw = rest.slice(start, p + 1);
+        p += 1;
+        break;
+      }
+      if (c === '<') return null;
+      p += 1;
+    }
+    if (!destRaw) return null;
+  } else {
+    const start = p;
+    while (p < len) {
+      const c = rest[p];
+      const code = c.charCodeAt(0);
+      if (code <= 0x20 || code === 0x7F) break;
+      p += 1;
+    }
+    destRaw = rest.slice(start, p);
+    if (!destRaw) return null;
+  }
+
+  const wsStart = p;
+  while (p < len && (rest[p] === ' ' || rest[p] === '\t')) p += 1;
+  if (p === len) return { destRaw };
+  if (p === wsStart) return null;
+
+  const titleEnd = scanMdTitleEnd(rest, p, len, null);
+  if (titleEnd === -1) return null;
+  p = titleEnd + 1;
+  while (p < len && (rest[p] === ' ' || rest[p] === '\t')) p += 1;
+  return p === len ? { destRaw } : null;
+}
+
+function stripUnsafeMarkdownReferenceDefinitions(input) {
+  if (!input.includes(']:')) return input;
+  const lines = input.split('\n');
+  const kept = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const match = line.match(/^[ \t]*\[(?:\\.|[^\]\\])+\]:(.*)$/);
+    if (!match) {
+      kept.push(line);
+      continue;
+    }
+    const afterColon = match[1];
+    if (/^[ \t]*$/.test(afterColon)) {
+      // CommonMark allows destination on the immediately following line
+      if (idx + 1 < lines.length) {
+        const nextParsed = parseReferenceDestinationLine(lines[idx + 1]);
+        if (nextParsed) {
+          if (isSafeHttpUrl(nextParsed.destRaw)) {
+            kept.push(line, lines[idx + 1]);
+          }
+          idx += 1;
+          continue;
+        }
+      }
+      kept.push(line);
+      continue;
+    }
+    const parsed = parseReferenceDestinationLine(afterColon);
+    if (parsed && !isSafeHttpUrl(parsed.destRaw)) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 /**
- * Replaces non-HTTP(S) Markdown links `[label](dest)` and `![label](dest)` with plain label text,
- * while preserving escaped brackets (`\[`, `\]`, `\\`) inside valid HTTP(S) links in linear time.
+ * Replaces non-HTTP(S) Markdown links `[label](dest)` and `![label](dest)` with plain label text
+ * and strips unsafe CommonMark reference link definitions, while preserving escaped brackets
+ * (`\[`, `\]`, `\\`) inside valid HTTP(S) links in linear time.
  * @param {string} input
  * @returns {string}
  */
 function sanitizeMarkdownLinks(input) {
   if (typeof input !== 'string' || !input.includes(']')) return typeof input === 'string' ? input : '';
   const len = input.length;
-  // Precompute matching ')' offset for each '(' in O(n) so an unclosed earlier '('
-  // never skips sanitizing later links and never causes quadratic rescanning.
-  const matchingClose = new Int32Array(len);
-  matchingClose.fill(-1);
-  const parenStack = [];
-  for (let k = 0; k < len; k++) {
-    const c = input[k];
-    if (c === '\\' && k + 1 < len) {
-      k += 1;
-      continue;
-    }
-    if (c === '(') parenStack.push(k);
-    else if (c === ')' && parenStack.length > 0) {
-      matchingClose[parenStack.pop()] = k;
-    }
-  }
+  const lastCloseParen = input.lastIndexOf(')');
+  const scanState = { noMoreDoubleQuote: false, noMoreSingleQuote: false };
 
   let out = '';
   const stack = [];
@@ -425,17 +658,16 @@ function sanitizeMarkdownLinks(input) {
     }
     if (ch === ']' && stack.length > 0) {
       const entry = stack.pop();
-      if (i + 1 < len && input[i + 1] === '(') {
-        const closeIdx = matchingClose[i + 1];
-        if (closeIdx !== -1) {
-          const destRaw = input.slice(i + 2, closeIdx);
-          if (isSafeHttpUrl(destRaw)) {
-            out += input.slice(i, closeIdx + 1);
+      if (i + 1 < len && input[i + 1] === '(' && i + 1 < lastCloseParen) {
+        const link = scanCommonMarkInlineLink(input, i + 1, len, scanState);
+        if (link) {
+          if (isSafeHttpUrl(link.destRaw)) {
+            out += input.slice(i, link.closeIdx + 1);
           } else {
             const label = out.slice(entry.labelStart);
             out = out.slice(0, entry.start) + label;
           }
-          i = closeIdx + 1;
+          i = link.closeIdx + 1;
           continue;
         }
       }
@@ -447,7 +679,7 @@ function sanitizeMarkdownLinks(input) {
     i += 1;
   }
 
-  return out;
+  return stripUnsafeMarkdownReferenceDefinitions(out);
 }
 
 const AD_CHROME_CLASS_ID_TOKENS = 'ad-banner|ad-slot|ads|advertisement|cookie-banner|cookie-consent|tracking|analytics|telemetry|promo-banner|sponsor|newsletter-popup|sidebar-ad';
@@ -498,39 +730,54 @@ const HTML_TAG_NAMES_PATTERN = [
   'details', 'summary', 'dialog', 'menuitem'
 ].join('|');
 
+const TAG_ATTRS_PATTERN = '(?:[^<>"\']|"[^"]*"|\'[^\']*\')*';
+
+const DANGEROUS_ATTR_RE = /\bon[a-z]+\s*=|\b(?:href|src|action|formaction|xlink:href|data|poster|background)\s*=\s*(?:["']\s*)?(?:javascript|vbscript|data)\s*:/i;
+
 const HTML_LIKE_RE = new RegExp(
-  `<!doctype\\b|<!--|<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/>]|$)|<[a-z][a-z0-9:-]*[\\s/][^<>]*\\bon[a-z]+\\s*=`,
+  `<!doctype\\b|<!--|<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/>]|$)|<[a-z][a-z0-9:-]*[\\s/]${TAG_ATTRS_PATTERN}(?:\\bon[a-z]+\\s*=|\\b(?:href|src|action|formaction|xlink:href|data|poster|background)\\s*=\\s*(?:["']\\s*)?(?:javascript|vbscript|data)\\s*:)`,
   'i'
 );
+
+const HTML_LIKE_FALLBACK_RE = /<[a-z][a-z0-9:-]*[\s/][^<>]*(?:\bon[a-z]+\s*=|\b(?:href|src|action|formaction|xlink:href|data|poster|background)\s*=\s*(?:["']\s*)?(?:javascript|vbscript|data)\s*:)/i;
 
 const DECODED_EXEC_OR_CHROME_RE = /<(?:script|style|noscript|svg|template|iframe|object|embed|canvas|nav|footer|header|aside|form|div|section|span|p|ul|li|article)\b/i;
 
 const DECODED_STANDARD_HTML_TAG_RE = new RegExp(
+  `<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/]${TAG_ATTRS_PATTERN})?(?:>|(?=$))`,
+  'gi'
+);
+
+const DECODED_STANDARD_HTML_TAG_FALLBACK_RE = new RegExp(
   `<\\/?(?:${HTML_TAG_NAMES_PATTERN})(?:[\\s/][^<>]*)?(?:>|(?=$))`,
   'gi'
 );
 
-const DECODED_DANGEROUS_ATTR_TAG_RE = /<[a-z][a-z0-9:-]*[\s/][^<>]*(?:\bon[a-z]+\s*=|\b(?:href|src|action|formaction|xlink:href|data|poster|background)\s*=\s*(?:["']\s*)?(?:javascript|vbscript|data)\s*:)[^<>]*(?:>|(?=$))/gi;
+const DECODED_DANGEROUS_ATTR_TAG_RE = new RegExp(
+  `<[a-z][a-z0-9:-]*[\\s/]${TAG_ATTRS_PATTERN}(?:>|(?=$))`,
+  'gi'
+);
+
+const DECODED_DANGEROUS_ATTR_TAG_FALLBACK_RE = /<[a-z][a-z0-9:-]*[\s/][^<>]*(?:>|(?=$))/gi;
 
 function looksLikeHtml(str) {
   if (typeof str !== 'string' || !str) return false;
-  if (HTML_LIKE_RE.test(str)) return true;
-  if (str.includes('&') && HTML_LIKE_RE.test(decodeHtmlEntities(str))) return true;
+  if (HTML_LIKE_RE.test(str) || HTML_LIKE_FALLBACK_RE.test(str)) return true;
+  if (str.includes('&')) {
+    const decoded = decodeHtmlEntities(str);
+    if (HTML_LIKE_RE.test(decoded) || HTML_LIKE_FALLBACK_RE.test(decoded)) return true;
+  }
   return false;
 }
 
-const TAG_ATTRS_PATTERN = '(?:[^<>"\']|"[^"]*"|\'[^\']*\')*';
-
-function stripHiddenElements(text) {
-  if (typeof text !== 'string' || !text.includes('<')) return text;
+function createTagEndFinder(text) {
   const len = text.length;
-  let out = '';
-  let i = 0;
   let noMoreDoubleQuote = false;
   let noMoreSingleQuote = false;
-  const unclosedTags = new Set();
 
-  function findTagEnd(startIdx) {
+  return function findTagEnd(startIdx, options = {}) {
+    const stopOnUnquotedLt = Boolean(options.stopOnUnquotedLt);
+    const allowFallbackGt = options.allowFallbackGt !== false;
     let j = startIdx;
     let quote = null;
     let firstGt = -1;
@@ -543,19 +790,38 @@ function stripHiddenElements(text) {
           firstGt = j;
         }
       } else {
-        if (ch === '>' ) return j;
-        if (ch === '"' && !noMoreDoubleQuote) {
-          quote = '"';
-        } else if (ch === "'" && !noMoreSingleQuote) {
-          quote = "'";
+        if (ch === '>') return { gtIdx: j, fallback: false };
+        if (stopOnUnquotedLt && ch === '<') return { gtIdx: -1, fallback: false };
+        if (ch === '"') {
+          if (noMoreDoubleQuote) {
+            if (!allowFallbackGt) return { gtIdx: -1, fallback: false };
+          } else {
+            quote = '"';
+          }
+        } else if (ch === "'") {
+          if (noMoreSingleQuote) {
+            if (!allowFallbackGt) return { gtIdx: -1, fallback: false };
+          } else {
+            quote = "'";
+          }
         }
       }
       j += 1;
     }
     if (quote === '"') noMoreDoubleQuote = true;
     else if (quote === "'") noMoreSingleQuote = true;
-    return firstGt;
-  }
+    return allowFallbackGt && firstGt !== -1
+      ? { gtIdx: firstGt, fallback: true }
+      : { gtIdx: -1, fallback: false };
+  };
+}
+
+function stripHiddenElements(text) {
+  if (typeof text !== 'string' || !text.includes('<')) return text;
+  const len = text.length;
+  let out = '';
+  let i = 0;
+  const findTagEnd = createTagEndFinder(text);
 
   while (i < len) {
     const ltIdx = text.indexOf('<', i);
@@ -573,7 +839,7 @@ function stripHiddenElements(text) {
     const tagName = openMatch[1];
     const tagLower = tagName.toLowerCase();
     const afterNameIdx = ltIdx + 1 + tagName.length;
-    const gtIdx = findTagEnd(afterNameIdx);
+    const { gtIdx } = findTagEnd(afterNameIdx);
     if (gtIdx === -1) {
       out += text.slice(ltIdx);
       break;
@@ -589,12 +855,6 @@ function stripHiddenElements(text) {
     }
 
     if (isSelfClosing || VOID_HTML_TAGS.has(tagLower)) {
-      out += ' ';
-      i = gtIdx + 1;
-      continue;
-    }
-
-    if (unclosedTags.has(tagLower)) {
       out += ' ';
       i = gtIdx + 1;
       continue;
@@ -622,7 +882,7 @@ function stripHiddenElements(text) {
       }
       const sameOpenRe = new RegExp(`^<${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\s/>])`, 'i');
       if (sameOpenRe.test(head)) {
-        const innerGt = findTagEnd(nextLt + 1 + tagName.length);
+        const { gtIdx: innerGt } = findTagEnd(nextLt + 1 + tagName.length);
         if (innerGt === -1) break;
         const innerRawAttrs = text.slice(nextLt + 1 + tagName.length, innerGt);
         if (!/\/\s*$/.test(innerRawAttrs)) {
@@ -638,36 +898,266 @@ function stripHiddenElements(text) {
       out += ' ';
       i = matchedEnd;
     } else {
-      unclosedTags.add(tagLower);
+      // Fail closed: truncate remaining input when a hidden container is unclosed
       out += ' ';
-      i = gtIdx + 1;
+      break;
     }
   }
 
   return out;
 }
 
+const SELF_CLOSING_BLOCK_TAGS = new Set(['svg', 'embed']);
+const STRIPPED_BLOCK_OPEN_RE = /^<(script|style|noscript|svg|template|iframe|object|embed|canvas)(?=[\s/>]|$)/i;
+
+function stripHtmlComments(text) {
+  if (typeof text !== 'string' || !text.includes('<!--')) return typeof text === 'string' ? text : '';
+  let out = '';
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const start = text.indexOf('<!--', i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, start);
+    const closeStd = text.indexOf('-->', start + 4);
+    const closeBang = text.indexOf('--!>', start + 4);
+    let end = -1;
+    if (closeStd !== -1 && (closeBang === -1 || closeStd < closeBang)) {
+      end = closeStd + 3;
+    } else if (closeBang !== -1) {
+      end = closeBang + 4;
+    }
+    if (end === -1) {
+      out += ' ';
+      break;
+    }
+    out += ' ';
+    i = end;
+  }
+  return out;
+}
+
+function findSimpleClosingTag(text, tagLower, fromIdx) {
+  const len = text.length;
+  const tagLen = tagLower.length;
+  let scan = fromIdx;
+  while (scan < len) {
+    const closeLt = text.indexOf('</', scan);
+    if (closeLt === -1) return null;
+    const nameEnd = closeLt + 2 + tagLen;
+    if (nameEnd <= len && text.slice(closeLt + 2, nameEnd).toLowerCase() === tagLower) {
+      let p = nameEnd;
+      while (p < len && (text[p] === ' ' || text[p] === '\t' || text[p] === '\n' || text[p] === '\r')) {
+        p += 1;
+      }
+      if (p < len && text[p] === '>') {
+        return { closeStart: closeLt, closeEnd: p + 1 };
+      }
+    }
+    scan = closeLt + 2;
+  }
+  return null;
+}
+
+function convertSafeHtmlLinks(text) {
+  if (typeof text !== 'string' || !text.includes('<')) return typeof text === 'string' ? text : '';
+  const len = text.length;
+  const findTagEnd = createTagEndFinder(text);
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const ltIdx = text.indexOf('<', i);
+    if (ltIdx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, ltIdx);
+    const ch1 = text[ltIdx + 1];
+    const ch2 = text[ltIdx + 2] || '';
+    if ((ch1 !== 'a' && ch1 !== 'A') || /[a-zA-Z0-9_]/.test(ch2)) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const { gtIdx } = findTagEnd(ltIdx + 2, { stopOnUnquotedLt: true, allowFallbackGt: false });
+    if (gtIdx === -1) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const closing = findSimpleClosingTag(text, 'a', gtIdx + 1);
+    if (!closing) {
+      // No closing </a> anywhere in the remainder of the input: stop scanning in O(N)
+      out += text.slice(ltIdx);
+      break;
+    }
+    const attrs = text.slice(ltIdx + 2, gtIdx);
+    const inner = text.slice(gtIdx + 1, closing.closeStart);
+    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
+    const label = inner
+      .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')+>/g, '')
+      .replace(/<[^<>]+>/g, '')
+      .trim();
+    if (!hrefMatch) {
+      out += label;
+      i = closing.closeEnd;
+      continue;
+    }
+    const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
+    const decodedHref = stripControlAndInvisible(decodeHrefEntities(rawHref)).trim();
+    const compactHref = decodedHref.replace(/[\u0000-\u0020]+/g, '');
+    let parsedHref;
+    try {
+      parsedHref = new URL(compactHref);
+    } catch {
+      out += label;
+      i = closing.closeEnd;
+      continue;
+    }
+    if (parsedHref.protocol !== 'http:' && parsedHref.protocol !== 'https:') {
+      out += label;
+      i = closing.closeEnd;
+      continue;
+    }
+    const cleanedHref = stripTrackingParamsFromText(compactHref)
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29')
+      .replace(/&/g, '&amp;');
+    if (!label) {
+      out += cleanedHref;
+      i = closing.closeEnd;
+      continue;
+    }
+    const escapedLabel = label
+      .replace(/&(?:#0*(?:91|92|93)|#x0*(?:5b|5c|5d));/gi, (m) => decodeHtmlEntities(m))
+      .replace(/([\\[\]])/g, '\\$1');
+    out += `[${escapedLabel}](${cleanedHref})`;
+    i = closing.closeEnd;
+  }
+
+  return out;
+}
+
+function convertHtmlHeadings(text) {
+  if (typeof text !== 'string' || !text.includes('<')) return typeof text === 'string' ? text : '';
+  const len = text.length;
+  const findTagEnd = createTagEndFinder(text);
+  const unclosedLevels = new Set();
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const ltIdx = text.indexOf('<', i);
+    if (ltIdx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, ltIdx);
+    const ch1 = text[ltIdx + 1];
+    const lvl = text[ltIdx + 2];
+    const ch3 = text[ltIdx + 3] || '';
+    if ((ch1 !== 'h' && ch1 !== 'H') || lvl < '1' || lvl > '6' || /[a-zA-Z0-9_]/.test(ch3)) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    if (unclosedLevels.has(lvl)) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const { gtIdx } = findTagEnd(ltIdx + 3, { stopOnUnquotedLt: true, allowFallbackGt: false });
+    if (gtIdx === -1) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const closing = findSimpleClosingTag(text, `h${lvl}`, gtIdx + 1);
+    if (!closing) {
+      unclosedLevels.add(lvl);
+      out += text.slice(ltIdx, gtIdx + 1);
+      i = gtIdx + 1;
+      continue;
+    }
+    const inner = text.slice(gtIdx + 1, closing.closeStart);
+    out += `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`;
+    i = closing.closeEnd;
+  }
+
+  return out;
+}
+
 function stripExecutableAndChromeBlocks(text) {
-  let out = text;
-  const strippedBlockTags = [
-    'script', 'style', 'noscript', 'svg', 'template',
-    'iframe', 'object', 'embed', 'canvas'
-  ];
-  for (const tag of strippedBlockTags) {
-    // 1. Strip quote-aware self-closing executable tags first so they never truncate trailing content
-    const selfCloseRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}\\/>`, 'gi');
-    out = out.replace(selfCloseRegex, ' ');
-    // 2. Strip closed executable blocks before fallback self-close matching so quoted "/>" in attributes cannot defeat block removal
-    const blockRegex = new RegExp(`<${tag}\\b${TAG_ATTRS_PATTERN}>[\\s\\S]*?<\\/${tag}(?:\\s${TAG_ATTRS_PATTERN})?>`, 'gi');
-    out = out.replace(blockRegex, ' ');
-    const fallbackBlockRegex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s[^>]*)?>`, 'gi');
-    out = out.replace(fallbackBlockRegex, ' ');
-    // 3. Fallback for malformed self-closing tags without a closing tag
-    const fallbackSelfCloseRegex = new RegExp(`<${tag}\\b[^>]*\\/>`, 'gi');
-    out = out.replace(fallbackSelfCloseRegex, ' ');
-    // 4. Truncate any remaining unclosed opening block tag through the end of input
-    const unclosedOpenRegex = new RegExp(`<${tag}\\b(?:[\\s/>][\\s\\S]*|$)`, 'gi');
-    out = out.replace(unclosedOpenRegex, ' ');
+  if (typeof text !== 'string' || !text.includes('<')) return typeof text === 'string' ? text : '';
+  const len = text.length;
+  const findTagEnd = createTagEndFinder(text);
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const ltIdx = text.indexOf('<', i);
+    if (ltIdx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, ltIdx);
+    const openMatch = text.slice(ltIdx, ltIdx + 16).match(STRIPPED_BLOCK_OPEN_RE);
+    if (!openMatch) {
+      out += '<';
+      i = ltIdx + 1;
+      continue;
+    }
+    const tagLower = openMatch[1].toLowerCase();
+    const afterNameIdx = ltIdx + 1 + tagLower.length;
+    const { gtIdx, fallback } = findTagEnd(afterNameIdx);
+    if (gtIdx === -1) {
+      // Unclosed opening block tag without '>' -> truncate to EOF
+      out += ' ';
+      break;
+    }
+    const rawAttrs = text.slice(afterNameIdx, gtIdx);
+    // Restrict self-closing pre-block stripping strictly to svg and embed (and only when '>' was outside quotes)
+    if (!fallback && SELF_CLOSING_BLOCK_TAGS.has(tagLower) && /\/\s*$/.test(rawAttrs)) {
+      out += ' ';
+      i = gtIdx + 1;
+      continue;
+    }
+
+    // Scan forward linearly for the matching </tag ...> closing tag
+    let scan = gtIdx + 1;
+    let closedEnd = -1;
+    while (scan < len) {
+      const closeLt = text.indexOf('</', scan);
+      if (closeLt === -1) break;
+      const nameEnd = closeLt + 2 + tagLower.length;
+      if (nameEnd <= len && text.slice(closeLt + 2, nameEnd).toLowerCase() === tagLower) {
+        const nextCh = text[nameEnd];
+        if (nextCh === '>') {
+          closedEnd = nameEnd + 1;
+          break;
+        }
+        if (nextCh && /\s/.test(nextCh)) {
+          const { gtIdx: closeGt } = findTagEnd(nameEnd);
+          if (closeGt === -1) break;
+          closedEnd = closeGt + 1;
+          break;
+        }
+      }
+      scan = closeLt + 2;
+    }
+
+    if (closedEnd !== -1) {
+      out += ' ';
+      i = closedEnd;
+    } else {
+      // Unclosed block tag -> truncate remaining input
+      out += ' ';
+      break;
+    }
   }
 
   // Strip balanced layout chrome tags innermost-first (bounded passes, linear per match)
@@ -698,45 +1188,16 @@ function purifyHtmlInternal(rawHtml) {
   let text = stripControlAndInvisible(rawHtml);
 
   // 1. Strip HTML comments (including HTML5 --!> comment closers and unclosed <!-- tails)
-  text = text.replace(/<!--[\s\S]*?--!?>/g, ' ').replace(/<!--[\s\S]*$/g, ' ');
+  text = stripHtmlComments(text);
 
   // 2-3. Strip executable, styling, media-chrome, layout boilerplate, and ad/hidden containers
   text = stripExecutableAndChromeBlocks(text);
 
   // 4. Convert safe links: decode entities & strip invisible chars on href BEFORE enforcing http:/https: allowlist
-  text = text.replace(/<a\b((?:[^<>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a\s*>/gi, (_m, attrs, inner) => {
-    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
-    const label = inner
-      .replace(/<(?:[^<>"']|"[^"]*"|'[^']*')+>/g, '')
-      .replace(/<[^<>]+>/g, '')
-      .trim();
-    if (!hrefMatch) return label;
-    const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
-    const decodedHref = stripControlAndInvisible(decodeHrefEntities(rawHref)).trim();
-    const compactHref = decodedHref.replace(/[\u0000-\u0020]+/g, '');
-    let parsedHref;
-    try {
-      parsedHref = new URL(compactHref);
-    } catch {
-      return label;
-    }
-    if (parsedHref.protocol !== 'http:' && parsedHref.protocol !== 'https:') {
-      return label;
-    }
-    const cleanedHref = stripTrackingParamsFromText(compactHref)
-      .replace(/\(/g, '%28')
-      .replace(/\)/g, '%29')
-      .replace(/&/g, '&amp;');
-    if (!label) return cleanedHref;
-    const escapedLabel = label
-      .replace(/&(?:#0*(?:91|92|93)|#x0*(?:5b|5c|5d));/gi, (m) => decodeHtmlEntities(m))
-      .replace(/([\\[\]])/g, '\\$1');
-    return `[${escapedLabel}](${cleanedHref})`;
-  });
+  text = convertSafeHtmlLinks(text);
 
   // 5. Preserve structural markdown spacing for headings, lists, and paragraphs
-  text = text
-    .replace(/<h([1-6])\b(?:[^<>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1\s*>/gi, (_m, lvl, inner) => `\n\n${'#'.repeat(Number(lvl))} ${inner}\n\n`)
+  text = convertHtmlHeadings(text)
     .replace(/<li\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, '\n- ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|section|article|blockquote|pre)\s*>/gi, '\n')
@@ -750,8 +1211,8 @@ function purifyHtmlInternal(rawHtml) {
   // 7. Decode entities and re-scrub decoded invisibles, comments & HTML tags (second pass)
   text = decodeHtmlEntities(text);
   text = stripControlAndInvisible(text);
-  if (/<!--/.test(text)) {
-    text = text.replace(/<!--[\s\S]*?--!?>/g, ' ').replace(/<!--[\s\S]*$/g, ' ');
+  if (text.includes('<!--')) {
+    text = stripHtmlComments(text);
   }
   if (text.includes('<')) {
     if (DECODED_EXEC_OR_CHROME_RE.test(text) || isAdOrHiddenAttrs(text)) {
@@ -761,7 +1222,9 @@ function purifyHtmlInternal(rawHtml) {
       .replace(/<!doctype\b[^>]*>/gi, ' ')
       .replace(/<\/?(?:img|video|audio|source|meta|link|base|body|html)\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, ' ')
       .replace(DECODED_STANDARD_HTML_TAG_RE, ' ')
-      .replace(DECODED_DANGEROUS_ATTR_TAG_RE, ' ');
+      .replace(DECODED_STANDARD_HTML_TAG_FALLBACK_RE, ' ')
+      .replace(DECODED_DANGEROUS_ATTR_TAG_RE, (m) => (DANGEROUS_ATTR_RE.test(m) ? ' ' : m))
+      .replace(DECODED_DANGEROUS_ATTR_TAG_FALLBACK_RE, (m) => (DANGEROUS_ATTR_RE.test(m) ? ' ' : m));
     text = stripControlAndInvisible(text);
   }
   text = sanitizeMarkdownLinks(text);
