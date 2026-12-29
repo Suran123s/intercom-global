@@ -931,7 +931,7 @@ async function run(rawArgv = process.argv.slice(2)) {
       }
 
       case 'sync': {
-        const { runSyncCli } = require('../scripts/live-scrape-sync');
+        const { runSyncCli } = require('./live-scrape-sync');
         await runSyncCli(rawArgv.slice(1));
         break;
       }

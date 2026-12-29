@@ -2675,7 +2675,7 @@ function scheduleBackgroundSync(options = {}) {
     return { scheduled: true, reason: 'in-process' };
   }
 
-  const scriptPath = path.join(ROOT_DIR, 'scripts', 'live-scrape-sync.js');
+  const scriptPath = path.join(ROOT_DIR, 'src', 'live-scrape-sync.js');
   if (!fs.existsSync(scriptPath)) {
     return { scheduled: false, reason: 'sync-script-missing' };
   }
