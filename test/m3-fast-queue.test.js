@@ -17,6 +17,7 @@ const os = require('os');
 
 const { writeMessage, readInbox, clearInbox } = require('../src/core/mesh');
 const { FastQueue, SubscriptionFilter } = require('../src/core/fast-queue');
+const { MessageEnvelope } = require('../src/core/message');
 
 describe('Milestone 3 Suite 5: Fast-Path Queue & Subscription Filtering (#67, #68)', () => {
   let fastQueue;
@@ -446,5 +447,147 @@ describe('Milestone 3 Suite 5: Fast-Path Queue & Subscription Filtering (#67, #6
     assert.equal(stats.workers[agent].queueLength, 0);
     assert.equal(stats.workers[agent].droppedToDisk, 0);
     assert.ok(stats.workers[agent].registeredAt);
+  });
+
+  test('Safe-Path fallback preserves plain-object envelope fields (id, from, correlationId, parentId, ttl, expiresAt, metadata, timestamp, epochMs)', async () => {
+    const externalAgent = 'agent_preserve_' + crypto.randomUUID().slice(0, 6);
+    const customId = crypto.randomUUID();
+    const customTimestamp = '2026-06-15T12:34:56.789Z';
+    const customEpochMs = Date.parse(customTimestamp);
+    const customTtl = 300000;
+    const customExpiresAt = customEpochMs + customTtl;
+
+    const result = await fastQueue.dispatch(externalAgent, {
+      id: customId,
+      from: 'orchestrator_alpha',
+      type: 'interrupt',
+      priority: 'HIGH',
+      correlationId: 'corr-preserve-001',
+      parentId: 'parent-preserve-002',
+      ttl: customTtl,
+      expiresAt: customExpiresAt,
+      metadata: { traceId: 'trace-xyz', attempt: 2 },
+      timestamp: customTimestamp,
+      epochMs: customEpochMs,
+      payload: { action: 'checkpoint', step: 7 }
+    });
+
+    assert.equal(result.mode, 'safe-path-file-mesh');
+    const inbox = await readInbox(externalAgent, { limit: 10 });
+    assert.equal(inbox.length, 1);
+
+    const saved = inbox[0];
+    assert.equal(saved.id, customId);
+    assert.equal(saved.sender, 'orchestrator_alpha');
+    assert.equal(saved.from, 'orchestrator_alpha');
+    assert.equal(saved.type, 'interrupt');
+    assert.equal(saved.priority, 'HIGH');
+    assert.equal(saved.correlationId, 'corr-preserve-001');
+    assert.equal(saved.parentId, 'parent-preserve-002');
+    assert.equal(saved.ttl, customTtl);
+    assert.equal(saved.expiresAt, customExpiresAt);
+    assert.deepEqual(saved.metadata, { traceId: 'trace-xyz', attempt: 2 });
+    assert.equal(saved.timestamp, customTimestamp);
+    assert.equal(saved.epochMs, customEpochMs);
+    assert.deepEqual(saved.payload, { action: 'checkpoint', step: 7 });
+  });
+
+  test('Safe-Path fallback preserves defaults for minimal inputs, raw payloads, and message/body shorthands', async () => {
+    const rawAgent = 'agent_raw_' + crypto.randomUUID().slice(0, 6);
+    await fastQueue.dispatch(rawAgent, { task: 'raw_payload_only', count: 3 });
+
+    const rawInbox = await readInbox(rawAgent, { limit: 10 });
+    assert.equal(rawInbox.length, 1);
+    assert.equal(rawInbox[0].sender, 'local_worker');
+    assert.equal(rawInbox[0].type, 'task_dispatch');
+    assert.equal(rawInbox[0].priority, 'NORMAL');
+    assert.deepEqual(rawInbox[0].payload, { task: 'raw_payload_only', count: 3 });
+
+    const shorthandAgent = 'agent_shorthand_' + crypto.randomUUID().slice(0, 6);
+    await fastQueue.dispatch(shorthandAgent, { from: 'sender_msg', message: 'hello via message' });
+    await fastQueue.dispatch(shorthandAgent, { from: 'sender_body', body: 'hello via body' });
+
+    const shorthandInbox = await readInbox(shorthandAgent, { limit: 10 });
+    assert.equal(shorthandInbox.length, 2);
+    const bySender = new Map(shorthandInbox.map((m) => [m.sender, m]));
+    assert.deepEqual(bySender.get('sender_msg').payload, { message: 'hello via message' });
+    assert.deepEqual(bySender.get('sender_body').payload, { message: 'hello via body' });
+  });
+
+  test('Safe-Path fallback passes MessageEnvelope instances and toJSON objects unchanged', async () => {
+    const envAgent = 'agent_env_' + crypto.randomUUID().slice(0, 6);
+    const envId = crypto.randomUUID();
+    const env = MessageEnvelope.create({
+      id: envId,
+      sender: 'env_sender',
+      recipient: envAgent,
+      type: 'task_dispatch',
+      priority: 'CRITICAL',
+      correlationId: 'corr-env-1',
+      payload: { direct: true }
+    });
+
+    await fastQueue.dispatch(envAgent, env);
+    const envInbox = await readInbox(envAgent, { limit: 10 });
+    assert.equal(envInbox.length, 1);
+    assert.equal(envInbox[0].id, envId);
+    assert.equal(envInbox[0].sender, 'env_sender');
+    assert.equal(envInbox[0].priority, 'CRITICAL');
+    assert.equal(envInbox[0].correlationId, 'corr-env-1');
+
+    const jsonAgent = 'agent_tojson_' + crypto.randomUUID().slice(0, 6);
+    const customId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const nowEpoch = Date.parse(nowIso);
+    let toJsonCalls = 0;
+    const customEnvelope = {
+      id: customId,
+      timestamp: nowIso,
+      epochMs: nowEpoch,
+      sender: 'custom_tojson_sender',
+      recipient: jsonAgent,
+      type: 'task_response',
+      priority: 'LOW',
+      payload: { custom: true },
+      toJSON() {
+        toJsonCalls++;
+        return {
+          id: this.id,
+          timestamp: this.timestamp,
+          epochMs: this.epochMs,
+          sender: this.sender,
+          recipient: this.recipient,
+          type: this.type,
+          priority: this.priority,
+          payload: this.payload
+        };
+      }
+    };
+
+    await fastQueue.dispatch(jsonAgent, customEnvelope);
+    assert.ok(toJsonCalls >= 1, 'Expected custom toJSON() method to be invoked by writeMessage');
+    const jsonInbox = await readInbox(jsonAgent, { limit: 10 });
+    assert.equal(jsonInbox.length, 1);
+    assert.equal(jsonInbox[0].id, customId);
+    assert.equal(jsonInbox[0].sender, 'custom_tojson_sender');
+    assert.equal(jsonInbox[0].type, 'task_response');
+  });
+
+  test('Safe-Path fallback guards null/non-object inputs and rejects non-UUID custom ids', async () => {
+    const nullAgent = 'agent_null_' + crypto.randomUUID().slice(0, 6);
+    await fastQueue.dispatch(nullAgent, null);
+    await fastQueue.dispatch(nullAgent, undefined);
+    await fastQueue.dispatch(nullAgent, 'plain string message');
+
+    const inbox = await readInbox(nullAgent, { limit: 10 });
+    assert.equal(inbox.length, 3);
+    assert.ok(inbox.every((m) => m.sender === 'local_worker' && m.type === 'task_dispatch'));
+    assert.ok(inbox.some((m) => m.payload && m.payload.message === 'plain string message'));
+
+    const badIdAgent = 'agent_badid_' + crypto.randomUUID().slice(0, 6);
+    await assert.rejects(
+      () => fastQueue.dispatch(badIdAgent, { id: 'not-a-uuid', sender: 'caller', payload: { ok: true } }),
+      /not a valid UUID format/
+    );
   });
 });

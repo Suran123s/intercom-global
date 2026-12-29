@@ -367,14 +367,29 @@ class FastQueue extends EventEmitter {
 
     // External or un-registered agent: fallback to discrete file-mesh write
     const { writeMessage } = require('./mesh');
-    const envelope = envelopeData instanceof MessageEnvelope
-      ? envelopeData
-      : {
-          sender: envelopeData.sender || 'local_worker',
-          type: envelopeData.type || 'task_dispatch',
-          priority: envelopeData.priority || 'NORMAL',
-          payload: envelopeData.payload || envelopeData
-        };
+    let envelope;
+    if (envelopeData instanceof MessageEnvelope || (envelopeData && typeof envelopeData.toJSON === 'function')) {
+      envelope = envelopeData;
+    } else if (envelopeData && typeof envelopeData === 'object' && !Array.isArray(envelopeData)) {
+      const hasExplicitPayload =
+        envelopeData.payload !== undefined ||
+        envelopeData.message !== undefined ||
+        envelopeData.body !== undefined;
+      envelope = {
+        ...envelopeData,
+        sender: envelopeData.sender || envelopeData.from || 'local_worker',
+        type: envelopeData.type || 'task_dispatch',
+        priority: envelopeData.priority || 'NORMAL',
+        ...(hasExplicitPayload ? {} : { payload: envelopeData })
+      };
+    } else {
+      envelope = {
+        sender: 'local_worker',
+        type: 'task_dispatch',
+        priority: 'NORMAL',
+        payload: envelopeData ?? {}
+      };
+    }
 
     const fallbackStartMs = performance.now();
     await writeMessage(cleanRecipient, envelope);
