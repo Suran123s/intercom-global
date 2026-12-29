@@ -399,12 +399,17 @@
     }
   }
 
-  function renderPeersAuthRequiredIfEmpty() {
-    lastRenderSnapshots.agents = null;
-    const el = document.getElementById('agent-list');
-    if (el && (!hasLoadedPeers || el.children.length === 0)) {
-      el.replaceChildren(createErrorState('Authentication required — enter Bearer token to load agents'));
+  function renderPeersAuthRequired() {
+    hasLoadedPeers = false;
+    const countEl = document.getElementById('agent-count');
+    if (countEl && countEl.textContent !== '0 agents') {
+      countEl.textContent = '0 agents';
     }
+    const el = document.getElementById('agent-list');
+    if (!el) return;
+    if (lastRenderSnapshots.agents === '__AUTH_REQUIRED__') return;
+    lastRenderSnapshots.agents = '__AUTH_REQUIRED__';
+    el.replaceChildren(createErrorState('Authentication required — enter Bearer token to load agents'));
   }
 
   function renderDlqAuthRequired() {
@@ -441,7 +446,7 @@
     setTokenToggleAttention(true);
     abortPanelControllers(excludeController);
     renderHealthAuthRequired();
-    renderPeersAuthRequiredIfEmpty();
+    renderPeersAuthRequired();
     renderDlqAuthRequired();
     renderChannelsAuthRequired();
     renderMessagesAuthRequired();
@@ -1185,8 +1190,78 @@
     }
   }
 
+  function decodeBase64UrlToString(b64url) {
+    if (typeof b64url !== 'string' || !b64url || b64url.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(b64url)) {
+      return null;
+    }
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const bytes = [];
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < b64url.length; i += 1) {
+      const val = alphabet.indexOf(b64url[i]);
+      if (val === -1) return null;
+      buffer = (buffer << 6) | val;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((buffer >> bits) & 0xff);
+      }
+    }
+    if (bits > 0 && (buffer & ((1 << bits) - 1)) !== 0) {
+      return null;
+    }
+    const uint8 = new Uint8Array(bytes);
+    if (typeof TextDecoder === 'function') {
+      try {
+        return new TextDecoder('utf-8').decode(uint8);
+      } catch {
+        return null;
+      }
+    }
+    let out = '';
+    for (let i = 0; i < uint8.length; i += 1) {
+      out += String.fromCharCode(uint8[i]);
+    }
+    return out;
+  }
+
+  function decodeScopedTokenClaims(token) {
+    if (typeof token !== 'string') return null;
+    const trimmed = token.trim();
+    if (!trimmed.startsWith('ic1.')) return null;
+    const parts = trimmed.split('.');
+    if (parts.length !== 3 || parts[0] !== 'ic1' || !parts[1] || !parts[2]) return null;
+    try {
+      const jsonStr = decodeBase64UrlToString(parts[1]);
+      if (!jsonStr) return null;
+      const claims = JSON.parse(jsonStr);
+      if (!claims || typeof claims !== 'object' || Array.isArray(claims)) return null;
+      return claims;
+    } catch {
+      return null;
+    }
+  }
+
+  function isAgentScopedToken(token = getAuthToken()) {
+    const claims = decodeScopedTokenClaims(token);
+    return Boolean(claims && typeof claims.scope === 'string' && claims.scope.trim().toLowerCase() === 'agent');
+  }
+
+  function withResolvedSender(payload, rawFrom) {
+    const from = typeof rawFrom === 'string' ? rawFrom.trim() : '';
+    if (from) {
+      return { ...payload, from };
+    }
+    if (isAgentScopedToken()) {
+      return { ...payload };
+    }
+    return { ...payload, from: 'dashboard' };
+  }
+
   async function sendMsg() {
-    const from = document.getElementById('s-from').value.trim() || 'dashboard';
+    const fromEl = document.getElementById('s-from');
+    const rawFrom = fromEl ? fromEl.value : '';
     const to = document.getElementById('s-to').value.trim();
     const msg = document.getElementById('s-msg').value.trim();
     if (!to || !msg) {
@@ -1199,7 +1274,7 @@
       const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from, to, message: msg })
+        body: JSON.stringify(withResolvedSender({ to, message: msg }, rawFrom))
       });
       if (res.status === 401) {
         enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
@@ -1217,7 +1292,8 @@
   }
 
   async function sendChannel() {
-    const from = document.getElementById('c-from').value.trim() || 'dashboard';
+    const fromEl = document.getElementById('c-from');
+    const rawFrom = fromEl ? fromEl.value : '';
     const channel = document.getElementById('c-chan').value.trim().replace(/^#+/, '');
     const msg = document.getElementById('c-msg').value.trim();
     if (!channel || !msg) {
@@ -1228,7 +1304,7 @@
       const res = await apiFetch(`${BASE}/api/intercom/channels/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel, from, message: msg })
+        body: JSON.stringify(withResolvedSender({ channel, message: msg }, rawFrom))
       });
       if (res.status === 401) {
         enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
@@ -1245,6 +1321,8 @@
   }
 
   async function wakeAgent() {
+    const fromEl = document.getElementById('w-from');
+    const rawFrom = fromEl ? fromEl.value : '';
     const to = document.getElementById('w-to').value.trim();
     const msg = document.getElementById('w-msg').value.trim();
     const autoSpawn = document.getElementById('w-autospawn').checked;
@@ -1256,7 +1334,7 @@
       const res = await apiFetch(`${BASE}/api/intercom/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: 'dashboard', to, message: `[AutoWake] ${msg}` })
+        body: JSON.stringify(withResolvedSender({ to, message: `[AutoWake] ${msg}` }, rawFrom))
       });
       if (res.status === 401) {
         enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
@@ -1265,11 +1343,27 @@
       }
       if (!res.ok) throw await createApiError(res);
       if (autoSpawn) {
-        apiFetch(`${BASE}/api/intercom/spawn`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent: to })
-        }).catch(() => {});
+        try {
+          const spawnRes = await apiFetch(`${BASE}/api/intercom/spawn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agent: to })
+          });
+          if (spawnRes.status === 401) {
+            document.getElementById('w-msg').value = '';
+            addActivity(`Wake → ${to.toUpperCase()} (auto-spawn failed: Authentication required)`);
+            enterAuthRequiredState('Authentication required. Enter daemon Bearer token.');
+            showToast(`Wake sent to ${to.toUpperCase()}, but auto-spawn requires authentication`, true);
+            return;
+          }
+          if (!spawnRes.ok) throw await createApiError(spawnRes);
+        } catch (spawnErr) {
+          const errMsg = spawnErr && spawnErr.message ? spawnErr.message : 'Spawn request failed';
+          document.getElementById('w-msg').value = '';
+          addActivity(`Wake → ${to.toUpperCase()} (auto-spawn failed: ${errMsg})`);
+          showToast(`Wake sent to ${to.toUpperCase()}, but auto-spawn failed: ${errMsg}`, true);
+          return;
+        }
       }
       showToast(`✔ Wake signal dispatched to ${to.toUpperCase()}`);
       document.getElementById('w-msg').value = '';
