@@ -111,6 +111,12 @@ class DlqRetryDaemon {
     this.phase1BudgetMs = (Number.isFinite(options.phase1BudgetMs) && options.phase1BudgetMs > 0)
       ? options.phase1BudgetMs
       : DEFAULT_PHASE1_BUDGET_MS;
+    this.lockTtlMs = (Number.isFinite(options.lockTtlMs) && options.lockTtlMs > 0)
+      ? options.lockTtlMs
+      : 5000;
+    this.renewThresholdMs = (Number.isFinite(options.renewThresholdMs) && options.renewThresholdMs >= 0)
+      ? options.renewThresholdMs
+      : Math.max(250, Math.floor(this.lockTtlMs / 2));
     this._scanCursor = null;
     this._immediateTimer = null;
     this._lastStoppedEarly = false;
@@ -197,8 +203,8 @@ class DlqRetryDaemon {
 
     this.isProcessing = true;
     this._lastStoppedEarly = false;
-    const lockOpts = { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir };
-    const renewThresholdMs = Math.max(250, Math.floor(lockOpts.ttlMs / 2));
+    const lockOpts = { ttlMs: this.lockTtlMs, timeoutMs: 5000, meshDir: this.meshDir };
+    const renewThresholdMs = this.renewThresholdMs;
     let stoppedEarly = false;
 
     try {

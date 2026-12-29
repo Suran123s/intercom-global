@@ -88,14 +88,19 @@ function shouldAllowInsecureLoopbackTls(options = {}) {
   return flag === '1' || flag === 'true';
 }
 
-function setBoundedCache(map, key, value) {
+function setBoundedCache(map, key, value, maxEntries = MAX_URL_CACHE_ENTRIES) {
   if (map.has(key)) {
     map.delete(key);
-  } else if (map.size >= MAX_URL_CACHE_ENTRIES) {
+  } else if (map.size >= maxEntries) {
     const oldestKey = map.keys().next().value;
     if (oldestKey !== undefined) map.delete(oldestKey);
   }
   map.set(key, value);
+}
+
+function resetAntigravityConfigCache() {
+  configCache.clear();
+  offlineCache.clear();
 }
 
 /**
@@ -104,11 +109,19 @@ function setBoundedCache(map, key, value) {
  * @param {string} [options.url]
  * @param {number} [options.timeoutMs=3000]
  * @param {boolean} [options.forceRefresh=false]
+ * @param {number} [options.maxCacheEntries=64]
+ * @param {number} [options.maxResponseBytes=2097152]
  * @returns {Promise<{ online: boolean, csrfToken: string|null, config: object|null, url: string, error?: string }>}
  */
 async function getAntigravityConfig(options = {}) {
   const rawUrl = options.url || ANTIGRAVITY_DEFAULT_URL;
   const timeoutMs = options.timeoutMs || 3000;
+  const maxCacheEntries = (Number.isFinite(options.maxCacheEntries) && options.maxCacheEntries >= 1)
+    ? Math.floor(options.maxCacheEntries)
+    : MAX_URL_CACHE_ENTRIES;
+  const maxResponseBytes = (Number.isFinite(options.maxResponseBytes) && options.maxResponseBytes >= 1)
+    ? Math.floor(options.maxResponseBytes)
+    : MAX_CONFIG_RESPONSE_BYTES;
   const now = Date.now();
 
   let parsedUrl;
@@ -164,7 +177,7 @@ async function getAntigravityConfig(options = {}) {
         url: normalizedUrl,
         error: errorMsg
       };
-      setBoundedCache(offlineCache, normalizedUrl, { timestamp: Date.now(), result: offlineRes });
+      setBoundedCache(offlineCache, normalizedUrl, { timestamp: Date.now(), result: offlineRes }, maxCacheEntries);
       finish(offlineRes);
     };
 
@@ -195,10 +208,10 @@ async function getAntigravityConfig(options = {}) {
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
           receivedBytes += Buffer.byteLength(chunk, 'utf8');
-          if (receivedBytes > MAX_CONFIG_RESPONSE_BYTES) {
+          if (receivedBytes > maxResponseBytes) {
             truncated = true;
             req.destroy();
-            recordOffline(`Response exceeded ${MAX_CONFIG_RESPONSE_BYTES} byte cap`);
+            recordOffline(`Response exceeded ${maxResponseBytes} byte cap`);
             return;
           }
           rawData += chunk;
@@ -233,7 +246,7 @@ async function getAntigravityConfig(options = {}) {
 
           if (res.statusCode >= 200 && res.statusCode < 400) {
             const configObj = extractedConfig || { csrfToken };
-            setBoundedCache(configCache, normalizedUrl, { timestamp: Date.now(), config: configObj });
+            setBoundedCache(configCache, normalizedUrl, { timestamp: Date.now(), config: configObj }, maxCacheEntries);
             offlineCache.delete(normalizedUrl);
 
             finish({
@@ -1371,6 +1384,7 @@ function resolveContainedPath(dir, fileName) {
 
 module.exports = {
   getAntigravityConfig,
+  resetAntigravityConfigCache,
   getDualMailboxDirs,
   routeMessageToAntigravity,
   readAntigravityInboxSync,
