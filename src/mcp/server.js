@@ -33,7 +33,7 @@ const {
 const { interruptAgent } = require('../core/interrupter');
 const { fetchLoopbackDaemon } = require('../core/daemon-client');
 const { getAgentAuthHeaders } = require('../core/auth');
-const { readSafeJsonConfigSync } = require('../core/policy');
+const { readSafeJsonConfigSync, readSafeJsonConfigAsync } = require('../core/policy');
 const { safeAtomicWriteFileSync } = require('../core/safe-fs');
 const { getPort, getMeshDir } = require('../config');
 const { metrics, logStructuredError } = require('../core/metrics');
@@ -217,6 +217,23 @@ function resolveBoundPrincipal(options = {}) {
   }
 }
 
+const DEFAULT_MCP_ACL_CACHE_TTL_MS = 2000;
+const INTERRUPT_ACL_VERIFIED = Symbol('intercom.interruptAclVerified');
+const mcpAclCache = new Map();
+
+function clearMcpAclCache(filePath) {
+  if (!filePath) {
+    mcpAclCache.clear();
+    return;
+  }
+  const resolved = path.resolve(filePath);
+  for (const key of mcpAclCache.keys()) {
+    if (key.startsWith(`${resolved}\0`)) {
+      mcpAclCache.delete(key);
+    }
+  }
+}
+
 function getDefaultAclPath(meshDir = getMeshDir()) {
   return path.join(meshDir, 'mcp-acl.json');
 }
@@ -225,6 +242,7 @@ function writeMcpAclFile(filePath, aclData) {
   const targetPath = filePath || getDefaultAclPath();
   const content = JSON.stringify(aclData, null, 2);
   safeAtomicWriteFileSync(targetPath, content, { encoding: 'utf8', mode: FILE_MODE });
+  clearMcpAclCache(targetPath);
   return targetPath;
 }
 
@@ -322,6 +340,122 @@ function loadMcpAcl(options = {}) {
   return normalizeAclConfig(loaded.data);
 }
 
+/**
+ * Asynchronously loads and normalizes MCP ACL rules with a short-TTL, stat-validated
+ * cache keyed by resolved path + baseDir. Bypasses disk caching when inline `options.acl`
+ * or `INTERCOM_MCP_ACL` is supplied, and fails closed on symlinks, non-regular files,
+ * bad ownership/permissions, or parse errors.
+ * @param {object} [options]
+ * @returns {Promise<{ rules: Array }>}
+ */
+async function loadMcpAclAsync(options = {}) {
+  const auditLogger = typeof options.auditLogger === 'function' ? options.auditLogger : (...a) => console.error(...a);
+  if (options.acl !== undefined && options.acl !== null) {
+    return normalizeAclConfig(options.acl);
+  }
+
+  const inlineAcl = process.env.INTERCOM_MCP_ACL && process.env.INTERCOM_MCP_ACL.trim();
+  if (inlineAcl) {
+    try {
+      return normalizeAclConfig(JSON.parse(inlineAcl));
+    } catch (err) {
+      auditLogger(`[MCP AUDIT ERROR] Failed to parse INTERCOM_MCP_ACL: ${err.message}`);
+      return { rules: [] };
+    }
+  }
+
+  const explicitAclFile = (typeof options.aclFile === 'string' && options.aclFile.trim())
+    ? options.aclFile.trim()
+    : (process.env.INTERCOM_MCP_ACL_FILE && process.env.INTERCOM_MCP_ACL_FILE.trim());
+  const meshDir = options.meshDir || getMeshDir();
+  const aclPath = explicitAclFile || getDefaultAclPath(meshDir);
+  const baseDir = explicitAclFile ? undefined : meshDir;
+
+  const resolvedPath = path.resolve(aclPath);
+  const resolvedBase = baseDir ? path.resolve(baseDir) : '';
+  const cacheKey = `${resolvedPath}\0${resolvedBase}`;
+  const cacheTtlMs = (Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs >= 0)
+    ? options.cacheTtlMs
+    : DEFAULT_MCP_ACL_CACHE_TTL_MS;
+  const now = Date.now();
+
+  const cached = mcpAclCache.get(cacheKey);
+  if (cached && cacheTtlMs > 0 && (now - cached.cachedAt) < cacheTtlMs) {
+    let st = null;
+    let statErr = null;
+    try {
+      st = await fs.promises.lstat(resolvedPath);
+    } catch (err) {
+      statErr = err;
+    }
+
+    if (statErr) {
+      if (statErr.code === 'ENOENT') {
+        if (cached.enoent) {
+          return cached.acl;
+        }
+        mcpAclCache.set(cacheKey, { enoent: true, cachedAt: now, acl: { rules: [] } });
+        return { rules: [] };
+      }
+      // Unexpected stat error: fall through to full safe reader (fail closed)
+    } else if (st) {
+      if (st.isSymbolicLink()) {
+        mcpAclCache.delete(cacheKey);
+        auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": Unsafe config file "${aclPath}": symlinks are rejected`);
+        return { rules: [] };
+      }
+      if (!st.isFile()) {
+        mcpAclCache.delete(cacheKey);
+        auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": Unsafe config file "${aclPath}": must be a regular file`);
+        return { rules: [] };
+      }
+      if (
+        !cached.enoent &&
+        st.mtimeMs === cached.mtimeMs &&
+        st.size === cached.size &&
+        st.ino === cached.ino &&
+        st.mode === cached.mode &&
+        st.uid === cached.uid
+      ) {
+        return cached.acl;
+      }
+    }
+  }
+
+  const loaded = await readSafeJsonConfigAsync(aclPath, { baseDir });
+  if (!loaded.ok) {
+    if (loaded.code === 'ENOENT') {
+      const emptyAcl = { rules: [] };
+      if (cacheTtlMs > 0) {
+        mcpAclCache.set(cacheKey, { enoent: true, cachedAt: now, acl: emptyAcl });
+      } else {
+        mcpAclCache.delete(cacheKey);
+      }
+      return emptyAcl;
+    }
+    mcpAclCache.delete(cacheKey);
+    auditLogger(`[MCP AUDIT ERROR] Rejected unsafe MCP ACL file "${aclPath}": ${loaded.reason}`);
+    return { rules: [] };
+  }
+
+  const normalized = normalizeAclConfig(loaded.data);
+  if (cacheTtlMs > 0 && loaded.stat) {
+    mcpAclCache.set(cacheKey, {
+      enoent: false,
+      cachedAt: now,
+      mtimeMs: loaded.stat.mtimeMs,
+      size: loaded.stat.size,
+      ino: loaded.stat.ino,
+      mode: loaded.stat.mode,
+      uid: loaded.stat.uid,
+      acl: normalized
+    });
+  } else {
+    mcpAclCache.delete(cacheKey);
+  }
+  return normalized;
+}
+
 function isAclAuthorized(acl, caller, action, target) {
   if (!caller || !target || !action) return false;
   if (caller === target) return true;
@@ -362,7 +496,7 @@ function createMcpToolHandler(options = {}) {
     };
   };
 
-  const getAcl = () => loadMcpAcl({ ...options, auditLogger });
+  const getAcl = () => loadMcpAclAsync({ ...options, auditLogger });
 
   const handler = async (request) => {
     const { name } = request.params;
@@ -398,7 +532,7 @@ function createMcpToolHandler(options = {}) {
         const parentId = args.parentId;
 
         if (String(type).trim().toLowerCase() === 'interrupt' && recipient !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', recipient)) {
             return deny(
               name,
@@ -529,7 +663,7 @@ function createMcpToolHandler(options = {}) {
         const shouldAck = args.ack === true;
 
         if (agent !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'read', agent)) {
             return deny(name, 'read', agent, `caller "${boundPrincipal}" is not authorized to read inbox "${agent}"`);
           }
@@ -609,7 +743,7 @@ function createMcpToolHandler(options = {}) {
         const mode = args.mode || 'auto';
 
         if (target !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', target)) {
             return deny(name, 'interrupt', target, `caller "${boundPrincipal}" is not authorized to interrupt "${target}"`);
           }
@@ -672,7 +806,7 @@ function createMcpToolHandler(options = {}) {
           : boundPrincipal;
 
         if (forAgent !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'watch', forAgent)) {
             return deny(name, 'watch', forAgent, `caller "${boundPrincipal}" is not authorized to watch inbox "${forAgent}"`);
           }
@@ -694,7 +828,7 @@ function createMcpToolHandler(options = {}) {
         const reason = args.reason || "Wake requested";
 
         if (target !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'interrupt', target)) {
             return deny(name, 'interrupt', target, `caller "${boundPrincipal}" is not authorized to wake/interrupt "${target}"`);
           }
@@ -717,7 +851,7 @@ function createMcpToolHandler(options = {}) {
           : boundPrincipal;
 
         if (forAgent !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'read', forAgent)) {
             return deny(name, 'read', forAgent, `caller "${boundPrincipal}" is not authorized to read inbox "${forAgent}"`);
           }
@@ -747,7 +881,7 @@ function createMcpToolHandler(options = {}) {
           : boundPrincipal;
 
         if (agent !== boundPrincipal) {
-          const acl = getAcl();
+          const acl = await getAcl();
           if (!isAclAuthorized(acl, boundPrincipal, 'clear', agent)) {
             return deny(name, 'clear', agent, `caller "${boundPrincipal}" is not authorized to clear inbox "${agent}"`);
           }
@@ -848,6 +982,10 @@ module.exports = {
   createMcpToolHandler,
   resolveBoundPrincipal,
   loadMcpAcl,
+  loadMcpAclAsync,
+  clearMcpAclCache,
+  DEFAULT_MCP_ACL_CACHE_TTL_MS,
+  INTERRUPT_ACL_VERIFIED,
   isAclAuthorized,
   writeMcpAclFile,
   getDefaultAclPath,

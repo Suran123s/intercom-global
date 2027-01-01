@@ -257,6 +257,7 @@ test('PiIntercomClient.handleMessage drops frames with missing/bad token, tamper
   };
   validMsg.auth = { token, hmac: computeFrameHmac(token, validMsg) };
   assert.strictEqual(client.handleMessage(validMsg), true);
+  await client.flushInboundQueue();
 
   const inboxAfter = await readInbox('pi-target', { meshDir });
   assert.strictEqual(inboxAfter.length, 1);

@@ -455,6 +455,30 @@ class PiIntercomClient {
     this.reconnectTimer = null;
     this.syncInterval = null;
     this.isSyncing = false;
+    this._inboundWriteQueue = Promise.resolve();
+    this._writeMessage = typeof options.writeMessage === 'function' ? options.writeMessage : writeMessage;
+  }
+
+  _enqueueInboundPersistence(taskFn, context = {}) {
+    const run = async () => {
+      try {
+        await taskFn();
+      } catch (err) {
+        this._recordSyncError(
+          'inbound_persist_error',
+          'handleMessage',
+          context.fromName || this.name || 'pi_intercom',
+          err
+        );
+        this._log(`[Pi Intercom Inbound Persist Error]: ${err && err.message ? err.message : err}`);
+      }
+    };
+    this._inboundWriteQueue = this._inboundWriteQueue.then(run, run);
+    return this._inboundWriteQueue;
+  }
+
+  flushInboundQueue() {
+    return this._inboundWriteQueue;
   }
 
   _log(...args) {
@@ -766,7 +790,8 @@ class PiIntercomClient {
         }
       }
 
-      // Persist to discrete global mesh inbox synchronously for immediate reader consistency
+      // Persist to discrete global mesh inbox asynchronously via a serialized per-client FIFO queue
+      // before sending the native acknowledgment.
       const envelope = new MessageEnvelope({
         sender: `pi:${fromName}`,
         recipient: this.name,
@@ -774,11 +799,14 @@ class PiIntercomClient {
         payload: { message: text },
         metadata: { source: 'pi-intercom', piSender: fromName }
       });
-      writeMessageSync(this.name, envelope, { meshDir: this.meshDir || getMeshDir() });
-
-      // Send instant native ack back over the pipe
+      const meshDir = this.meshDir || getMeshDir();
       const ackText = `[Antigravity]: Received task "${text}". Logged to active mesh queue.`;
-      this.sendMessage(fromName, ackText, msg.message?.id);
+      const replyToId = msg.message?.id;
+
+      this._enqueueInboundPersistence(async () => {
+        await this._writeMessage(this.name, envelope, { meshDir });
+        this.sendMessage(fromName, ackText, replyToId);
+      }, { fromName, messageId: envelope.id });
       return true;
     } else if (msg.type === 'session_joined') {
       if (msg.session && typeof msg.session === 'object') {
