@@ -196,52 +196,50 @@ class Interrupter {
 
     // --- Tier 3: Safe-Path File-Mesh Interrupt Flag (Zero-Loss Guarantee) ---
     const jsonRpcFallbackNeeded = mode === 'jsonrpc' && !hasLiveStream;
-    if (!httpAuthDenied && (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh)) {
+    if (!httpSuccess && !httpAuthDenied && (mode === 'mesh' || mode === 'auto' || jsonRpcFallbackNeeded || options.fallbackToMesh)) {
       details.tiersAttempted.push('mesh');
       metrics.recordInterruptOutcome('mesh', 'attempted');
       try {
-        if (!httpSuccess) {
-          const meshDir = this._explicitMeshDir || getMeshDir();
-          // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
-          const interruptEnvelope = MessageEnvelope.create({
-            sender: cleanSender,
-            recipient: cleanTarget,
-            type: 'interrupt',
-            priority: 'CRITICAL',
-            payload: {
-              action: 'ABORT_ACTIVE_TASK',
-              reason: reason || 'Immediate user redirection requested',
-              timestamp
-            }
-          });
-
-          await writeMessage(cleanTarget, interruptEnvelope, { meshDir });
-          if (!details.tiersExecuted.includes('mesh')) {
-            details.tiersExecuted.push('mesh');
+        const meshDir = this._explicitMeshDir || getMeshDir();
+        // 1. Write high-priority interrupt envelope to inbox only if not already written by daemon
+        const interruptEnvelope = MessageEnvelope.create({
+          sender: cleanSender,
+          recipient: cleanTarget,
+          type: 'interrupt',
+          priority: 'CRITICAL',
+          payload: {
+            action: 'ABORT_ACTIVE_TASK',
+            reason: reason || 'Immediate user redirection requested',
+            timestamp
           }
-          details.tiersExecuted.push('safe_path_envelope');
+        });
 
-          // 2. Write atomic interrupt flag file only if not already written by daemon
-          const dir = this.interruptsDir;
-          await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-          const flagFile = path.join(dir, `${cleanTarget}.flag`);
-          const flagContent = JSON.stringify({
-            target: cleanTarget,
-            sender: cleanSender,
-            reason,
-            timestamp,
-            active: true
-          }, null, 2);
-
-          await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
-          if (!details.tiersExecuted.includes('mesh')) {
-            details.tiersExecuted.push('mesh');
-          }
-          if (!details.tiersExecuted.includes('safe_path_flag_file')) {
-            details.tiersExecuted.push('safe_path_flag_file');
-          }
-          metrics.recordInterruptOutcome('mesh', 'succeeded');
+        await writeMessage(cleanTarget, interruptEnvelope, { meshDir });
+        if (!details.tiersExecuted.includes('mesh')) {
+          details.tiersExecuted.push('mesh');
         }
+        details.tiersExecuted.push('safe_path_envelope');
+
+        // 2. Write atomic interrupt flag file only if not already written by daemon
+        const dir = this.interruptsDir;
+        await safeMkdir(dir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+        const flagFile = path.join(dir, `${cleanTarget}.flag`);
+        const flagContent = JSON.stringify({
+          target: cleanTarget,
+          sender: cleanSender,
+          reason,
+          timestamp,
+          active: true
+        }, null, 2);
+
+        await atomicWriteFile(flagFile, flagContent, { baseDir: meshDir });
+        if (!details.tiersExecuted.includes('mesh')) {
+          details.tiersExecuted.push('mesh');
+        }
+        if (!details.tiersExecuted.includes('safe_path_flag_file')) {
+          details.tiersExecuted.push('safe_path_flag_file');
+        }
+        metrics.recordInterruptOutcome('mesh', 'succeeded');
       } catch (e) {
         details.meshError = e && e.message ? e.message : String(e);
         if (e && e.name) {

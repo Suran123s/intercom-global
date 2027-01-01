@@ -4,7 +4,15 @@ const { IntercomDaemon } = require('../src/core/daemon');
 const { createServer } = require('../src/core/server');
 const { readInbox, clearInbox } = require('../src/core/mesh');
 const { Interrupter, interruptAgent, hasInterruptFlag, consumeInterruptFlag } = require('../src/core/interrupter');
+const { metrics } = require('../src/core/metrics');
 const { withIsolatedMeshEnv, getFreePort, listenEphemeral, closeServer } = require('./helpers/isolated-env');
+
+function getInterruptCounter(tier, status) {
+  const normalized = metrics._normalizeLabels({ tier, status });
+  const key = metrics._seriesKey('intercom_controller_interrupt_total', normalized);
+  const entry = metrics.counters.get(key);
+  return entry ? entry.value : 0;
+}
 
 test('HTTP POST /api/intercom/interrupt with mode=jsonrpc (no stream) falls back to Safe-Path mesh on IntercomDaemon', async (t) => {
   withIsolatedMeshEnv(t, 'intercom-int-jsonrpc-daemon-');
@@ -126,14 +134,29 @@ for (const mode of ['auto', 'jsonrpc']) {
       return result;
     };
 
+    const beforeMeshAttempted = getInterruptCounter('mesh', 'attempted');
+    const beforeMeshSucceeded = getInterruptCounter('mesh', 'succeeded');
+
     const reason = `Online ${mode} interrupt without flag resurrection`;
     const result = await clientInterrupter.interruptAgent('alice', reason, { mode });
 
     assert.equal(result.interrupted, true);
+    assert.ok(result.details.tiersAttempted.includes('out_of_band_http_daemon'));
+    assert.ok(
+      !result.details.tiersAttempted.includes('mesh'),
+      `Expected tiersAttempted to omit 'mesh' on HTTP success for mode=${mode}, got ${JSON.stringify(result.details.tiersAttempted)}`
+    );
     assert.ok(result.details.tiersExecuted.includes('out_of_band_http_daemon'));
     assert.ok(result.details.tiersExecuted.includes('mesh'));
     assert.ok(result.details.tiersExecuted.includes('safe_path_envelope'));
     assert.ok(result.details.tiersExecuted.includes('safe_path_flag_file'));
+
+    // Daemon executed Tier 3 mesh once; client must not add an unmatched mesh attempt
+    const meshAttemptedDelta = getInterruptCounter('mesh', 'attempted') - beforeMeshAttempted;
+    const meshSucceededDelta = getInterruptCounter('mesh', 'succeeded') - beforeMeshSucceeded;
+    assert.equal(meshAttemptedDelta, 1, `Expected +1 mesh attempted (daemon only) for mode=${mode}`);
+    assert.equal(meshSucceededDelta, 1, `Expected +1 mesh succeeded (daemon only) for mode=${mode}`);
+    assert.equal(meshAttemptedDelta, meshSucceededDelta);
 
     // Target consumed the single flag written by the daemon before HTTP returned
     assert.ok(consumedDuringHttp, 'Expected target to consume flag written by daemon before HTTP returned');
@@ -159,16 +182,26 @@ for (const mode of ['auto', 'jsonrpc']) {
     const unreachablePort = await getFreePort();
     const clientInterrupter = new Interrupter({ port: unreachablePort, meshDir });
 
+    const beforeMeshAttempted = getInterruptCounter('mesh', 'attempted');
+    const beforeMeshSucceeded = getInterruptCounter('mesh', 'succeeded');
+
     const reason = `Offline ${mode} fallback interrupt`;
     const result = await clientInterrupter.interruptAgent('alice', reason, { mode });
 
     assert.equal(result.interrupted, true);
     assert.ok(result.details.tiersAttempted.includes('out_of_band_http_daemon'));
+    assert.ok(result.details.tiersAttempted.includes('mesh'));
     assert.ok(!result.details.tiersExecuted.includes('out_of_band_http_daemon'));
     assert.ok(result.details.tiersExecuted.includes('mesh'));
     assert.ok(result.details.tiersExecuted.includes('safe_path_envelope'));
     assert.ok(result.details.tiersExecuted.includes('safe_path_flag_file'));
     assert.ok(result.details.httpDaemonNotice);
+
+    const meshAttemptedDelta = getInterruptCounter('mesh', 'attempted') - beforeMeshAttempted;
+    const meshSucceededDelta = getInterruptCounter('mesh', 'succeeded') - beforeMeshSucceeded;
+    assert.equal(meshAttemptedDelta, 1, `Expected +1 mesh attempted on offline fallback for mode=${mode}`);
+    assert.equal(meshSucceededDelta, 1, `Expected +1 mesh succeeded on offline fallback for mode=${mode}`);
+    assert.equal(meshAttemptedDelta, meshSucceededDelta);
 
     // Local Tier 3 fallback wrote both envelope and flag
     const inbox = await readInbox('alice');
