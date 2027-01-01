@@ -115,7 +115,7 @@ function createDashboardHarness({ baseUrl, fetchImpl = fetch, initialToken = '' 
     'agent-count', 'agent-list', 'inbox-title', 'refresh-inbox-btn', 'read-btn', 'clear-btn',
     'message-list', 'channels-list', 'health-list', 'dlq-list', 'activity-log',
     'sr-status', 'toast-container', 's-from', 's-to', 's-msg', 'c-from', 'c-chan', 'c-msg',
-    'w-to', 'w-msg', 'w-autospawn', 'tab-inbox', 'tab-channels', 'tab-send'
+    'w-from', 'w-to', 'w-msg', 'w-autospawn', 'tab-inbox', 'tab-channels', 'tab-send'
   ];
   for (const id of ids) {
     elements.set(id, createMockElement('div', id));
@@ -813,6 +813,32 @@ test('Dashboard Agents panel shows role="alert" on initial network/401 error wit
   assert.equal(netAgentList.children.length, 1);
   assert.equal(netAgentList.children[0].classList.contains('agent-item'), true);
   assert.equal(netAgentList.children[0].dataset.agent, 'hermes');
+  assert.equal(netHarness.elements.get('agent-count').textContent, '1 agent');
+
+  // 3b. Post-load HTTP 401 after populated peers unconditionally replaces #agent-list and resets #agent-count
+  nextFetch = async () => ({ ok: false, status: 401 });
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList.children.length, 1);
+  assert.equal(netAgentList.children[0].classList.contains('error-state'), true);
+  assert.equal(netAgentList.children[0].getAttribute('role'), 'alert');
+  assert.match(collectText(netAgentList), /Authentication required/i);
+  assert.equal(netHarness.elements.get('agent-count').textContent, '0 agents');
+
+  // Recovering with the exact same peer list after 401 re-renders peers and count
+  nextFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      connectedPeers: ['hermes'],
+      registeredAgents: [],
+      mailboxes: [{ name: 'hermes', total: 2, unread: 1 }]
+    })
+  });
+  await netHarness.api.loadPeersDirect();
+  assert.equal(netAgentList.children.length, 1);
+  assert.equal(netAgentList.children[0].classList.contains('agent-item'), true);
+  assert.equal(netAgentList.children[0].dataset.agent, 'hermes');
+  assert.equal(netHarness.elements.get('agent-count').textContent, '1 agent');
 
   // 4. Initial HTTP 401 error also replaces pre-populated .empty-state with role="alert" error banner
   let authFetch = async () => ({ ok: false, status: 401 });
@@ -825,6 +851,7 @@ test('Dashboard Agents panel shows role="alert" on initial network/401 error wit
   assert.equal(authAgentList.children.length, 1);
   assert.equal(authAgentList.children[0].classList.contains('error-state'), true);
   assert.equal(authAgentList.children[0].getAttribute('role'), 'alert');
+  assert.equal(authHarness.elements.get('agent-count').textContent, '0 agents');
 
   // Recovery into empty mailbox state marks peers as loaded and preserves empty state on later transient failure
   authFetch = async () => ({
@@ -844,6 +871,23 @@ test('Dashboard Agents panel shows role="alert" on initial network/401 error wit
   await authHarness.api.loadPeersDirect();
   assert.equal(authAgentList._replaceChildrenCount, emptyStateReplaceCount, 'Transient error after initial empty-state load must preserve rendered state');
   assert.equal(authAgentList.children[0].classList.contains('empty-state'), true);
+
+  // Post-load HTTP 401 after an empty peer list also replaces #agent-list with auth-required notice and resets hasLoadedPeers
+  authFetch = async () => ({ ok: false, status: 401 });
+  await authHarness.api.loadPeersDirect();
+  assert.equal(authAgentList.children.length, 1);
+  assert.equal(authAgentList.children[0].classList.contains('error-state'), true);
+  assert.equal(authAgentList.children[0].getAttribute('role'), 'alert');
+  assert.match(collectText(authAgentList), /Authentication required/i);
+  assert.equal(authHarness.elements.get('agent-count').textContent, '0 agents');
+
+  // Transient network error after auth loss replaces auth notice because hasLoadedPeers was reset to false
+  authFetch = async () => {
+    throw new TypeError('daemon offline');
+  };
+  await authHarness.api.loadPeersDirect();
+  assert.equal(authAgentList.children[0].classList.contains('error-state'), true);
+  assert.match(collectText(authAgentList), /Unable to load agents/i);
 });
 
 function collectElements(root, predicate, out = []) {
@@ -1208,6 +1252,8 @@ test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channe
   await new Promise((r) => setTimeout(r, 30));
 
   assert.equal(collectElements(healthList, (el) => el.classList && el.classList.contains('health-ok')).length, 1);
+  assert.equal(collectElements(agentList, (el) => el.classList && el.classList.contains('agent-item')).length, 1);
+  assert.equal(harness.elements.get('agent-count').textContent, '1 agent');
   assert.match(collectText(dlqList), /Clean — no failed messages/);
   assert.match(collectText(channelsList), /Recovered channel msg/);
   assert.match(collectText(messageList), /Recovered inbox msg/);
@@ -1217,8 +1263,13 @@ test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channe
     'Recovering from HTTP 401 must not emit a false Runtime health changed announcement'
   );
 
-  // 5. clearAuthToken() pauses subsequent interval ticks and updates DLQ/Channels/Inbox to auth-required
+  // 5. clearAuthToken() pauses subsequent interval ticks and updates Agents/DLQ/Channels/Inbox to auth-required
   harness.api.clearAuthToken();
+  assert.equal(agentList.children.length, 1);
+  assert.equal(agentList.children[0].getAttribute('role'), 'alert');
+  assert.match(collectText(agentList), /Authentication required/i);
+  assert.equal(collectElements(agentList, (el) => el.classList && el.classList.contains('agent-item')).length, 0);
+  assert.equal(harness.elements.get('agent-count').textContent, '0 agents');
   assert.match(collectText(dlqList), /Authentication required/i);
   assert.match(collectText(channelsList), /Authentication required/i);
   assert.match(collectText(messageList), /Authentication required/i);
@@ -1232,6 +1283,8 @@ test('Dashboard pauses polling on HTTP 401 and guards health, peers, DLQ, channe
   harness.elements.get('btn-refresh-all').click();
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(requests.some((u) => u.includes('/api/intercom/events')), 'Manual refresh from auth-required must retry SSE');
+  assert.equal(collectElements(agentList, (el) => el.classList && el.classList.contains('agent-item')).length, 1);
+  assert.equal(harness.elements.get('agent-count').textContent, '1 agent');
   assert.match(collectText(dlqList), /Clean — no failed messages/);
   harness.api.disconnectSSE();
 
@@ -1491,5 +1544,217 @@ test('Dashboard handles HTTP 403 scoped-token responses without SSE reconnect lo
   await fallbackHarness.api.clearDLQ();
   const fallbackToasts = fallbackHarness.elements.get('toast-container').children;
   assert.match(collectText(fallbackToasts[fallbackToasts.length - 1]), /HTTP 403 Forbidden/);
+});
+
+test('Dashboard omits blank sender for agent-scoped tokens, preserves dashboard default for admin tokens, and surfaces Wake spawn failures', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-dashboard-sender-spawn-');
+  const daemon = new IntercomDaemon({ port: 0 });
+  await daemon.start();
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const adminHeaders = { Authorization: `Bearer ${daemon.authToken}` };
+
+  t.after(async () => {
+    await daemon.stop();
+  });
+
+  // Verify live-mesh-dashboard.html includes the optional #w-from input in #form-wake-agent
+  const html = fs.readFileSync(path.join(__dirname, '..', 'examples', 'live-mesh-dashboard.html'), 'utf8');
+  assert.match(html, /<form[^>]*id="form-wake-agent"[\s\S]*?<input[^>]*id="w-from"[^>]*name="from"[^>]*type="text"/i);
+
+  const aliceIssued = issueScopedToken(daemon.authToken, { scope: 'agent', agent: 'alice' });
+  const adminScopedIssued = issueScopedToken(daemon.authToken, { scope: 'admin' });
+
+  const recordedBodies = [];
+  const recordingFetch = async (url, opts = {}) => {
+    if (opts && typeof opts.body === 'string') {
+      try {
+        recordedBodies.push({ url: String(url), body: JSON.parse(opts.body) });
+      } catch {}
+    }
+    return fetch(url, opts);
+  };
+
+  // 1. Agent-scoped token with blank From succeeds on Send, Broadcast, Channel, and Wake (omitting `from`)
+  const agentHarness = createDashboardHarness({
+    baseUrl,
+    fetchImpl: recordingFetch,
+    initialToken: aliceIssued.token
+  });
+  const agentToasts = agentHarness.elements.get('toast-container');
+  const clearToasts = (container) => { container.children.length = 0; };
+
+  // Direct send with blank From
+  agentHarness.elements.get('s-from').value = '   ';
+  agentHarness.elements.get('s-to').value = 'bob';
+  agentHarness.elements.get('s-msg').value = 'Hello from scoped alice';
+  await agentHarness.api.sendMsg();
+  assert.equal(agentToasts.children.length, 1);
+  assert.equal(agentToasts.children[0].classList.contains('error'), false);
+  assert.match(collectText(agentToasts.children[0]), /Sent to BOB/);
+  assert.equal(agentHarness.elements.get('s-msg').value, '');
+  assert.equal('from' in recordedBodies[recordedBodies.length - 1].body, false, 'Agent-scoped send with blank From must omit `from`');
+
+  // Broadcast with blank From
+  clearToasts(agentToasts);
+  agentHarness.elements.get('s-from').value = '';
+  agentHarness.elements.get('s-to').value = 'bob,carol';
+  agentHarness.elements.get('s-msg').value = 'Broadcast from scoped alice';
+  await agentHarness.api.sendMsg();
+  assert.equal(agentToasts.children.length, 1);
+  assert.equal(agentToasts.children[0].classList.contains('error'), false);
+  assert.match(collectText(agentToasts.children[0]), /Sent to BOB,CAROL/);
+  assert.equal('from' in recordedBodies[recordedBodies.length - 1].body, false, 'Agent-scoped broadcast with blank From must omit `from`');
+
+  // Channel send with blank From
+  clearToasts(agentToasts);
+  agentHarness.elements.get('c-from').value = '';
+  agentHarness.elements.get('c-chan').value = '#ops';
+  agentHarness.elements.get('c-msg').value = 'Channel update from scoped alice';
+  await agentHarness.api.sendChannel();
+  assert.equal(agentToasts.children.length, 1);
+  assert.equal(agentToasts.children[0].classList.contains('error'), false);
+  assert.match(collectText(agentToasts.children[0]), /Published to #ops/);
+  assert.equal('from' in recordedBodies[recordedBodies.length - 1].body, false, 'Agent-scoped channel send with blank From must omit `from`');
+
+  // Wake send (without autoSpawn) with blank #w-from
+  clearToasts(agentToasts);
+  agentHarness.elements.get('w-from').value = '';
+  agentHarness.elements.get('w-to').value = 'bob';
+  agentHarness.elements.get('w-msg').value = 'Wake without spawn';
+  agentHarness.elements.get('w-autospawn').checked = false;
+  await agentHarness.api.wakeAgent();
+  assert.equal(agentToasts.children.length, 1);
+  assert.equal(agentToasts.children[0].classList.contains('error'), false);
+  assert.match(collectText(agentToasts.children[0]), /Wake signal dispatched to BOB/);
+  assert.equal(agentHarness.elements.get('w-msg').value, '');
+  assert.equal('from' in recordedBodies[recordedBodies.length - 1].body, false, 'Agent-scoped wake with blank From must omit `from`');
+
+  // Verify daemon bound principal.agent ("alice") on bob's inbox and #ops channel
+  const bobInboxRes = await fetch(`${baseUrl}/api/intercom/inbox?agent=bob`, { headers: adminHeaders });
+  assert.equal(bobInboxRes.status, 200);
+  const bobInbox = await bobInboxRes.json();
+  assert.equal(bobInbox.length, 3);
+  assert.ok(bobInbox.every((m) => (m.sender || m.from) === 'alice'));
+
+  const opsChanRes = await fetch(`${baseUrl}/api/intercom/channels/ops`, { headers: adminHeaders });
+  assert.equal(opsChanRes.status, 200);
+  const opsChan = await opsChanRes.json();
+  assert.equal(opsChan.length, 1);
+  assert.equal(opsChan[0].from, 'alice');
+
+  // Explicit mismatched From still sends `from` and fails with HTTP 403
+  clearToasts(agentToasts);
+  agentHarness.elements.get('s-from').value = 'mallory';
+  agentHarness.elements.get('s-to').value = 'bob';
+  agentHarness.elements.get('s-msg').value = 'Impersonation attempt';
+  await agentHarness.api.sendMsg();
+  assert.equal(recordedBodies[recordedBodies.length - 1].body.from, 'mallory');
+  assert.equal(agentToasts.children[0].classList.contains('error'), true);
+  assert.match(collectText(agentToasts.children[0]), /Forbidden/i);
+
+  // Wake with autoSpawn under agent-scoped token -> send succeeds (200), spawn fails (403) -> error toast only, #w-msg cleared
+  clearToasts(agentToasts);
+  agentHarness.elements.get('w-from').value = '';
+  agentHarness.elements.get('w-to').value = 'bob';
+  agentHarness.elements.get('w-msg').value = 'Wake with forbidden spawn';
+  agentHarness.elements.get('w-autospawn').checked = true;
+  await agentHarness.api.wakeAgent();
+  assert.equal(agentToasts.children.length, 1, 'Failed spawn must emit only an error toast, never a green success toast');
+  assert.equal(agentToasts.children[0].classList.contains('error'), true);
+  assert.equal(agentToasts.children[0].getAttribute('role'), 'alert');
+  assert.match(collectText(agentToasts.children[0]), /Wake sent to BOB, but auto-spawn failed:/i);
+  assert.match(collectText(agentToasts.children[0]), /Forbidden/i);
+  assert.equal(agentHarness.elements.get('w-msg').value, '', '#w-msg must be cleared after send succeeds even when spawn fails');
+  assert.match(collectText(agentHarness.elements.get('activity-log')), /auto-spawn failed/i);
+
+  // Defensive #w-from absence in DOM still treats From as blank
+  agentHarness.elements.delete('w-from');
+  clearToasts(agentToasts);
+  agentHarness.elements.get('w-to').value = 'carol';
+  agentHarness.elements.get('w-msg').value = 'Wake without w-from element';
+  agentHarness.elements.get('w-autospawn').checked = false;
+  await agentHarness.api.wakeAgent();
+  assert.equal(agentToasts.children.length, 1);
+  assert.equal(agentToasts.children[0].classList.contains('error'), false);
+  assert.equal('from' in recordedBodies[recordedBodies.length - 1].body, false);
+
+  // 2. Admin tokens (master + admin-scoped) preserve 'dashboard' default when From is blank
+  for (const token of [daemon.authToken, adminScopedIssued.token]) {
+    const adminHarness = createDashboardHarness({
+      baseUrl,
+      fetchImpl: recordingFetch,
+      initialToken: token
+    });
+    const adminToasts = adminHarness.elements.get('toast-container');
+
+    adminHarness.elements.get('s-from').value = '';
+    adminHarness.elements.get('s-to').value = 'dave';
+    adminHarness.elements.get('s-msg').value = 'Admin direct';
+    await adminHarness.api.sendMsg();
+    assert.equal(adminToasts.children[0].classList.contains('error'), false);
+    assert.equal(recordedBodies[recordedBodies.length - 1].body.from, 'dashboard');
+
+    clearToasts(adminToasts);
+    adminHarness.elements.get('c-from').value = '';
+    adminHarness.elements.get('c-chan').value = 'admin-chan';
+    adminHarness.elements.get('c-msg').value = 'Admin channel';
+    await adminHarness.api.sendChannel();
+    assert.equal(adminToasts.children[0].classList.contains('error'), false);
+    assert.equal(recordedBodies[recordedBodies.length - 1].body.from, 'dashboard');
+
+    clearToasts(adminToasts);
+    adminHarness.elements.get('w-from').value = '';
+    adminHarness.elements.get('w-to').value = 'unknown-spawn-profile-xyz';
+    adminHarness.elements.get('w-msg').value = 'Admin wake with failing spawn';
+    adminHarness.elements.get('w-autospawn').checked = true;
+    await adminHarness.api.wakeAgent();
+    assert.equal(adminToasts.children.length, 1, 'HTTP 500 from /api/intercom/spawn must show error toast only');
+    assert.equal(adminToasts.children[0].classList.contains('error'), true);
+    assert.match(collectText(adminToasts.children[0]), /Wake sent to UNKNOWN-SPAWN-PROFILE-XYZ, but auto-spawn failed:/i);
+    assert.equal(adminHarness.elements.get('w-msg').value, '');
+  }
+
+  // 3. HTTP 401 and network rejection on /api/intercom/spawn enter auth-required state / show error toast
+  let spawnMode = '401';
+  const mockSpawnHarness = createDashboardHarness({
+    baseUrl,
+    initialToken: daemon.authToken,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/intercom/send')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'delivered' }) };
+      }
+      if (u.includes('/api/intercom/spawn')) {
+        if (spawnMode === '401') {
+          return { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) };
+        }
+        throw new TypeError('spawn network down');
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    }
+  });
+  mockSpawnHarness.api.renderAgents([{ name: 'bob', total: 1, unread: 1, online: true }]);
+  assert.equal(mockSpawnHarness.elements.get('agent-count').textContent, '1 agent');
+
+  mockSpawnHarness.elements.get('w-to').value = 'bob';
+  mockSpawnHarness.elements.get('w-msg').value = 'Wake 401 spawn';
+  mockSpawnHarness.elements.get('w-autospawn').checked = true;
+  await mockSpawnHarness.api.wakeAgent();
+  const mockToasts = mockSpawnHarness.elements.get('toast-container');
+  assert.equal(mockToasts.children.length, 1);
+  assert.equal(mockToasts.children[0].classList.contains('error'), true);
+  assert.match(mockSpawnHarness.elements.get('conn-badge').textContent, /Auth Required/);
+  assert.equal(mockSpawnHarness.elements.get('agent-count').textContent, '0 agents');
+  assert.match(collectText(mockSpawnHarness.elements.get('agent-list')), /Authentication required/i);
+  assert.equal(mockSpawnHarness.elements.get('w-msg').value, '');
+
+  spawnMode = 'network';
+  mockToasts.children.length = 0;
+  mockSpawnHarness.elements.get('w-msg').value = 'Wake network error spawn';
+  await mockSpawnHarness.api.wakeAgent();
+  assert.equal(mockToasts.children.length, 1);
+  assert.equal(mockToasts.children[0].classList.contains('error'), true);
+  assert.match(collectText(mockToasts.children[0]), /spawn network down/i);
+  assert.equal(mockSpawnHarness.elements.get('w-msg').value, '');
 });
 
