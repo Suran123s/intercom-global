@@ -823,6 +823,29 @@ class PiIntercomClient {
     return targets;
   }
 
+  _formatEnvelopeText(m) {
+    if (!m || typeof m !== 'object') return '';
+    const text = m.message
+      || (m.payload && (m.payload.message || m.payload.text))
+      || (typeof m.payload === 'string' ? m.payload : '');
+    if (text) return text;
+    if (m.type !== 'interrupt') return '';
+
+    const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
+    const action = typeof payload.action === 'string' ? payload.action.trim() : '';
+    const reason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
+    if (action && reason) {
+      return `[INTERRUPT] ${action}: ${reason}`;
+    }
+    if (action) {
+      return `[INTERRUPT] ${action}`;
+    }
+    if (reason) {
+      return `[INTERRUPT] ${reason}`;
+    }
+    return '[INTERRUPT]';
+  }
+
   _recordSyncError(event, operation, key, err) {
     if (!this._errorLogThrottler) {
       this._errorLogThrottler = createErrorLogThrottler();
@@ -878,9 +901,7 @@ class PiIntercomClient {
             const sender = rawSender.trim();
             if (sender === this.name || sender.startsWith('pi:')) continue;
 
-            const text = m.message
-              || (m.payload && (m.payload.message || m.payload.text))
-              || (typeof m.payload === 'string' ? m.payload : '');
+            const text = this._formatEnvelopeText(m);
             if (!text) continue;
 
             const sentMsgId = this.sendMessage(target, `[From ${sender.toUpperCase()}]: ${text}`);

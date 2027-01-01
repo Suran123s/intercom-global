@@ -10,6 +10,7 @@ const {
 } = require('../src/bridges/pi-intercom');
 const { writeMessage, readInbox } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
+const { Interrupter } = require('../src/core/interrupter');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 function decodeFrames(buffers) {
@@ -262,4 +263,185 @@ test('PiIntercomClient.handleMessage drops frames with missing/bad token, tamper
   assert.strictEqual(inboxAfter.length, 1);
   assert.strictEqual(inboxAfter[0].sender, 'pi:pi-legit');
   assert.strictEqual(inboxAfter[0].payload.message, 'legit payload');
+});
+
+test('PiIntercomClient.syncOnce formats and forwards file-mesh interrupt envelopes from Interrupter.interruptAgent', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-pi-interrupt-');
+  const writtenBuffers = [];
+
+  const client = new PiIntercomClient({
+    name: 'pi-bridge',
+    allowedPeers: ['pi-worker'],
+    meshDir,
+    brokerToken: 'test-token-interrupt',
+    logger: () => {}
+  });
+  t.after(() => client.disconnect());
+
+  const interrupter = new Interrupter({ meshDir });
+  const result = await interrupter.interruptAgent('pi-worker', 'Stop active build immediately', {
+    mode: 'mesh',
+    sender: 'supervisor'
+  });
+  assert.strictEqual(result.interrupted, true);
+  assert.strictEqual((await readInbox('pi-worker', { meshDir })).length, 1);
+
+  client.connected = true;
+  client.socket = {
+    destroyed: false,
+    writable: true,
+    write: (buf) => { writtenBuffers.push(buf); return true; },
+    removeAllListeners: () => {},
+    destroy: () => {}
+  };
+
+  await client.syncOnce();
+
+  const frames = decodeFrames(writtenBuffers).filter(f => f.type === 'send');
+  assert.strictEqual(frames.length, 1, 'Expected interrupt envelope to be forwarded as a send frame');
+  assert.strictEqual(frames[0].to, 'pi-worker');
+  assert.strictEqual(
+    frames[0].message.content.text,
+    '[From SUPERVISOR]: [INTERRUPT] ABORT_ACTIVE_TASK: Stop active build immediately'
+  );
+  assert.strictEqual((await readInbox('pi-worker', { meshDir })).length, 0, 'Interrupt envelope should be acknowledged after forwarding');
+});
+
+test('PiIntercomClient.syncOnce handles partial/empty interrupt payloads and skips empty non-interrupt envelopes', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-pi-interrupt-fallback-');
+  const writtenBuffers = [];
+
+  const client = new PiIntercomClient({
+    name: 'pi-bridge',
+    allowedPeers: ['pi-worker'],
+    meshDir,
+    brokerToken: 'test-token-fallback',
+    logger: () => {}
+  });
+  t.after(() => client.disconnect());
+
+  // 1. Interrupt with action only (blank reason)
+  await writeMessage('pi-worker', MessageEnvelope.create({
+    sender: 'ops',
+    recipient: 'pi-worker',
+    type: 'interrupt',
+    payload: { action: 'PAUSE_TASK', reason: '   ' }
+  }), { meshDir });
+
+  // 2. Interrupt with reason only (missing action)
+  await writeMessage('pi-worker', MessageEnvelope.create({
+    sender: 'ops',
+    recipient: 'pi-worker',
+    type: 'interrupt',
+    payload: { reason: 'User requested pause' }
+  }), { meshDir });
+
+  // 3. Interrupt with empty payload -> [INTERRUPT] fallback
+  await writeMessage('pi-worker', MessageEnvelope.create({
+    sender: 'ops',
+    recipient: 'pi-worker',
+    type: 'interrupt',
+    payload: {}
+  }), { meshDir });
+
+  // 4. Interrupt with explicit payload.message -> keeps existing extraction precedence
+  await writeMessage('pi-worker', MessageEnvelope.create({
+    sender: 'ops',
+    recipient: 'pi-worker',
+    type: 'interrupt',
+    payload: { message: 'Explicit interrupt message', action: 'ABORT_ACTIVE_TASK', reason: 'Ignored' }
+  }), { meshDir });
+
+  // 5. Non-interrupt envelope with no message/text -> must be skipped and left unacked
+  const emptyNonInterrupt = MessageEnvelope.create({
+    sender: 'ops',
+    recipient: 'pi-worker',
+    type: 'task_dispatch',
+    payload: { action: 'ABORT_ACTIVE_TASK', reason: 'Should not forward' }
+  });
+  await writeMessage('pi-worker', emptyNonInterrupt, { meshDir });
+
+  // Unit-check missing payload edge case directly on helper
+  assert.strictEqual(client._formatEnvelopeText({ type: 'interrupt' }), '[INTERRUPT]');
+  assert.strictEqual(client._formatEnvelopeText({ type: 'interrupt', payload: null }), '[INTERRUPT]');
+  assert.strictEqual(client._formatEnvelopeText({ type: 'task_dispatch', payload: {} }), '');
+  assert.strictEqual(client._formatEnvelopeText(null), '');
+
+  client.connected = true;
+  client.socket = {
+    destroyed: false,
+    writable: true,
+    write: (buf) => { writtenBuffers.push(buf); return true; },
+    removeAllListeners: () => {},
+    destroy: () => {}
+  };
+
+  await client.syncOnce();
+
+  const forwardedTexts = decodeFrames(writtenBuffers)
+    .filter(f => f.type === 'send')
+    .map(f => f.message.content.text);
+
+  assert.strictEqual(forwardedTexts.length, 4, 'Expected all 4 interrupt envelopes to be forwarded and empty non-interrupt skipped');
+  assert.ok(forwardedTexts.includes('[From OPS]: [INTERRUPT] PAUSE_TASK'));
+  assert.ok(forwardedTexts.includes('[From OPS]: [INTERRUPT] User requested pause'));
+  assert.ok(forwardedTexts.includes('[From OPS]: [INTERRUPT]'));
+  assert.ok(forwardedTexts.includes('[From OPS]: Explicit interrupt message'));
+
+  const remaining = await readInbox('pi-worker', { meshDir });
+  assert.strictEqual(remaining.length, 1, 'Empty non-interrupt envelope must remain unacknowledged');
+  assert.strictEqual(remaining[0].id, emptyNonInterrupt.id);
+});
+
+test('PiIntercomClient.syncOnce leaves interrupt unacknowledged on failed writeFrame and retries on next tick', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-pi-interrupt-retry-');
+  const writtenBuffers = [];
+
+  const client = new PiIntercomClient({
+    name: 'pi-bridge',
+    allowedPeers: ['pi-worker'],
+    meshDir,
+    brokerToken: 'test-token-retry',
+    logger: () => {}
+  });
+  t.after(() => client.disconnect());
+
+  const interrupter = new Interrupter({ meshDir });
+  await interrupter.interruptAgent('pi-worker', 'Retry after reconnect', {
+    mode: 'mesh',
+    sender: 'supervisor'
+  });
+
+  // 1. First sync tick with closed/non-writable socket -> writeFrame fails, envelope stays unread
+  client.connected = true;
+  client.socket = {
+    destroyed: true,
+    writable: false,
+    write: () => { throw new Error('socket closed'); },
+    removeAllListeners: () => {},
+    destroy: () => {}
+  };
+
+  await client.syncOnce();
+  assert.strictEqual(writtenBuffers.length, 0);
+  assert.strictEqual((await readInbox('pi-worker', { meshDir })).length, 1, 'Interrupt must stay unread when writeFrame fails');
+
+  // 2. Second sync tick with healthy socket -> interrupt is forwarded and acknowledged
+  client.socket = {
+    destroyed: false,
+    writable: true,
+    write: (buf) => { writtenBuffers.push(buf); return true; },
+    removeAllListeners: () => {},
+    destroy: () => {}
+  };
+
+  await client.syncOnce();
+
+  const frames = decodeFrames(writtenBuffers).filter(f => f.type === 'send');
+  assert.strictEqual(frames.length, 1);
+  assert.strictEqual(
+    frames[0].message.content.text,
+    '[From SUPERVISOR]: [INTERRUPT] ABORT_ACTIVE_TASK: Retry after reconnect'
+  );
+  assert.strictEqual((await readInbox('pi-worker', { meshDir })).length, 0, 'Interrupt should be acknowledged after successful retry');
 });
