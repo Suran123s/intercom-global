@@ -5,7 +5,55 @@ const { performance } = require('perf_hooks');
 const { createIsolatedMeshEnv } = require('./helpers/isolated-env');
 const { listActiveMailboxes } = require('../src/core/mesh');
 
-async function runBenchmark() {
+function parsePositiveNumber(val, fallback) {
+  if (val === undefined || val === null || String(val).trim() === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function resolveThresholds(overrides = {}, env = process.env) {
+  const isCI = Boolean(env.CI || env.NODE_V8_COVERAGE);
+  return {
+    maxAvgMs: parsePositiveNumber(
+      overrides.maxAvgMs ?? env.MESH_MAX_AVG_MS,
+      isCI ? 150 : 80
+    ),
+    maxRunMs: parsePositiveNumber(
+      overrides.maxRunMs ?? env.MESH_MAX_RUN_MS,
+      isCI ? 300 : 150
+    ),
+    minOpsPerSec: parsePositiveNumber(
+      overrides.minOpsPerSec ?? env.MESH_MIN_OPS_PER_SEC,
+      isCI ? 6 : 12
+    )
+  };
+}
+
+function evaluateThresholds(metrics, thresholds) {
+  const violations = [];
+  if (metrics.avg > thresholds.maxAvgMs) {
+    violations.push(
+      `avg (${metrics.avg.toFixed(2)}ms) exceeded maxAvgMs (${thresholds.maxAvgMs}ms)`
+    );
+  }
+  if (metrics.max > thresholds.maxRunMs) {
+    violations.push(
+      `max (${metrics.max.toFixed(2)}ms) exceeded maxRunMs (${thresholds.maxRunMs}ms)`
+    );
+  }
+  if (metrics.opsPerSec < thresholds.minOpsPerSec) {
+    violations.push(
+      `opsPerSec (${metrics.opsPerSec.toFixed(2)}/s) fell below minOpsPerSec (${thresholds.minOpsPerSec}/s)`
+    );
+  }
+  return {
+    passed: violations.length === 0,
+    thresholds,
+    violations
+  };
+}
+
+async function runBenchmark(options = {}) {
   const iso = createIsolatedMeshEnv('intercom-mesh-bench-');
   const NUM_MAILBOXES = 50;
   const MESSAGES_PER_MAILBOX = 10;
@@ -50,24 +98,49 @@ async function runBenchmark() {
       times.push(end - start);
     }
 
-    const avg = times.reduce((a, b) => a + b, 0) / iterations;
+    const totalMs = times.reduce((a, b) => a + b, 0);
+    const avg = totalMs / iterations;
     const min = Math.min(...times);
     const max = Math.max(...times);
-    console.log(`[BENCHMARK] Mesh listActiveMailboxes (${warmup.length} mailboxes, ${MESSAGES_PER_MAILBOX} msgs/mailbox)`);
-    console.log(`[BENCHMARK] Average execution time over ${iterations} runs: ${avg.toFixed(2)} ms`);
-    console.log(`[BENCHMARK] Min: ${min.toFixed(2)} ms, Max: ${max.toFixed(2)} ms`);
+    const opsPerSec = iterations / Math.max(totalMs / 1000, 1e-6);
 
-    return { mailboxes: warmup.length, iterations, avg, min, max, isolatedMeshDir: iso.meshDir };
+    const thresholds = resolveThresholds(options.thresholds);
+    const evaluation = evaluateThresholds({ avg, min, max, opsPerSec }, thresholds);
+
+    console.log(`[BENCHMARK] Mesh listActiveMailboxes (${warmup.length} mailboxes, ${MESSAGES_PER_MAILBOX} msgs/mailbox)`);
+    console.log(`[BENCHMARK] Average execution time over ${iterations} runs: ${avg.toFixed(2)} ms (${opsPerSec.toFixed(1)} ops/sec)`);
+    console.log(`[BENCHMARK] Min: ${min.toFixed(2)} ms, Max: ${max.toFixed(2)} ms`);
+    console.log(`[BENCHMARK] Mesh thresholds: ${evaluation.passed ? 'PASS' : 'FAIL'}`);
+
+    return {
+      mailboxes: warmup.length,
+      iterations,
+      avg,
+      min,
+      max,
+      opsPerSec,
+      thresholds: evaluation.thresholds,
+      passed: evaluation.passed,
+      violations: evaluation.violations,
+      isolatedMeshDir: iso.meshDir
+    };
   } finally {
     iso.cleanup();
   }
 }
 
 if (require.main === module) {
-  runBenchmark().catch((err) => {
-    console.error('[BENCHMARK] Mesh benchmark failed:', err);
-    process.exit(1);
-  });
+  runBenchmark()
+    .then((result) => {
+      if (!result.passed) {
+        console.error('[MESH BENCHMARK THRESHOLD BREACH]', result.violations.join('; '));
+        process.exitCode = 1;
+      }
+    })
+    .catch((err) => {
+      console.error('[BENCHMARK] Mesh benchmark failed:', err);
+      process.exitCode = 1;
+    });
 }
 
-module.exports = { runBenchmark };
+module.exports = { runBenchmark, resolveThresholds, evaluateThresholds };

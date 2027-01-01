@@ -1,19 +1,25 @@
 // test/e2e-opencode-hermes.js - Live Verification of OpenCode & Hermes Multi-Agent Communication
 const http = require('http');
+const path = require('path');
 const assert = require('assert');
-const { createIsolatedMeshEnv, listenEphemeral, closeServer } = require('./helpers/isolated-env');
+const { createIsolatedMeshEnv, getFreePort, listenEphemeral, closeServer } = require('./helpers/isolated-env');
 
 async function runVerification() {
-  const iso = createIsolatedMeshEnv('intercom-e2e-');
+  const intercomPort = await getFreePort();
+  const iso = createIsolatedMeshEnv('intercom-e2e-', { port: intercomPort });
   const prevOpencodePort = process.env.OPENCODE_PORT;
   const prevHermesPort = process.env.HERMES_PORT;
   const prevOpencodeUrl = process.env.OPENCODE_URL;
   const prevHermesUrl = process.env.HERMES_URL;
+  const prevPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
 
   let opencodeServer;
   let hermesServer;
 
   try {
+    const isolatedPiAgentDir = path.join(iso.root, 'pi-agent');
+    process.env.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+
     console.log('🧪 [STARTING LIVE VERIFICATION OF OPENCODE & HERMES AGENT MESH]...\n');
 
     let opencodePromptReceived = null;
@@ -81,6 +87,26 @@ async function runVerification() {
     console.log(`- Hermes Gateway Status: ${health.services.hermesGateway.status}`);
     assert.strictEqual(health.services.opencodeApi.status, 'ONLINE');
     assert.strictEqual(health.services.hermesGateway.status, 'ONLINE');
+    assert.strictEqual(
+      health.services.intercomDaemon.port,
+      intercomPort,
+      `Expected intercomDaemon.port (${health.services.intercomDaemon.port}) to match isolated ephemeral port (${intercomPort})`
+    );
+    const brokerTarget = String(health.services.piBroker.target || '');
+    if (process.platform === 'win32') {
+      const rootSegment = path.basename(iso.root).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      assert.ok(
+        brokerTarget.toLowerCase().includes(rootSegment),
+        `Expected piBroker.target (${brokerTarget}) to be isolated under ${iso.root}`
+      );
+    } else {
+      const resolvedRoot = path.resolve(iso.root);
+      const resolvedTarget = path.resolve(brokerTarget);
+      assert.ok(
+        resolvedTarget.startsWith(resolvedRoot + path.sep),
+        `Expected piBroker.target (${resolvedTarget}) to resolve inside ${resolvedRoot}`
+      );
+    }
 
     // 4. Test AutoWake Prompt Injection into OpenCode
     console.log('\n⚡ 4. Sending Auto-Wake Prompt Injection to OpenCode...');
@@ -132,11 +158,16 @@ async function runVerification() {
     if (prevHermesPort === undefined) delete process.env.HERMES_PORT; else process.env.HERMES_PORT = prevHermesPort;
     if (prevOpencodeUrl === undefined) delete process.env.OPENCODE_URL; else process.env.OPENCODE_URL = prevOpencodeUrl;
     if (prevHermesUrl === undefined) delete process.env.HERMES_URL; else process.env.HERMES_URL = prevHermesUrl;
+    if (prevPiCodingAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prevPiCodingAgentDir;
     iso.cleanup();
   }
 }
 
-runVerification().catch(err => {
-  console.error('\n❌ Verification Failed:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  runVerification().catch(err => {
+    console.error('\n❌ Verification Failed:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { runVerification };
