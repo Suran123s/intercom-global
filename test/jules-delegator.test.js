@@ -20,6 +20,7 @@ const {
   dispatchTask,
   readLedger,
   writeLedger,
+  getJulesLimits,
   getLedgerPath,
   FileBoundaryExceededError,
   PartialDispatchError,
@@ -1105,4 +1106,121 @@ test('jules-delegator: checkQuota syncRemote retains active sessions when titles
   assert.deepStrictEqual(ids, ['s_live_cancel_repo', 's_live_done_title']);
   assert.strictEqual(ledger.activeSessions.find((s) => s.id === 's_live_done_title').status, 'EXECUTING');
   assert.strictEqual(ledger.activeSessions.find((s) => s.id === 's_live_cancel_repo').status, 'PLANNING');
+});
+
+// --- Group 19: Strictly Positive MAX_FILES Guard, Config Validation & partitionFiles Safety ---
+test('jules-delegator: enforces positive MAX_FILES from env and jules.config.json, guards partitionFiles, and preserves zero TTLs', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-jules-max-files-guard-');
+  const baseDir = path.dirname(meshDir);
+  const cfgPath = path.join(baseDir, 'jules.config.json');
+
+  const envKeys = [
+    'JULES_MAX_FILES',
+    'JULES_MAX_CONCURRENT_SESSIONS',
+    'JULES_MAX_DAILY_SESSIONS',
+    'JULES_HEAVY_LOC_THRESHOLD',
+    'JULES_EXTENSIVE_TEST_THRESHOLD',
+    'JULES_SESSION_TTL_MS',
+    'JULES_RESERVATION_TTL_MS'
+  ];
+  const prevEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+
+  t.after(() => {
+    for (const k of envKeys) {
+      if (prevEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevEnv[k];
+    }
+  });
+
+  const writeConfig = (obj) => {
+    fs.writeFileSync(cfgPath, JSON.stringify(obj), { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(cfgPath, 0o600);
+  };
+
+  // 1. Invalid JULES_MAX_FILES env values fall back to JULES_LIMITS.MAX_FILES
+  for (const badEnv of ['0', '-1', '-5', '1.5', 'NaN', 'Infinity', 'abc', '   ']) {
+    process.env.JULES_MAX_FILES = badEnv;
+    assert.strictEqual(
+      getJulesLimits().MAX_FILES,
+      JULES_LIMITS.MAX_FILES,
+      `Expected JULES_MAX_FILES=${JSON.stringify(badEnv)} to fall back to default`
+    );
+  }
+
+  // validateFileBoundary with autoPartition=true does not hang or OOM under JULES_MAX_FILES=0
+  process.env.JULES_MAX_FILES = '0';
+  assert.deepStrictEqual(validateFileBoundary(['src/a.js'], true), [['src/a.js']]);
+  assert.deepStrictEqual(
+    validateFileBoundary(['src/a.js', 'src/b.js', 'src/c.js', 'src/d.js'], true),
+    [['src/a.js', 'src/b.js', 'src/c.js'], ['src/d.js']]
+  );
+
+  // Valid positive JULES_MAX_FILES still works
+  process.env.JULES_MAX_FILES = '2';
+  assert.strictEqual(getJulesLimits().MAX_FILES, 2);
+  assert.deepStrictEqual(
+    validateFileBoundary(['src/a.js', 'src/b.js', 'src/c.js'], true),
+    [['src/a.js', 'src/b.js'], ['src/c.js']]
+  );
+  delete process.env.JULES_MAX_FILES;
+
+  // 2. Invalid jules.config.json MAX_FILES values fall back safely to JULES_LIMITS.MAX_FILES
+  for (const badCfgVal of [0, -1, 1.5, '0', '1.5', 'NaN', 'Infinity', true, null]) {
+    writeConfig({ MAX_FILES: badCfgVal });
+    assert.strictEqual(
+      getJulesLimits().MAX_FILES,
+      JULES_LIMITS.MAX_FILES,
+      `Expected config MAX_FILES=${JSON.stringify(badCfgVal)} to fall back to default`
+    );
+  }
+
+  // Invalid env falls back to valid jules.config.json MAX_FILES
+  writeConfig({ MAX_FILES: 4 });
+  process.env.JULES_MAX_FILES = '0';
+  assert.strictEqual(getJulesLimits().MAX_FILES, 4);
+  delete process.env.JULES_MAX_FILES;
+
+  // Remaining numeric fields in jules.config.json accept 0 and reject invalid values
+  writeConfig({
+    MAX_FILES: 0,
+    MAX_CONCURRENT_SESSIONS: 0,
+    MAX_DAILY_SESSIONS: -5,
+    HEAVY_LOC_THRESHOLD: 1.5,
+    EXTENSIVE_TEST_THRESHOLD: 'not-a-number'
+  });
+  const cfgLimits = getJulesLimits();
+  assert.strictEqual(cfgLimits.MAX_FILES, JULES_LIMITS.MAX_FILES);
+  assert.strictEqual(cfgLimits.MAX_CONCURRENT_SESSIONS, 0);
+  assert.strictEqual(cfgLimits.MAX_DAILY_SESSIONS, JULES_LIMITS.MAX_DAILY_SESSIONS);
+  assert.strictEqual(cfgLimits.HEAVY_LOC_THRESHOLD, JULES_LIMITS.HEAVY_LOC_THRESHOLD);
+  assert.strictEqual(cfgLimits.EXTENSIVE_TEST_THRESHOLD, JULES_LIMITS.EXTENSIVE_TEST_THRESHOLD);
+  fs.unlinkSync(cfgPath);
+
+  // 3. Direct partitionFiles calls with non-positive or non-integer maxPerChunk throw RangeError
+  for (const badChunk of [0, -1, 1.5, NaN, Infinity, -Infinity, '2', null]) {
+    assert.throws(
+      () => partitionFiles(['src/a.js', 'src/b.js'], badChunk),
+      (err) => err instanceof RangeError,
+      `Expected partitionFiles with maxPerChunk=${String(badChunk)} to throw RangeError`
+    );
+  }
+
+  // Valid empty-array and non-array calls still return []
+  assert.deepStrictEqual(partitionFiles([]), []);
+  assert.deepStrictEqual(partitionFiles(null), []);
+  assert.deepStrictEqual(partitionFiles(undefined, 2), []);
+
+  // 4. JULES_SESSION_TTL_MS=0 preservation (disables stale session pruning)
+  process.env.JULES_SESSION_TTL_MS = '0';
+  const staleLedger = {
+    dailyDate: new Date().toISOString().slice(0, 10),
+    dailyCount: 1,
+    activeSessions: [
+      { id: 's_very_old', startedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() }
+    ]
+  };
+  assert.strictEqual(pruneStaleSessions(staleLedger), false);
+  assert.strictEqual(staleLedger.activeSessions.length, 1);
+  assert.strictEqual(staleLedger.activeSessions[0].id, 's_very_old');
 });
