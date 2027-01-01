@@ -228,6 +228,7 @@ let slashMenuDismissed = false;
 let scrollOffset       = 0;
 let selectedMessageIndex = -1;
 let ensureSelectedMessageVisible = false;
+let ensureSelectedPeerVisible = false;
 let peerFilterActive   = false;
 let peerFilterQuery    = "";
 let peerFilterCursor   = 0;
@@ -447,6 +448,15 @@ function clipAnsi(str, maxCols) {
     }
   }
   return hasStyle ? `${out}${A.reset}` : out;
+}
+
+function truncatePlainText(str, maxCols) {
+  const text = String(str || "");
+  const limit = Math.max(0, Math.floor(maxCols || 0));
+  if (limit === 0 || !text) return "";
+  if (stringWidth(text) <= limit) return text;
+  if (limit === 1) return "…";
+  return `${clipAnsi(text, limit - 1)}…`;
 }
 
 function padEnd(str, targetLen, char = " ") {
@@ -867,6 +877,9 @@ function unregisterStdinListeners() {
 }
 
 function scheduleResizeRefresh(delayMs = 30) {
+  if (activeNav === 3) {
+    ensureSelectedPeerVisible = true;
+  }
   if (resizeDebounceTimer) {
     try { clearTimeout(resizeDebounceTimer); } catch {}
   }
@@ -1249,6 +1262,7 @@ function switchSubTab(indexOrId) {
   scrollOffset = 0;
   selectedMessageIndex = -1;
   ensureSelectedMessageVisible = false;
+  ensureSelectedPeerVisible = false;
   if (!tab || tab.kind === "home") {
     activeNav = 0;
     lastNonHelpNav = 0;
@@ -1434,6 +1448,10 @@ function renderTopBar(cols) {
       return {
         index: i,
         tab,
+        safeLabel,
+        unread: 0,
+        unreadPlain: "",
+        unreadStyled: "",
         closable: false,
         isActive,
         text,
@@ -1449,6 +1467,10 @@ function renderTopBar(cols) {
     return {
       index: i,
       tab,
+      safeLabel,
+      unread,
+      unreadPlain,
+      unreadStyled,
       closable: true,
       isActive,
       mainStyled: `[ ${safeLabel}${unreadStyled} `,
@@ -1460,6 +1482,46 @@ function renderTopBar(cols) {
       pillFg
     };
   });
+
+  const fitTabSpecToWidth = (spec, maxW) => {
+    if (spec.totalW <= maxW) return spec;
+    if (!spec.closable) {
+      const labelBudget = maxW - 4; // "[ " (2) + " ]" (2)
+      if (labelBudget < 1) return null;
+      const truncLabel = truncatePlainText(spec.safeLabel, labelBudget);
+      const text = `[ ${truncLabel} ]`;
+      return {
+        ...spec,
+        text,
+        totalW: stringWidth(text)
+      };
+    }
+    const closeW = spec.closeW;
+    // Drop unread badge first before truncating safeLabel
+    if (spec.unread > 0) {
+      const noBadgeMainPlain = `[ ${spec.safeLabel} `;
+      const noBadgeMainW = stringWidth(noBadgeMainPlain);
+      if (noBadgeMainW + closeW <= maxW) {
+        return {
+          ...spec,
+          mainStyled: noBadgeMainPlain,
+          mainW: noBadgeMainW,
+          totalW: noBadgeMainW + closeW
+        };
+      }
+    }
+    const labelBudget = maxW - 3 - closeW; // "[ " (2) + " " (1) + "× ]" (3)
+    if (labelBudget < 1) return null;
+    const truncLabel = truncatePlainText(spec.safeLabel, labelBudget);
+    const mainPlain = `[ ${truncLabel} `;
+    const mainW = stringWidth(mainPlain);
+    return {
+      ...spec,
+      mainStyled: mainPlain,
+      mainW,
+      totalW: mainW + closeW
+    };
+  };
 
   // Check if all sub-tabs + [ + New ] fit without overflow
   const totalNeededCols = 1 + tabSpecs.reduce((acc, s) => acc + s.totalW + 1, 0) + newW;
@@ -1516,7 +1578,28 @@ function renderTopBar(cols) {
   }
 
   for (let i = winStart; i < winEnd; i++) {
-    const spec = tabSpecs[i];
+    let spec = tabSpecs[i];
+    if (i === winStart) {
+      const hardBudget = maxLeftCols - leftPlainCol;
+      const needsNext = hasOverflow && winEnd < tabSpecs.length;
+      const nextReserve = needsNext ? 4 : 0; // "[▶] "
+      const minPillW = spec.closable ? (3 + spec.closeW + 1) : 5;
+      const exceedsFull = leftPlainCol + spec.totalW > maxLeftCols;
+      const crowdsControls = hasOverflow && (leftPlainCol + spec.totalW + 1 + nextReserve + newW > maxLeftCols);
+      if (exceedsFull || crowdsControls) {
+        const idealWithBoth = maxLeftCols - leftPlainCol - 1 - nextReserve - newW;
+        const idealWithNext = maxLeftCols - leftPlainCol - 1 - nextReserve;
+        let firstBudget = hardBudget;
+        if (idealWithBoth >= minPillW) {
+          firstBudget = idealWithBoth;
+        } else if (idealWithNext >= minPillW) {
+          firstBudget = idealWithNext;
+        }
+        const fitted = fitTabSpecToWidth(spec, firstBudget);
+        if (!fitted) break;
+        spec = fitted;
+      }
+    }
     if (!spec.closable) {
       if (leftPlainCol + spec.totalW > maxLeftCols) break;
       registerHitbox(row, leftPlainCol, leftPlainCol + spec.totalW - 1, "switch_subtab", { index: spec.index, id: spec.tab.id });
@@ -2351,6 +2434,52 @@ function renderThreadAndComposer(mainWidth, bodyHeight, screenStartRow, isChanne
 // ─────────────────────────────────────────────────────────────────
 //  PEERS, INFO, SETTINGS, HELP & ACTIVITY VIEWS
 // ─────────────────────────────────────────────────────────────────
+function getCurrentBodyHeight() {
+  const fallbackRows = (screen.rows && screen.rows > 1) ? screen.rows : ((screen.height && screen.height > 1) ? screen.height : 24);
+  const rows = Math.max(1, Math.floor(fallbackRows));
+  return zenMode ? rows : Math.max(8, rows - 2);
+}
+
+function computePeersListViewport(bodyHeight, totalItems, rawScrollOffset) {
+  const listMaxRows = Math.max(1, Math.floor(bodyHeight) - 5);
+  if (totalItems <= 0) {
+    return { listMaxRows, startIdx: 0, availRows: listMaxRows, hasAbove: false, hasBelow: false, maxStart: 0 };
+  }
+  const needsScroll = totalItems > listMaxRows;
+  const maxStart = Math.max(0, totalItems - Math.max(1, listMaxRows - (needsScroll ? 1 : 0)));
+  const startIdx = needsScroll ? Math.max(0, Math.min(rawScrollOffset, maxStart)) : 0;
+
+  let availRows = listMaxRows;
+  const hasAbove = startIdx > 0;
+  if (hasAbove) availRows = Math.max(1, availRows - 1);
+  let hasBelow = startIdx + availRows < totalItems;
+  if (hasBelow && availRows > 1) availRows -= 1;
+  hasBelow = startIdx + availRows < totalItems;
+
+  return { listMaxRows, startIdx, availRows, hasAbove, hasBelow, maxStart };
+}
+
+function clampPeersScrollOffset(selectedIdx, totalItems, currentScrollOffset, bodyHeight) {
+  if (totalItems <= 0) return 0;
+  const target = Math.max(0, Math.min(totalItems - 1, selectedIdx));
+  let vp = computePeersListViewport(bodyHeight, totalItems, currentScrollOffset);
+  if (target >= vp.startIdx && target < vp.startIdx + vp.availRows) {
+    return vp.startIdx;
+  }
+  if (target < vp.startIdx) {
+    return computePeersListViewport(bodyHeight, totalItems, target).startIdx;
+  }
+  let candidate = Math.max(0, Math.min(vp.maxStart, target - Math.max(1, vp.listMaxRows - 1) + 1));
+  while (candidate < vp.maxStart) {
+    vp = computePeersListViewport(bodyHeight, totalItems, candidate);
+    if (target >= vp.startIdx && target < vp.startIdx + vp.availRows) {
+      return vp.startIdx;
+    }
+    candidate++;
+  }
+  return computePeersListViewport(bodyHeight, totalItems, candidate).startIdx;
+}
+
 function renderPeersView(mainWidth, bodyHeight, screenStartRow) {
   const theme = getTheme();
   const bg = theme.bgCanvas;
@@ -2419,8 +2548,8 @@ function renderPeersView(mainWidth, bodyHeight, screenStartRow) {
     lines[r++] = fitToWidth(`${bg}${" ".repeat(padL0)}${theme.fgAccent}${B.tl}${B.h.repeat(inner)}${B.tr}${A.reset}`, mainWidth, bg);
   }
 
-  const listMaxRows = Math.max(1, bodyHeight - r - 1);
   if (filteredAgents.length === 0) {
+    ensureSelectedPeerVisible = false;
     if (r < bodyHeight - 1) {
       const msg = peerFilterQuery
         ? `No peers matching "${sanitizeTerminalText(peerFilterQuery)}"`
@@ -2429,17 +2558,16 @@ function renderPeersView(mainWidth, bodyHeight, screenStartRow) {
       lines[r++] = fitToWidth(`${bg}${" ".repeat(padL0)}${theme.fgAccent}${B.v}${A.reset}${row}${theme.fgAccent}${B.v}${A.reset}`, mainWidth, bg);
     }
   } else {
-    const needsScroll = filteredAgents.length > listMaxRows;
-    const maxStart = Math.max(0, filteredAgents.length - Math.max(1, listMaxRows - (needsScroll ? 1 : 0)));
-    let startIdx = needsScroll ? Math.max(0, Math.min(scrollOffset, maxStart)) : 0;
-    scrollOffset = startIdx;
+    if (ensureSelectedPeerVisible) {
+      const selIdx = filteredAgents.indexOf(selectedAgent);
+      if (selIdx >= 0) {
+        scrollOffset = clampPeersScrollOffset(selIdx, filteredAgents.length, scrollOffset, bodyHeight);
+      }
+    }
+    ensureSelectedPeerVisible = false;
 
-    let availRows = listMaxRows;
-    const hasAbove = startIdx > 0;
-    if (hasAbove) availRows = Math.max(1, availRows - 1);
-    let hasBelow = startIdx + availRows < filteredAgents.length;
-    if (hasBelow && availRows > 1) availRows -= 1;
-    hasBelow = startIdx + availRows < filteredAgents.length;
+    const { startIdx, availRows, hasAbove, hasBelow } = computePeersListViewport(bodyHeight, filteredAgents.length, scrollOffset);
+    scrollOffset = startIdx;
 
     if (hasAbove && r < bodyHeight - 1) {
       const hint = fitToWidth(`  ${theme.fgAccent}↑ ${startIdx} more above (scroll up)${A.reset}`, inner, theme.bgInput);
@@ -3620,12 +3748,16 @@ async function executeSlashCommand(rawInput) {
   if (cmd === "/peers") {
     activeNav = 3;
     lastNonHelpNav = 3;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
     composerFocused = false;
     composerFocusZone = "none";
     lastStatusNotice = "Opened Peer Mailboxes";
   } else if (cmd === "/info" || cmd === "/health") {
     activeNav = 4;
     lastNonHelpNav = 4;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
     resetPeerFilter();
     composerFocused = false;
     composerFocusZone = "none";
@@ -3633,6 +3765,8 @@ async function executeSlashCommand(rawInput) {
   } else if (cmd === "/settings") {
     activeNav = 5;
     lastNonHelpNav = 5;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
     resetPeerFilter();
     composerFocused = false;
     composerFocusZone = "none";
@@ -3640,6 +3774,8 @@ async function executeSlashCommand(rawInput) {
   } else if (cmd === "/activity") {
     activeNav = 7;
     lastNonHelpNav = 7;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
     resetPeerFilter();
     composerFocused = false;
     composerFocusZone = "none";
@@ -3675,6 +3811,8 @@ async function executeSlashCommand(rawInput) {
   } else if (cmd === "/help") {
     if (activeNav !== 6) lastNonHelpNav = activeNav;
     activeNav = 6;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
     resetPeerFilter();
     composerFocused = false;
     composerFocusZone = "none";
@@ -3745,6 +3883,7 @@ async function executeHitAction(hit) {
       scrollOffset = 0;
       selectedMessageIndex = -1;
       ensureSelectedMessageVisible = false;
+      ensureSelectedPeerVisible = false;
       if (activeNav === 0) {
         activeSubTabIndex = 0;
         ensureActiveSubTabVisible = true;
@@ -3765,6 +3904,9 @@ async function executeHitAction(hit) {
       activeNav = 7;
       lastNonHelpNav = 7;
       scrollOffset = 0;
+      selectedMessageIndex = -1;
+      ensureSelectedMessageVisible = false;
+      ensureSelectedPeerVisible = false;
       targetDropdownOpen = false;
       resetPeerFilter();
       composerFocused = false;
@@ -3780,7 +3922,9 @@ async function executeHitAction(hit) {
       break;
 
     case "close_help":
-      activeNav = lastNonHelpNav !== 6 ? lastNonHelpNav : 0;
+      activeNav = (typeof lastNonHelpNav === "number" && lastNonHelpNav >= 0 && lastNonHelpNav <= 7 && lastNonHelpNav !== 6)
+        ? lastNonHelpNav
+        : 0;
       syncComposerFocusForNav(activeNav);
       lastStatusNotice = "Closed Help";
       await loadActiveThread();
@@ -3799,6 +3943,7 @@ async function executeHitAction(hit) {
     case "scroll_list":
       scrollOffset = Math.max(0, scrollOffset + (p.delta || 0));
       ensureSelectedMessageVisible = false;
+      ensureSelectedPeerVisible = false;
       await refresh();
       break;
 
@@ -4092,6 +4237,9 @@ async function handleKey(str, key = {}) {
     activeNav = activeNav === 7 ? 0 : 7;
     if (activeNav !== 6) lastNonHelpNav = activeNav;
     scrollOffset = 0;
+    selectedMessageIndex = -1;
+    ensureSelectedMessageVisible = false;
+    ensureSelectedPeerVisible = false;
     syncComposerFocusForNav(activeNav);
     lastStatusNotice = activeNav === 7 ? "Opened Activity Log" : "Returned Home";
     await refresh();
@@ -4232,8 +4380,8 @@ async function handleKey(str, key = {}) {
           selectedAgent = filtered[nextF];
           const realIdx = agentList.indexOf(selectedAgent);
           if (realIdx >= 0) agentIdx = realIdx;
-          if (nextF < scrollOffset) scrollOffset = nextF;
-          else if (nextF >= scrollOffset + 8) scrollOffset = nextF - 7;
+          scrollOffset = clampPeersScrollOffset(nextF, filtered.length, scrollOffset, getCurrentBodyHeight());
+          ensureSelectedPeerVisible = true;
         }
         await refresh();
         return { handled: true, action: "peer_move" };
@@ -4251,6 +4399,7 @@ async function handleKey(str, key = {}) {
         peerFilterQuery = fState.value;
         peerFilterCursor = fState.cursor;
         scrollOffset = 0;
+        ensureSelectedPeerVisible = true;
         await refresh();
         return { handled: true, action: "peer_filter_edit" };
       }
@@ -4387,7 +4536,11 @@ async function handleKey(str, key = {}) {
       await refresh();
       return { handled: true, action: "blur_compose" };
     }
-    if (selectedMessageIndex >= 0) {
+    if (activeNav === 6) {
+      await executeHitAction({ action: "close_help", payload: {} });
+      return { handled: true, action: "close_help" };
+    }
+    if ((activeNav === 1 || activeNav === 2) && selectedMessageIndex >= 0) {
       selectedMessageIndex = -1;
       ensureSelectedMessageVisible = false;
       await refresh();
@@ -4437,8 +4590,8 @@ async function handleKey(str, key = {}) {
       if (!peerFilterQuery && agentList.length > 0) {
         agentIdx = Math.max(0, Math.min(agentList.length - 1, agentIdx + delta));
         selectedAgent = agentList[agentIdx];
-        if (agentIdx < scrollOffset) scrollOffset = agentIdx;
-        else if (agentIdx >= scrollOffset + 8) scrollOffset = agentIdx - 7;
+        scrollOffset = clampPeersScrollOffset(agentIdx, agentList.length, scrollOffset, getCurrentBodyHeight());
+        ensureSelectedPeerVisible = true;
         await refresh();
         return { handled: true, action: "peer_move" };
       }
@@ -4448,8 +4601,8 @@ async function handleKey(str, key = {}) {
         selectedAgent = filtered[nextF];
         const realIdx = agentList.indexOf(selectedAgent);
         if (realIdx >= 0) agentIdx = realIdx;
-        if (nextF < scrollOffset) scrollOffset = nextF;
-        else if (nextF >= scrollOffset + 8) scrollOffset = nextF - 7;
+        scrollOffset = clampPeersScrollOffset(nextF, filtered.length, scrollOffset, getCurrentBodyHeight());
+        ensureSelectedPeerVisible = true;
         await refresh();
         return { handled: true, action: "peer_move" };
       }
@@ -4569,6 +4722,7 @@ function handleMouseWheel(rawBtn) {
   }
   const isListView = activeNav === 3 || activeNav === 7;
   ensureSelectedMessageVisible = false;
+  ensureSelectedPeerVisible = false;
   if (baseBtn === 64) {
     scrollOffset = isListView ? Math.max(0, scrollOffset - 3) : scrollOffset + 3;
     return refresh();
@@ -4709,6 +4863,7 @@ module.exports = {
   buildTargetDropdownBox,
   renderFrame,
   fitToWidth,
+  truncatePlainText,
   getFilteredSlashCommands,
   getTargetDropdownItems,
   formatCornerStats,
@@ -4763,6 +4918,7 @@ module.exports = {
     if (patch.activeNav !== undefined) {
       activeNav = patch.activeNav;
       ensureSelectedMessageVisible = false;
+      ensureSelectedPeerVisible = false;
       if (activeNav !== 6) lastNonHelpNav = activeNav;
       if (activeNav !== 3 && patch.peerFilterActive === undefined) {
         resetPeerFilter();
@@ -4813,6 +4969,7 @@ module.exports = {
     if (patch.scrollOffset !== undefined) {
       scrollOffset = patch.scrollOffset;
       ensureSelectedMessageVisible = false;
+      ensureSelectedPeerVisible = false;
     }
     if (patch.selectedMessageIndex !== undefined) {
       selectedMessageIndex = patch.selectedMessageIndex;
@@ -4820,6 +4977,9 @@ module.exports = {
     }
     if (patch.ensureSelectedMessageVisible !== undefined) {
       ensureSelectedMessageVisible = Boolean(patch.ensureSelectedMessageVisible);
+    }
+    if (patch.ensureSelectedPeerVisible !== undefined) {
+      ensureSelectedPeerVisible = Boolean(patch.ensureSelectedPeerVisible);
     }
     if (patch.peerFilterActive !== undefined) peerFilterActive = Boolean(patch.peerFilterActive);
     if (patch.peerFilterQuery !== undefined) {

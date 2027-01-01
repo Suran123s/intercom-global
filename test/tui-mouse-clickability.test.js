@@ -1299,5 +1299,86 @@ describe("Intercom Global TUI — Wave 6 Minimalist UX & Full Mouse Clickability
       );
       assert.ok(tui.getHitboxes().some((h) => h.action === "focus_compose"), "Composer remains intact when overlay is skipped");
     });
+
+    it("Truncates overflowing sub-tab pills on 36-col and 44-col top bars while keeping active tab, close ×, and Menu hitboxes aligned", () => {
+      const longTabs = [
+        { id: "home", kind: "home", label: "✦ Home", closable: false },
+        { id: "peer:super-long-distributed-coordinator-agent", kind: "peer", target: "super-long-distributed-coordinator-agent", label: "@super-long-distributed-coordinator-agent", closable: true },
+        { id: "channel:very-long-production-incidents-channel", kind: "channel", target: "very-long-production-incidents-channel", label: "#very-long-production-incidents-channel", closable: true },
+        { id: "peer:🚀ワイドエージェント名前テスト", kind: "peer", target: "🚀ワイドエージェント名前テスト", label: "@🚀ワイドエージェント名前テスト", closable: true }
+      ];
+
+      for (const cols of [36, 44]) {
+        for (const rightSidebarOpen of [false, true]) {
+          for (const activeSubTabIndex of [1, 2, 3]) {
+            const activeTab = longTabs[activeSubTabIndex];
+            tui.setState({
+              activeNav: activeTab.kind === "channel" ? 2 : 1,
+              selectedType: activeTab.kind,
+              selectedAgent: activeTab.kind === "peer" ? activeTab.target : "antigravity",
+              selectedChannel: activeTab.kind === "channel" ? activeTab.target : "general",
+              rightSidebarOpen,
+              subTabs: longTabs,
+              activeSubTabIndex,
+              agentMeta: {
+                "super-long-distributed-coordinator-agent": { total: 12, unread: 5 },
+                "🚀ワイドエージェント名前テスト": { total: 3, unread: 2 }
+              }
+            });
+
+            tui.clearHitboxes();
+            const topLine = stripAnsi(tui.renderTopBar(cols));
+            assert.equal(
+              tui.stringWidth(topLine),
+              cols,
+              `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: Row 1 must have exact display width ${cols}`
+            );
+
+            const hits = tui.getHitboxes();
+            const switchHit = hits.find((h) => h.action === "switch_subtab" && h.payload.id === activeTab.id);
+            const closeHit = hits.find((h) => h.action === "close_subtab" && h.payload.id === activeTab.id);
+            const menuHit = hits.find((h) => h.action === "toggle_sidebar");
+
+            assert.ok(switchHit, `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: active switch_subtab hitbox must exist`);
+            assert.ok(closeHit, `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: active close_subtab hitbox must exist`);
+            assert.ok(menuHit, `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: toggle_sidebar hitbox must exist`);
+            assert.equal(closeHit.startCol, switchHit.endCol + 1, "close_subtab must start immediately after switch_subtab");
+            assert.ok(closeHit.endCol < menuHit.startCol, "sub-tab close hitbox must not overlap toggle_sidebar");
+
+            // Verify rendered text includes ellipsis and close glyph
+            assert.ok(topLine.includes("…"), `cols=${cols} tab=${activeSubTabIndex}: overflowing label must be truncated with …`);
+            assert.ok(topLine.includes("× ]"), `cols=${cols} tab=${activeSubTabIndex}: closable pill must preserve × ] suffix`);
+
+            // Verify exact display-column alignment for ASCII tabs
+            if (activeSubTabIndex !== 3) {
+              const closeText = topLine.slice(closeHit.startCol - 1, closeHit.endCol);
+              assert.equal(closeText, "× ]", `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: close_subtab hitbox must align with '× ]'`);
+              const expectedMenu = rightSidebarOpen ? "[ ☰·Open ]" : "[ ☰ ]";
+              const menuText = topLine.slice(menuHit.startCol - 1, menuHit.endCol);
+              assert.equal(menuText, expectedMenu, `cols=${cols} sidebar=${rightSidebarOpen} tab=${activeSubTabIndex}: toggle_sidebar hitbox must align with '${expectedMenu}'`);
+            }
+          }
+        }
+      }
+
+      // Unread badge is dropped before truncating label when dropping the badge makes the full label fit
+      tui.setState({
+        activeNav: 1,
+        selectedType: "peer",
+        selectedAgent: "alpha-peer-1",
+        rightSidebarOpen: false,
+        subTabs: [
+          { id: "home", kind: "home", label: "✦ Home", closable: false },
+          { id: "peer:alpha-peer-1", kind: "peer", target: "alpha-peer-1", label: "@alpha-peer-1", closable: true }
+        ],
+        activeSubTabIndex: 1,
+        agentMeta: { "alpha-peer-1": { total: 42, unread: 99 } }
+      });
+      tui.clearHitboxes();
+      const dropBadgeLine = stripAnsi(tui.renderTopBar(36));
+      assert.equal(tui.stringWidth(dropBadgeLine), 36);
+      assert.ok(dropBadgeLine.includes("[ @alpha-peer-1 × ]"), "Unread badge should be dropped first so full label fits without ellipsis");
+      assert.ok(!dropBadgeLine.includes("(99)"), "Dropped unread badge should not appear when space is tight");
+    });
   });
 });

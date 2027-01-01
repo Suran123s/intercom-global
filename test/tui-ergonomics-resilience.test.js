@@ -1127,4 +1127,276 @@ describe("Intercom TUI Signal Teardown & Focus-State Gating", () => {
       }
     });
   });
+
+  describe("11. Dynamic Peers Scroll Clamping on Short Terminals", () => {
+    const buildPeers = (count = 15) => Array.from({ length: count }, (_, i) => `peer-worker-${String(i).padStart(2, "0")}`);
+
+    it("keeps selected peer visible on every Down and Up step across 12-17 row terminals in unfiltered, active-filter, and non-active-filter modes", async () => {
+      const origCols = tui.screen.program.cols;
+      const origRows = tui.screen.program.rows;
+      const peers = buildPeers(15);
+
+      try {
+        const modes = [
+          { name: "unfiltered", peerFilterActive: false, peerFilterQuery: "" },
+          { name: "active-filter", peerFilterActive: true, peerFilterQuery: "peer-worker-" },
+          { name: "non-active-filter", peerFilterActive: false, peerFilterQuery: "peer-worker-" }
+        ];
+
+        for (const rows of [12, 13, 14, 15, 16, 17]) {
+          tui.screen.program.cols = 80;
+          tui.screen.program.rows = rows;
+
+          for (const mode of modes) {
+            tui.setState({
+              activeNav: 3,
+              zenMode: false,
+              rightSidebarOpen: false,
+              agentList: peers,
+              agentIdx: 0,
+              selectedAgent: peers[0],
+              scrollOffset: 0,
+              peerFilterActive: mode.peerFilterActive,
+              peerFilterQuery: mode.peerFilterQuery
+            });
+
+            // Step down through all 15 peers
+            for (let step = 0; step < peers.length - 1; step++) {
+              const res = await tui.handleKey("", { name: "down" });
+              assert.equal(res.action, "peer_move");
+              const st = tui.getState();
+              assert.equal(st.selectedAgent, peers[step + 1], `rows=${rows} mode=${mode.name} down step=${step}`);
+              const framePlain = tui.stripAnsi(tui.renderFrame(80, rows).join("\n"));
+              assert.ok(
+                framePlain.includes(`@${st.selectedAgent}`),
+                `rows=${rows} mode=${mode.name} down step=${step}: selected @${st.selectedAgent} must be visible (scrollOffset=${st.scrollOffset})`
+              );
+            }
+
+            // Step back up to index 0
+            for (let step = peers.length - 1; step > 0; step--) {
+              const res = await tui.handleKey("", { name: "up" });
+              assert.equal(res.action, "peer_move");
+              const st = tui.getState();
+              assert.equal(st.selectedAgent, peers[step - 1], `rows=${rows} mode=${mode.name} up step=${step}`);
+              const framePlain = tui.stripAnsi(tui.renderFrame(80, rows).join("\n"));
+              assert.ok(
+                framePlain.includes(`@${st.selectedAgent}`),
+                `rows=${rows} mode=${mode.name} up step=${step}: selected @${st.selectedAgent} must be visible (scrollOffset=${st.scrollOffset})`
+              );
+            }
+          }
+        }
+      } finally {
+        tui.screen.program.cols = origCols;
+        tui.screen.program.rows = origRows;
+      }
+    });
+
+    it("clamps selected peer into view on terminal shrink, Zen mode, and filter edits, while keeping manual mouse wheel and scroll_list free", async () => {
+      const origCols = tui.screen.program.cols;
+      const origRows = tui.screen.program.rows;
+      const peers = buildPeers(15);
+
+      try {
+        // Start on a 24-row terminal with peer 6 selected at scrollOffset 0
+        tui.screen.program.cols = 80;
+        tui.screen.program.rows = 24;
+        tui.setState({
+          activeNav: 3,
+          zenMode: false,
+          rightSidebarOpen: false,
+          agentList: peers,
+          agentIdx: 6,
+          selectedAgent: peers[6],
+          scrollOffset: 0,
+          peerFilterActive: false,
+          peerFilterQuery: ""
+        });
+        assert.ok(tui.stripAnsi(tui.renderFrame(80, 24).join("\n")).includes(`@${peers[6]}`));
+
+        // Shrink terminal to 12 rows and trigger resize refresh -> peer 6 must clamp into view
+        tui.screen.program.rows = 12;
+        tui.scheduleResizeRefresh(5);
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        const shrunkPlain = tui.stripAnsi(tui.renderFrame(80, 12).join("\n"));
+        assert.ok(shrunkPlain.includes(`@${peers[6]}`), "Terminal shrink from 24 to 12 rows must keep selected peer visible");
+        assert.ok(tui.getState().scrollOffset > 0, "scrollOffset must advance after shrinking from 24 to 12 rows");
+
+        // Manual mouse wheel scroll up must move freely without snapping back to peer 6
+        await tui.handleMouseWheel(64);
+        const afterWheelUp = tui.getState().scrollOffset;
+        tui.renderFrame(80, 12);
+        assert.equal(tui.getState().scrollOffset, afterWheelUp, "Mouse wheel scroll must not snap back on re-render");
+
+        // scroll_list hitbox action must also move freely without snapping back
+        await tui.executeHitAction({ action: "scroll_list", payload: { delta: 3 } });
+        const afterScrollClick = tui.getState().scrollOffset;
+        tui.renderFrame(80, 12);
+        assert.equal(tui.getState().scrollOffset, afterScrollClick, "scroll_list click must not snap back on re-render");
+
+        // Zen mode at 12 rows uses bodyHeight = rows (12) and keeps selected peer visible on Down steps
+        tui.setState({
+          activeNav: 3,
+          zenMode: true,
+          agentList: peers,
+          agentIdx: 0,
+          selectedAgent: peers[0],
+          scrollOffset: 0,
+          peerFilterActive: false,
+          peerFilterQuery: ""
+        });
+        for (let i = 0; i < 10; i++) {
+          await tui.handleKey("", { name: "down" });
+          const st = tui.getState();
+          const zenPlain = tui.stripAnsi(tui.renderFrame(80, 12).join("\n"));
+          assert.ok(zenPlain.includes(`@${st.selectedAgent}`), `Zen 12-row step ${i} must keep @${st.selectedAgent} visible`);
+        }
+
+        // Active filter edit sets ensureSelectedPeerVisible so retained selection stays visible
+        tui.setState({
+          activeNav: 3,
+          zenMode: false,
+          agentList: peers,
+          agentIdx: 12,
+          selectedAgent: peers[12],
+          scrollOffset: 0,
+          peerFilterActive: true,
+          peerFilterQuery: "peer-worker"
+        });
+        const editRes = await tui.handleKey("-", { name: "-" });
+        assert.equal(editRes.action, "peer_filter_edit");
+        const afterEditPlain = tui.stripAnsi(tui.renderFrame(80, 12).join("\n"));
+        assert.ok(afterEditPlain.includes(`@${peers[12]}`), "Filter edit must keep matching selected peer visible");
+      } finally {
+        tui.screen.program.cols = origCols;
+        tui.screen.program.rows = origRows;
+      }
+    });
+  });
+
+  describe("12. Help Escape Dismissal & Stale Message Selection Reset", () => {
+    it("closes Help on Escape back to lastNonHelpNav with synced composer focus and respects Zen/sidebar precedence", async () => {
+      // Open Help from Inbox (activeNav = 1) with a selected message
+      tui.setState({
+        activeNav: 1,
+        selectedType: "peer",
+        selectedAgent: "antigravity",
+        composerFocused: true,
+        composerFocusZone: "input",
+        composerBuffer: "",
+        rightSidebarOpen: false,
+        zenMode: false,
+        selectedMessageIndex: 2
+      });
+
+      const helpCmd = await tui.executeSlashCommand("/help");
+      assert.equal(helpCmd.handled, true);
+      assert.equal(tui.getState().activeNav, 6);
+      assert.equal(tui.getState().selectedMessageIndex, -1, "/help must clear stale selectedMessageIndex");
+      assert.equal(tui.getState().composerFocused, false);
+
+      // Enable both Zen mode and Right Sidebar while in Help -> Escape must unwind Zen, then Sidebar, then Help
+      tui.setState({ zenMode: true, rightSidebarOpen: true });
+
+      const escZen = await tui.handleKey("", { name: "escape" });
+      assert.equal(escZen.action, "exit_zen");
+      assert.equal(tui.getState().zenMode, false);
+      assert.equal(tui.getState().activeNav, 6, "Exiting Zen must stay in Help");
+
+      const escSidebar = await tui.handleKey("", { name: "escape" });
+      assert.equal(escSidebar.action, "close_sidebar");
+      assert.equal(tui.getState().rightSidebarOpen, false);
+      assert.equal(tui.getState().activeNav, 6, "Closing sidebar must stay in Help");
+
+      const escHelp = await tui.handleKey("", { name: "escape" });
+      assert.equal(escHelp.action, "close_help");
+      assert.equal(tui.getState().activeNav, 1, "Escape in Help must restore lastNonHelpNav (Inbox)");
+      assert.equal(tui.getState().composerFocused, true, "Closing Help to Inbox must sync composerFocused=true");
+
+      // Open Help from Peers (non-composer view, activeNav = 3) -> Escape restores Peers with composerFocused=false
+      tui.setState({ activeNav: 3, rightSidebarOpen: false, zenMode: false });
+      await tui.executeSlashCommand("/help");
+      assert.equal(tui.getState().activeNav, 6);
+      const escToPeers = await tui.handleKey("", { name: "escape" });
+      assert.equal(escToPeers.action, "close_help");
+      assert.equal(tui.getState().activeNav, 3);
+      assert.equal(tui.getState().composerFocused, false, "Closing Help to Peers must sync composerFocused=false");
+    });
+
+    it("resets selectedMessageIndex on non-thread slash commands and Activity transitions, and gates Escape deselection to thread views", async () => {
+      const nonThreadSlashCommands = [
+        { cmd: "/peers", expectedNav: 3 },
+        { cmd: "/info", expectedNav: 4 },
+        { cmd: "/health", expectedNav: 4 },
+        { cmd: "/settings", expectedNav: 5 },
+        { cmd: "/activity", expectedNav: 7 },
+        { cmd: "/help", expectedNav: 6 }
+      ];
+
+      for (const item of nonThreadSlashCommands) {
+        tui.setState({
+          activeNav: 1,
+          selectedType: "peer",
+          selectedAgent: "antigravity",
+          composerFocused: true,
+          composerBuffer: "",
+          rightSidebarOpen: false,
+          zenMode: false,
+          selectedMessageIndex: 3
+        });
+        await tui.executeSlashCommand(item.cmd);
+        assert.equal(tui.getState().activeNav, item.expectedNav, `${item.cmd} must navigate to nav ${item.expectedNav}`);
+        assert.equal(tui.getState().selectedMessageIndex, -1, `${item.cmd} must reset selectedMessageIndex to -1`);
+      }
+
+      // open_activity hitbox action resets selectedMessageIndex
+      tui.setState({ activeNav: 1, selectedMessageIndex: 2, composerFocused: false, composerFocusZone: "none" });
+      await tui.executeHitAction({ action: "open_activity", payload: {} });
+      assert.equal(tui.getState().activeNav, 7);
+      assert.equal(tui.getState().selectedMessageIndex, -1, "open_activity must reset selectedMessageIndex");
+
+      // 'a' hotkey Activity toggle resets selectedMessageIndex
+      tui.setState({ activeNav: 1, selectedMessageIndex: 2, composerFocused: false, composerFocusZone: "none", rightSidebarOpen: false, zenMode: false });
+      const aRes = await tui.handleKey("a", { name: "a" });
+      assert.equal(aRes.action, "toggle_activity");
+      assert.equal(tui.getState().activeNav, 7);
+      assert.equal(tui.getState().selectedMessageIndex, -1, "'a' Activity toggle must reset selectedMessageIndex");
+
+      // Non-thread views must NOT consume Escape for stale selectedMessageIndex
+      for (const nav of [0, 3, 4, 5, 7]) {
+        tui.setState({
+          activeNav: nav,
+          composerFocused: false,
+          composerFocusZone: "none",
+          composerBuffer: "",
+          rightSidebarOpen: false,
+          zenMode: false,
+          peerFilterActive: false,
+          peerFilterQuery: "",
+          selectedMessageIndex: 1
+        });
+        const esc = await tui.handleKey("", { name: "escape" });
+        assert.equal(esc.handled, false, `Escape on non-thread nav=${nav} must return handled:false even with selectedMessageIndex >= 0`);
+        assert.equal(tui.getState().selectedMessageIndex, 1, `Escape on non-thread nav=${nav} must not mutate stale selectedMessageIndex`);
+      }
+
+      // Thread views (1 and 2) still clear selectedMessageIndex on Escape
+      for (const nav of [1, 2]) {
+        tui.setState({
+          activeNav: nav,
+          composerFocused: false,
+          composerFocusZone: "none",
+          composerBuffer: "",
+          rightSidebarOpen: false,
+          zenMode: false,
+          selectedMessageIndex: 1
+        });
+        const esc = await tui.handleKey("", { name: "escape" });
+        assert.equal(esc.handled, true);
+        assert.equal(esc.action, "clear_message_selection", `Escape on thread nav=${nav} must clear message selection`);
+        assert.equal(tui.getState().selectedMessageIndex, -1);
+      }
+    });
+  });
 });
