@@ -29,6 +29,10 @@ const {
   readAckTombstonesSync
 } = require('../core/mesh');
 const { metrics, logStructuredError, createErrorLogThrottler } = require('../core/metrics');
+const {
+  getConversationServiceConfig,
+  probeConversationServiceHealth
+} = require('./antigravity-conversations');
 
 const agErrorLogThrottler = createErrorLogThrottler();
 
@@ -305,8 +309,17 @@ function getDualMailboxDirs(options = {}) {
   return getDualMailboxTargets(options).map((t) => t.dir);
 }
 
+function shouldProbeLegacyWebView(options = {}) {
+  if (options && options.probeWebView === true) return true;
+  if (options && options.probeWebView === false) return false;
+  if (typeof process.env.ANTIGRAVITY_URL === 'string' && process.env.ANTIGRAVITY_URL.trim()) return true;
+  const flag = String(process.env.ANTIGRAVITY_ALLOW_LEGACY_WEBVIEW_PROBE || '').trim().toLowerCase();
+  return flag === '1' || flag === 'true';
+}
+
 /**
- * Routes a message envelope into Antigravity's dual mailboxes and checks webview status
+ * Routes a message envelope into Antigravity's dual mailboxes and checks connectivity
+ * via the documented ConversationService (never scraping port 58055 HTML by default).
  * @param {object} messageData
  * @param {object} [options]
  * @returns {Promise<{ success: boolean, messageId: string, dualMailboxes: string[], csrfTokenPresent: boolean, webViewOnline: boolean }>}
@@ -324,12 +337,31 @@ async function routeMessageToAntigravity(messageData, options = {}) {
   }
   const timestamp = messageData.timestamp || new Date().toISOString();
 
-  // 1. Check Antigravity webview connectivity & CSRF token
-  const agConfig = await getAntigravityConfig({ timeoutMs: 1500 });
+  // 1. Prefer documented ConversationService (env-only CSRF); skip legacy 58055 HTML scraping by default
+  let agConfig = { online: false, csrfToken: null, config: null, transport: 'mailbox_only' };
+  let csCfg = null;
+  try {
+    csCfg = getConversationServiceConfig();
+  } catch {
+    csCfg = null;
+  }
+  if (csCfg && csCfg.configured) {
+    const csHealth = await probeConversationServiceHealth({ timeoutMs: 1500 });
+    agConfig = {
+      online: csHealth.online,
+      csrfToken: csHealth.hasCsrfToken ? '[ENV]' : null,
+      config: null,
+      transport: 'conversation_service'
+    };
+  } else if (shouldProbeLegacyWebView(options)) {
+    const legacy = await getAntigravityConfig({ timeoutMs: 1500 });
+    agConfig = { ...legacy, transport: 'legacy_webview' };
+  }
 
   const safeMetadata = {
     ...(messageData.metadata || {}),
-    antigravityOnline: agConfig.online
+    antigravityOnline: agConfig.online,
+    antigravityTransport: agConfig.transport
   };
   delete safeMetadata.csrfToken;
 
@@ -396,7 +428,8 @@ async function routeMessageToAntigravity(messageData, options = {}) {
     messageId,
     dualMailboxes: writtenPaths,
     csrfTokenPresent: Boolean(agConfig.csrfToken),
-    webViewOnline: agConfig.online
+    webViewOnline: agConfig.online,
+    transport: agConfig.transport
   };
 }
 

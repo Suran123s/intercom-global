@@ -9,6 +9,7 @@ const julesDelegator = require('./core/jules-delegator');
 const julesBridge = require('./bridges/jules-bridge');
 const governance = require('./core/governance');
 const antigravityBridge = require('./bridges/antigravity-bridge');
+const antigravityConversations = require('./bridges/antigravity-conversations');
 const cli = require('./cli');
 const mcp = require('./mcp/server');
 const liveScraper = require('./live-scraper');
@@ -23,11 +24,13 @@ module.exports = {
   julesDelegator,
   julesBridge,
   antigravityBridge,
+  antigravityConversations,
   governance,
   liveScraper,
   ...julesDelegator,
   ...governance,
   ...antigravityBridge,
+  ...antigravityConversations,
   ...liveScraper,
   ...cli,
   ...mcp
