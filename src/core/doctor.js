@@ -3,7 +3,7 @@ const fs = require('fs');
 const net = require('net');
 const { getPort, getMeshDir, getBrokerConnectTarget } = require('../config');
 const { getDaemonStatus } = require('./daemon');
-const { safeMkdirSync, DIR_MODE, SecurityError } = require('./safe-fs');
+const { safeMkdir, DIR_MODE, SecurityError } = require('./safe-fs');
 const { metrics } = require('./metrics');
 const { listActiveAgents } = require('./registry');
 const { listActiveMailboxes } = require('./mesh');
@@ -122,6 +122,22 @@ function formatDaemonService(port, daemonStatus) {
   };
 }
 
+function normalizeDoctorScanError(subdir, err) {
+  const isSecurityError = Boolean(err instanceof SecurityError || (err && err.name === 'SecurityError'));
+  const code = err && err.code !== undefined && err.code !== null
+    ? String(err.code)
+    : (isSecurityError ? 'SECURITY_ERROR' : 'UNKNOWN');
+  const errorName = err && err.name ? String(err.name) : 'Error';
+  const message = err && err.message ? String(err.message) : String(err || 'Unknown error');
+  return {
+    subdir,
+    code,
+    errorName,
+    message,
+    isSecurityError
+  };
+}
+
 async function runDoctorDiagnostics(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const port = resolveDoctorPort(opts.port);
@@ -129,77 +145,156 @@ async function runDoctorDiagnostics(options = {}) {
     ? opts.meshDir
     : getMeshDir();
   const timestamp = new Date().toISOString();
+  const includeBrokerProbe = opts.includeBrokerProbe !== false;
+  const forceRefresh = opts.forceRefresh === true;
 
-  // 1. Daemon status via unauthenticated /api/intercom/health
-  const daemonStatus = await getDaemonStatus(port, {
+  // Run daemon status, optional Pi broker probe, and async storage/gauge checks concurrently
+  const daemonPromise = getDaemonStatus(port, {
     timeoutMs: opts.daemonTimeoutMs
   });
-  const intercomDaemon = formatDaemonService(port, daemonStatus);
 
-  // 2. Optional Pi Broker IPC probe
-  const includeBrokerProbe = opts.includeBrokerProbe !== false;
-  const piBroker = includeBrokerProbe
-    ? await probePiBroker({
+  const brokerPromise = includeBrokerProbe
+    ? probePiBroker({
         target: opts.brokerTarget,
         timeoutMs: opts.brokerTimeoutMs,
         connectSocket: opts.connectSocket
       })
-    : null;
+    : Promise.resolve(null);
 
-  // 3. Mesh storage writability and symlink safety verification
-  let meshWritable = false;
-  let meshSecurityError = null;
-  let meshStorageError = null;
-  try {
-    safeMkdirSync(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
-    fs.accessSync(meshDir, fs.constants.R_OK | fs.constants.W_OK);
-    meshWritable = true;
-  } catch (err) {
-    if (err instanceof SecurityError || (err && err.name === 'SecurityError')) {
-      meshSecurityError = err;
-    } else {
-      meshStorageError = err;
+  const storagePromise = (async () => {
+    let meshWritable = false;
+    let meshSecurityError = null;
+    let meshStorageError = null;
+    try {
+      await safeMkdir(meshDir, { recursive: true, mode: DIR_MODE, baseDir: meshDir });
+      await fs.promises.access(meshDir, fs.constants.R_OK | fs.constants.W_OK);
+      meshWritable = true;
+    } catch (err) {
+      if (err instanceof SecurityError || (err && err.name === 'SecurityError')) {
+        meshSecurityError = err;
+      } else {
+        meshStorageError = err;
+      }
     }
+
+    let activeLocks = 0;
+    let dlqCount = 0;
+    let dlqPoisonCount = 0;
+    let agents = null;
+    let mailboxes = null;
+    const scanErrors = [];
+
+    if (!meshSecurityError) {
+      const registryPromise = opts.includeRegistry
+        ? listActiveAgents({ meshDir }).catch((err) => {
+            scanErrors.push(normalizeDoctorScanError('registry', err));
+            return [];
+          })
+        : Promise.resolve(null);
+
+      const mailboxPromise = opts.includeMailboxes
+        ? listActiveMailboxes(opts.mailboxMode ? { mode: opts.mailboxMode, meshDir } : { meshDir }).catch((err) => {
+            scanErrors.push(normalizeDoctorScanError('inbox', err));
+            return [];
+          })
+        : Promise.resolve(null);
+
+      const gaugesPromise = metrics.gatherFilesystemGauges(meshDir, {
+        includeMailboxCounts: false,
+        forceRefresh
+      }).catch((err) => {
+        scanErrors.push(normalizeDoctorScanError('gauges', err));
+        return {
+          activeLocks: 0,
+          dlqCount: 0,
+          dlqPoisonCount: 0,
+          scanErrors: []
+        };
+      });
+
+      const [regResult, mboxResult, fsGauges] = await Promise.all([
+        registryPromise,
+        mailboxPromise,
+        gaugesPromise
+      ]);
+
+      agents = regResult;
+      mailboxes = mboxResult;
+      activeLocks = fsGauges.activeLocks;
+      dlqCount = fsGauges.dlqCount;
+      dlqPoisonCount = fsGauges.dlqPoisonCount;
+
+      if (Array.isArray(fsGauges.scanErrors) && fsGauges.scanErrors.length > 0) {
+        scanErrors.push(...fsGauges.scanErrors);
+      }
+    } else {
+      if (opts.includeRegistry) agents = [];
+      if (opts.includeMailboxes) mailboxes = [];
+    }
+
+    return {
+      meshWritable,
+      meshSecurityError,
+      meshStorageError,
+      activeLocks,
+      dlqCount,
+      dlqPoisonCount,
+      agents,
+      mailboxes,
+      scanErrors
+    };
+  })();
+
+  const [daemonStatus, piBroker, storageState] = await Promise.all([
+    daemonPromise,
+    brokerPromise,
+    storagePromise
+  ]);
+
+  const intercomDaemon = formatDaemonService(port, daemonStatus);
+  const {
+    meshWritable,
+    meshSecurityError,
+    meshStorageError,
+    activeLocks,
+    dlqCount,
+    dlqPoisonCount,
+    agents,
+    mailboxes,
+    scanErrors
+  } = storageState;
+
+  // Deduplicate scanErrors by subdir + isSecurityError so overlapping checks (e.g. inbox) stay clean
+  const dedupedScanErrors = [];
+  const seenScanKeys = new Set();
+  for (const err of scanErrors) {
+    if (!err) continue;
+    const key = `${err.subdir || 'unknown'}:${err.isSecurityError ? 'sec' : (err.code || 'io')}`;
+    if (seenScanKeys.has(key)) continue;
+    seenScanKeys.add(key);
+    dedupedScanErrors.push(err);
   }
+
+  const subdirSecurityErrors = dedupedScanErrors.filter((e) => e.isSecurityError);
+  const subdirIoErrors = dedupedScanErrors.filter((e) => !e.isSecurityError);
+  const hasSecurityError = Boolean(meshSecurityError) || subdirSecurityErrors.length > 0;
+  const primarySecurityErrorMessage = meshSecurityError
+    ? meshSecurityError.message
+    : (subdirSecurityErrors[0] ? subdirSecurityErrors[0].message : null);
+  const primaryStorageErrorMessage = meshStorageError
+    ? meshStorageError.message
+    : (subdirIoErrors[0] ? subdirIoErrors[0].message : null);
 
   const storage = {
     meshDir,
     writable: meshWritable,
-    securityOk: !meshSecurityError,
-    securityError: meshSecurityError ? meshSecurityError.message : null,
-    error: meshStorageError ? meshStorageError.message : null,
-    status: meshSecurityError
-      ? `REJECTED (SECURITY: ${meshSecurityError.message})`
+    securityOk: !hasSecurityError,
+    securityError: primarySecurityErrorMessage,
+    error: primaryStorageErrorMessage,
+    status: hasSecurityError
+      ? `REJECTED (SECURITY: ${primarySecurityErrorMessage})`
       : (meshWritable ? 'READ/WRITE OK' : 'UNAVAILABLE / READ-ONLY')
   };
-
-  // 4. Filesystem gauges (CAS locks, DLQ, poison DLQ) and optional registry/mailbox listings
-  let activeLocks = 0;
-  let dlqCount = 0;
-  let dlqPoisonCount = 0;
-  let agents = null;
-  let mailboxes = null;
-
-  if (!meshSecurityError) {
-    if (opts.includeRegistry) {
-      agents = await listActiveAgents();
-    }
-    if (opts.includeMailboxes) {
-      mailboxes = opts.mailboxMode
-        ? await listActiveMailboxes({ mode: opts.mailboxMode })
-        : await listActiveMailboxes();
-    }
-    const fsGauges = await metrics.gatherFilesystemGauges(meshDir, {
-      includeMailboxCounts: false,
-      forceRefresh: true
-    });
-    activeLocks = fsGauges.activeLocks;
-    dlqCount = fsGauges.dlqCount;
-    dlqPoisonCount = fsGauges.dlqPoisonCount;
-  } else {
-    if (opts.includeRegistry) agents = [];
-    if (opts.includeMailboxes) mailboxes = [];
-  }
 
   // 5. Overall health status and structured issues
   const issues = [];
@@ -207,6 +302,12 @@ async function runDoctorDiagnostics(options = {}) {
     issues.push(`mesh directory security check failed (${meshSecurityError.message})`);
   } else if (!meshWritable) {
     issues.push('mesh directory not writable');
+  }
+  for (const secErr of subdirSecurityErrors) {
+    issues.push(`mesh subdirectory "${secErr.subdir}" security check failed (${secErr.message})`);
+  }
+  for (const ioErr of subdirIoErrors) {
+    issues.push(`mesh subdirectory "${ioErr.subdir}" scan failed (${ioErr.code}: ${ioErr.message})`);
   }
   if (daemonStatus.conflict) {
     issues.push(`HTTP daemon port conflict on :${port} (${daemonStatus.reason || 'non-Intercom server'})`);
@@ -218,9 +319,15 @@ async function runDoctorDiagnostics(options = {}) {
   if (dlqPoisonCount > 0) issues.push(`${dlqPoisonCount} quarantined poison-pill message(s)`);
 
   let status;
-  if (!meshWritable) {
+  if (!meshWritable || hasSecurityError) {
     status = 'UNHEALTHY';
-  } else if (daemonStatus.running && activeLocks === 0 && dlqCount === 0 && dlqPoisonCount === 0) {
+  } else if (
+    daemonStatus.running &&
+    activeLocks === 0 &&
+    dlqCount === 0 &&
+    dlqPoisonCount === 0 &&
+    subdirIoErrors.length === 0
+  ) {
     status = 'HEALTHY';
   } else {
     status = 'DEGRADED';

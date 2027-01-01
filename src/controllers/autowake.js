@@ -623,29 +623,33 @@ function wakeAgent(to, message, callback, options = {}) {
 async function diagnoseMesh(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
 
-  // 1. Core shared diagnostics (daemon via /api/intercom/health, Pi broker, storage, locks, DLQ, overall status)
-  const core = await runDoctorDiagnostics({
+  // 1. Core shared diagnostics (daemon via /api/intercom/health, Pi broker, storage, locks, DLQ, mailboxes, overall status)
+  const corePromise = runDoctorDiagnostics({
     port: opts.port,
     meshDir: opts.meshDir,
-    includeBrokerProbe: true,
-    brokerTimeoutMs: 1000,
-    connectSocket
+    daemonTimeoutMs: opts.daemonTimeoutMs,
+    includeBrokerProbe: opts.includeBrokerProbe !== undefined ? opts.includeBrokerProbe : true,
+    brokerTarget: opts.brokerTarget,
+    brokerTimeoutMs: opts.brokerTimeoutMs !== undefined ? opts.brokerTimeoutMs : 1000,
+    connectSocket: opts.connectSocket || connectSocket,
+    includeMailboxes: true,
+    forceRefresh: opts.forceRefresh === true
   });
 
-  // 2. OpenCode API
-  const opencodePort = process.env.OPENCODE_PORT || 4096;
-  const rawOpencodeUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${opencodePort}`;
-  const opencodeUrlCheck = validateEndpointUrl(rawOpencodeUrl, {
-    allowedProtocols: ['http:', 'https:'],
-    allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
-    context: 'OPENCODE_URL'
-  });
-  let opencodeApi;
-  if (!opencodeUrlCheck.ok) {
-    opencodeApi = { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
-  } else {
+  // 2. OpenCode API (run concurrently with core diagnostics)
+  const opencodePromise = (async () => {
+    const opencodePort = process.env.OPENCODE_PORT || 4096;
+    const rawOpencodeUrl = process.env.OPENCODE_URL || `http://127.0.0.1:${opencodePort}`;
+    const opencodeUrlCheck = validateEndpointUrl(rawOpencodeUrl, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'OPENCODE_URL'
+    });
+    if (!opencodeUrlCheck.ok) {
+      return { status: 'BLOCKED', url: rawOpencodeUrl, reason: opencodeUrlCheck.reason };
+    }
     const opencodeUrl = opencodeUrlCheck.url;
-    opencodeApi = await fetchValidatedEndpoint(`${opencodeUrl}/session`, {
+    return fetchValidatedEndpoint(`${opencodeUrl}/session`, {
       allowedProtocols: ['http:', 'https:'],
       allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
       context: 'OPENCODE_URL',
@@ -660,22 +664,22 @@ async function diagnoseMesh(options = {}) {
         return { status: 'ONLINE', url: opencodeUrl, activeSessions: Array.isArray(sessions) ? sessions.length : 0 };
       })
       .catch(err => ({ status: 'OFFLINE', url: opencodeUrl, reason: err.message, remediation: `Start OpenCode with 'opencode serve --port ${opencodePort}'` }));
-  }
+  })();
 
-  // 3. Hermes Gateway
-  const hermesPort = process.env.HERMES_PORT || 8000;
-  const rawHermesUrl = process.env.HERMES_URL || `http://127.0.0.1:${hermesPort}`;
-  const hermesUrlCheck = validateEndpointUrl(rawHermesUrl, {
-    allowedProtocols: ['http:', 'https:'],
-    allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
-    context: 'HERMES_URL'
-  });
-  let hermesGateway;
-  if (!hermesUrlCheck.ok) {
-    hermesGateway = { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
-  } else {
+  // 3. Hermes Gateway (run concurrently with core diagnostics)
+  const hermesPromise = (async () => {
+    const hermesPort = process.env.HERMES_PORT || 8000;
+    const rawHermesUrl = process.env.HERMES_URL || `http://127.0.0.1:${hermesPort}`;
+    const hermesUrlCheck = validateEndpointUrl(rawHermesUrl, {
+      allowedProtocols: ['http:', 'https:'],
+      allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
+      context: 'HERMES_URL'
+    });
+    if (!hermesUrlCheck.ok) {
+      return { status: 'BLOCKED', url: rawHermesUrl, reason: hermesUrlCheck.reason };
+    }
     const hermesUrl = hermesUrlCheck.url;
-    hermesGateway = await fetchValidatedEndpoint(`${hermesUrl}/v1/models`, {
+    return fetchValidatedEndpoint(`${hermesUrl}/v1/models`, {
       allowedProtocols: ['http:', 'https:'],
       allowlistEnvVar: 'INTERCOM_ALLOWED_WAKE_HOSTS',
       context: 'HERMES_URL',
@@ -690,10 +694,16 @@ async function diagnoseMesh(options = {}) {
         return { status: 'ONLINE', url: hermesUrl };
       })
       .catch(err => ({ status: 'OFFLINE', url: hermesUrl, reason: err.message, remediation: `Start Hermes with 'hermes gateway'` }));
-  }
+  })();
+
+  const [core, opencodeApi, hermesGateway] = await Promise.all([
+    corePromise,
+    opencodePromise,
+    hermesPromise
+  ]);
 
   // 4. Active Mailboxes (skip traversal if mesh directory failed symlink security check)
-  const mailboxes = core.storage.securityOk ? await listActiveMailboxes() : [];
+  const mailboxes = core.storage.securityOk ? (core.mailboxes || []) : [];
 
   return {
     timestamp: core.timestamp,

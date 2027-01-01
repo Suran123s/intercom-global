@@ -436,7 +436,11 @@ async function handleGetPeers(req, res, ctx) {
 async function handleGetDoctor(req, res, ctx) {
   const { diagnoseMesh } = require('../controllers/autowake');
   try {
-    const health = await diagnoseMesh({ port: ctx.port, meshDir: ctx.meshDir });
+    const refreshParam = ctx.parsedUrl && ctx.parsedUrl.searchParams
+      ? (ctx.parsedUrl.searchParams.get('refresh') || '').toLowerCase()
+      : '';
+    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+    const health = await diagnoseMesh({ port: ctx.port, meshDir: ctx.meshDir, forceRefresh });
     sendJson(res, 200, health);
   } catch (err) {
     sendError(res, err, 500);

@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { getMeshDir } = require('../config');
-const { safeReaddir, safeReaddirSync } = require('./safe-fs');
+const { safeReaddir, safeReaddirSync, SecurityError } = require('./safe-fs');
 
 async function isRealDirectoryEntry(dirPath, entry) {
   if (!entry || entry.isSymbolicLink()) return false;
@@ -138,6 +138,7 @@ const VALID_BACKGROUND_SUBSYSTEMS = new Set([
   'pi_intercom',
   'jules_bridge',
   'metrics_server',
+  'metrics_gauge_scan',
   'daemon'
 ]);
 const VALID_WAKE_CHANNELS = new Set([
@@ -360,6 +361,7 @@ class MetricsRegistry {
     this._gaugeScanGeneration = new Map(); // cacheKey -> monotonic scan generation
     this._gaugeCacheGeneration = new Map(); // cacheKey -> latest committed generation
     this._inFlightGaugeScans = new Map(); // cacheKey -> Promise
+    this._gaugeErrorLogThrottler = createErrorLogThrottler();
   }
 
   get baseMeshDir() {
@@ -864,6 +866,34 @@ class MetricsRegistry {
     }
   }
 
+  _recordGaugeScanError(scanErrors, subdir, err, meshDir) {
+    if (!err) return;
+    const isSecurityError = Boolean(err instanceof SecurityError || err.name === 'SecurityError');
+    if (!isSecurityError && err.code === 'ENOENT') return;
+
+    const code = err.code !== undefined && err.code !== null
+      ? String(err.code)
+      : (isSecurityError ? 'SECURITY_ERROR' : 'UNKNOWN');
+    const errorName = err.name ? String(err.name) : 'Error';
+    const message = sanitizeErrorMessage(err.message || String(err));
+
+    scanErrors.push({
+      subdir,
+      code,
+      errorName,
+      message,
+      isSecurityError
+    });
+
+    this.recordBackgroundError('metrics_gauge_scan');
+    this._gaugeErrorLogThrottler.log(`${meshDir || ''}:${subdir}:${code}:${errorName}`, {
+      event: 'metrics_gauge_scan_error',
+      subsystem: 'metrics_gauge_scan',
+      operation: `scan_${subdir}`,
+      err
+    });
+  }
+
   /**
    * Asynchronously scans filesystem for active mailboxes, DLQ messages, poison pills, and held CAS locks.
    * Caches results briefly (default 1500ms) to protect the daemon against Prometheus scrape storms.
@@ -900,6 +930,7 @@ class MetricsRegistry {
       let dlqCount = 0;
       let dlqPoisonCount = 0;
       let activeLocks = 0;
+      const scanErrors = [];
 
       const inboxBase = path.join(meshDir, 'inbox');
       try {
@@ -931,21 +962,34 @@ class MetricsRegistry {
                     }
                   }
                   mailboxCounts.set(d.name, count);
-                } catch {}
+                } catch (err) {
+                  this._recordGaugeScanError(scanErrors, `inbox/${d.name}`, err, meshDir);
+                }
               })
             );
           }
         }
-      } catch {}
+      } catch (err) {
+        this._recordGaugeScanError(scanErrors, 'inbox', err, meshDir);
+      }
 
       const dlqBase = path.join(meshDir, 'dlq');
       const poisonBase = path.join(dlqBase, 'poison');
       const locksBase = path.join(meshDir, 'locks');
 
       const [dlqEntries, poisonEntries, lockEntries] = await Promise.all([
-        safeReaddir(dlqBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null),
-        safeReaddir(poisonBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null),
-        safeReaddir(locksBase, { baseDir: meshDir, withFileTypes: true }).catch(() => null)
+        safeReaddir(dlqBase, { baseDir: meshDir, withFileTypes: true }).catch((err) => {
+          this._recordGaugeScanError(scanErrors, 'dlq', err, meshDir);
+          return null;
+        }),
+        safeReaddir(poisonBase, { baseDir: meshDir, withFileTypes: true }).catch((err) => {
+          this._recordGaugeScanError(scanErrors, 'dlq/poison', err, meshDir);
+          return null;
+        }),
+        safeReaddir(locksBase, { baseDir: meshDir, withFileTypes: true }).catch((err) => {
+          this._recordGaugeScanError(scanErrors, 'locks', err, meshDir);
+          return null;
+        })
       ]);
 
       if (Array.isArray(dlqEntries)) {
@@ -975,10 +1019,13 @@ class MetricsRegistry {
         mailboxCounts,
         dlqCount,
         dlqPoisonCount,
-        activeLocks
+        activeLocks,
+        scanErrors
       };
 
-      if (ttlMs > 0 && scanGen > (this._gaugeCacheGeneration.get(cacheKey) || 0)) {
+      if (scanErrors.length > 0) {
+        this._gaugeCache.delete(cacheKey);
+      } else if (ttlMs > 0 && scanGen > (this._gaugeCacheGeneration.get(cacheKey) || 0)) {
         this._gaugeCacheGeneration.set(cacheKey, scanGen);
         this._gaugeCache.set(cacheKey, {
           expiresAt: Date.now() + ttlMs,
@@ -1010,6 +1057,7 @@ class MetricsRegistry {
     let dlqCount = 0;
     let dlqPoisonCount = 0;
     let activeLocks = 0;
+    const scanErrors = [];
 
     const inboxBase = path.join(meshDir, 'inbox');
     try {
@@ -1032,11 +1080,15 @@ class MetricsRegistry {
                 }
               }
               mailboxCounts.set(d.name, count);
-            } catch {}
+            } catch (err) {
+              this._recordGaugeScanError(scanErrors, `inbox/${d.name}`, err, meshDir);
+            }
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      this._recordGaugeScanError(scanErrors, 'inbox', err, meshDir);
+    }
 
     const dlqBase = path.join(meshDir, 'dlq');
     try {
@@ -1046,7 +1098,9 @@ class MetricsRegistry {
           dlqCount++;
         }
       }
-    } catch {}
+    } catch (err) {
+      this._recordGaugeScanError(scanErrors, 'dlq', err, meshDir);
+    }
 
     const poisonBase = path.join(dlqBase, 'poison');
     try {
@@ -1056,7 +1110,9 @@ class MetricsRegistry {
           dlqPoisonCount++;
         }
       }
-    } catch {}
+    } catch (err) {
+      this._recordGaugeScanError(scanErrors, 'dlq/poison', err, meshDir);
+    }
 
     const locksBase = path.join(meshDir, 'locks');
     try {
@@ -1066,22 +1122,38 @@ class MetricsRegistry {
           activeLocks++;
         }
       }
-    } catch {}
+    } catch (err) {
+      this._recordGaugeScanError(scanErrors, 'locks', err, meshDir);
+    }
 
     return {
       activeMailboxes,
       mailboxCounts,
       dlqCount,
       dlqPoisonCount,
-      activeLocks
+      activeLocks,
+      scanErrors
     };
   }
 
   _applyFilesystemGauges(fsGauges) {
-    this.setGauge('intercom_mailboxes_total', {}, fsGauges.activeMailboxes);
-    this.setGauge('intercom_dlq_messages_total', {}, fsGauges.dlqCount);
-    this.setGauge('intercom_dlq_poison_messages', {}, fsGauges.dlqPoisonCount);
-    this.setGauge('intercom_active_locks_total', {}, fsGauges.activeLocks);
+    const failedSubdirs = new Set(
+      Array.isArray(fsGauges && fsGauges.scanErrors)
+        ? fsGauges.scanErrors.map((e) => e && e.subdir).filter(Boolean)
+        : []
+    );
+    if (!failedSubdirs.has('inbox')) {
+      this.setGauge('intercom_mailboxes_total', {}, fsGauges.activeMailboxes);
+    }
+    if (!failedSubdirs.has('dlq')) {
+      this.setGauge('intercom_dlq_messages_total', {}, fsGauges.dlqCount);
+    }
+    if (!failedSubdirs.has('dlq/poison')) {
+      this.setGauge('intercom_dlq_poison_messages', {}, fsGauges.dlqPoisonCount);
+    }
+    if (!failedSubdirs.has('locks')) {
+      this.setGauge('intercom_active_locks_total', {}, fsGauges.activeLocks);
+    }
     return fsGauges;
   }
 
