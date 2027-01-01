@@ -175,7 +175,10 @@ class DlqRetryDaemon {
         incrementRetries: false
       });
 
-      atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2));
+      atomicWriteFileSync(filePath, JSON.stringify(dlqItem, null, 2), {
+        baseDir: this.dlqDir,
+        fsync: true
+      });
       metrics.recordDlqEnqueue(dlqItem.lastError);
       return dlqItem;
     }, { ttlMs: 5000, timeoutMs: 5000, meshDir: this.meshDir });
