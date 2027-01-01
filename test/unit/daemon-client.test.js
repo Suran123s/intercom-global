@@ -421,10 +421,17 @@ test('CLI metrics succeeds on realistic >64KB snapshots under 512KB cap and fall
   // 2. Redirects and >512KB responses fall back cleanly to local filesystem metrics
   for (const mode of [301, 302, 307, 308, 'oversized']) {
     metricsMode = mode;
-    const { stdout: fallbackOut } = await execFileAsync('node', [BIN_CLI, 'metrics', '--json', '--port', String(stubPort)], { encoding: 'utf8', env });
+    const { stdout: fallbackOut, stderr: fallbackErr } = await execFileAsync('node', [BIN_CLI, 'metrics', '--json', '--port', String(stubPort)], { encoding: 'utf8', env });
     const parsedFallback = JSON.parse(fallbackOut);
-    assert.strictEqual(parsedFallback.daemonRunning, false, `CLI metrics (${mode}) must fall back to local metrics`);
+    assert.strictEqual(parsedFallback.daemonRunning, true, `CLI metrics (${mode}) must report running stub daemon on fallback`);
     assert.strictEqual(parsedFallback.source, 'local-fallback');
+    assert.ok(typeof parsedFallback.fallbackReason === 'string' && parsedFallback.fallbackReason.length > 0, `CLI metrics (${mode}) must include fallbackReason`);
+    assert.match(fallbackErr, /\[INTERCOM NOTICE\].*local filesystem fallback/i);
+    assert.ok(Array.isArray(parsedFallback.counters));
+    assert.ok(Array.isArray(parsedFallback.histograms));
+    assert.ok(Array.isArray(parsedFallback.gauges));
+    assert.ok(parsedFallback.compaction && typeof parsedFallback.compaction === 'object');
+    assert.ok(parsedFallback.process && typeof parsedFallback.process === 'object');
   }
 
   assert.strictEqual(metricsHits, 7, 'CLI metrics must have contacted /metrics for all 7 cases');

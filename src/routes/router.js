@@ -17,6 +17,7 @@ const {
 } = require('../bridges/a2a');
 const {
   authenticateRequest,
+  authorizeOperatorPrincipal,
   issueScopedToken,
   isStrictAgentAuthEnabled,
   loadAuthToken,
@@ -33,7 +34,8 @@ function createForbiddenError(message) {
 }
 
 function requireAdminPrincipal(principal) {
-  if (!principal || principal.role !== 'admin' || principal.isMaster !== true) {
+  const authz = authorizeOperatorPrincipal(principal, { requireMasterAdmin: true });
+  if (!authz.allowed) {
     throw createForbiddenError('Forbidden: master admin token required');
   }
 }
@@ -434,12 +436,13 @@ async function handleGetPeers(req, res, ctx) {
 
 // 3c. Doctor — full mesh health probe (used by web dashboard)
 async function handleGetDoctor(req, res, ctx) {
-  const { diagnoseMesh } = require('../controllers/autowake');
   try {
+    requireAdminPrincipal(ctx.principal);
+    const { diagnoseMesh } = require('../controllers/autowake');
     const health = await diagnoseMesh({ port: ctx.port, meshDir: ctx.meshDir });
     sendJson(res, 200, health);
   } catch (err) {
-    sendError(res, err, 500);
+    sendError(res, err, err.statusCode || 500);
   }
 }
 
@@ -937,12 +940,17 @@ async function handleSpawnAgent(req, res, ctx) {
 // 15. Prometheus Metrics Exporter
 async function handleGetMetrics(req, res, ctx) {
   try {
-    const { metrics } = require('../core/metrics');
     const searchParams = ctx && ctx.parsedUrl ? ctx.parsedUrl.searchParams : null;
+    const refreshParam = (searchParams && searchParams.get('refresh') || '').toLowerCase();
+    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+    const authz = authorizeOperatorPrincipal(ctx && ctx.principal, { requireMasterAdmin: forceRefresh });
+    if (!authz.allowed) {
+      return sendError(res, authz.error, authz.statusCode);
+    }
+
+    const { metrics } = require('../core/metrics');
     const format = (searchParams && searchParams.get('format') || '').toLowerCase();
     if (format === 'json') {
-      const refreshParam = (searchParams && searchParams.get('refresh') || '').toLowerCase();
-      const forceRefresh = refreshParam === '1' || refreshParam === 'true';
       const snapshot = await metrics.getJsonSnapshotAsync(forceRefresh ? { forceRefresh: true } : {});
       return sendJson(res, 200, {
         daemonRunning: true,
@@ -950,11 +958,11 @@ async function handleGetMetrics(req, res, ctx) {
         ...snapshot
       });
     }
-    const body = await metrics.formatPrometheusAsync();
+    const body = await metrics.formatPrometheusAsync(forceRefresh ? { forceRefresh: true } : {});
     res.writeHead(200, getSecurityHeaders({ 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }));
     res.end(body);
   } catch (err) {
-    sendError(res, err, 500);
+    sendError(res, err, err.statusCode || 500);
   }
 }
 
