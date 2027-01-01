@@ -27,7 +27,8 @@ const {
   touchHeartbeat
 } = require('./core/registry');
 const { interruptAgent } = require('./core/interrupter');
-const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./core/daemon');
+const { IntercomDaemon, startDaemon, getDaemonStatus } = require('./core/daemon');
+const { stopDaemon: stopManagedDaemon } = require('./core/daemon-manager');
 const { runDoctorDiagnostics } = require('./core/doctor');
 const { fetchLoopbackDaemon, METRICS_MAX_DAEMON_RESPONSE_BYTES } = require('./core/daemon-client');
 const { getAgentAuthHeaders } = require('./core/auth');
@@ -657,11 +658,20 @@ async function run(rawArgv = process.argv.slice(2)) {
           }
         } else if (sub === 'stop') {
           console.log(`[DAEMON] Stopping daemon on port ${port}...`);
-          const stopped = await stopDaemon(port);
-          if (stopped) {
+          const res = stopManagedDaemon(port);
+          if (res.status === 'stopped') {
             console.log('[DAEMON] Daemon stopped successfully.');
-          } else {
+          } else if (res.status === 'not_running') {
             console.log('[DAEMON] No running daemon found or PID file already clean.');
+          } else if (res.status === 'port_conflict') {
+            console.error(`[DAEMON ERROR] Port conflict on 127.0.0.1:${port}: ${res.error || res.reason || 'another non-Intercom server is occupying this port'}.`);
+            process.exitCode = 1;
+          } else if (res.status === 'unverified_pid') {
+            console.error(`[DAEMON ERROR] Refusing to stop unverified process (PID ${res.pid}): ${res.error || res.reason || 'tracked PID does not match a verified Intercom daemon'}.`);
+            process.exitCode = 1;
+          } else {
+            console.error(`[DAEMON ERROR] ${res.error || 'Failed to stop daemon.'}`);
+            process.exitCode = 1;
           }
         } else if (sub === 'run') {
           console.log(`[DAEMON] Running foreground loopback daemon on 127.0.0.1:${port}...`);

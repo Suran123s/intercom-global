@@ -19,7 +19,8 @@ const {
   openDaemonLogFdSync,
   closeFdSafe,
   readDaemonLogTailSync,
-  isProcessZombie
+  isProcessZombie,
+  isIntercomDaemonProcess
 } = require('./daemon-log');
 
 const BIN_FILE = path.join(__dirname, '../../bin/intercom.js');
@@ -226,7 +227,7 @@ function sendGracefulShutdownSync(port) {
     return false;
   }
   try {
-    const token = loadAuthToken(normalizedPort) || '';
+    const token = loadAuthToken(normalizedPort, getMeshDir(), { allowDefaultFallback: false }) || '';
     const script = `const h=require('http');const t=process.env.INTERCOM_SHUTDOWN_TOKEN;const headers=t?{Authorization:'Bearer '+t}:{};const r=h.request({hostname:'127.0.0.1',port:${normalizedPort},path:'/api/intercom/shutdown',method:'POST',headers,timeout:800},res=>{res.resume();process.exit(res.statusCode>=200&&res.statusCode<300?0:1)});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1);});r.end();`;
     childProcess.execFileSync(process.execPath, ['-e', script], {
       timeout: 1200,
@@ -354,7 +355,20 @@ function stopDaemon(port = null) {
   const normalizedPort = (port !== null && port !== undefined) ? normalizePort(port) : null;
   const meshDir = getMeshDir();
   const rec = readPidRecord(normalizedPort);
-  if (!rec) return { status: 'not_running' };
+  if (!rec) {
+    if (normalizedPort !== null) {
+      const probe = probeHealthSync(normalizedPort);
+      if (probe.status === 'port_conflict') {
+        return {
+          status: 'port_conflict',
+          port: normalizedPort,
+          reason: probe.reason,
+          error: `Port conflict on 127.0.0.1:${normalizedPort}: another non-Intercom server is occupying this port (${probe.reason})`
+        };
+      }
+    }
+    return { status: 'not_running' };
+  }
 
   const targetPort = normalizedPort !== null ? normalizedPort : rec.port;
   const defaultFile = getDefaultPidFile(meshDir);
@@ -406,12 +420,47 @@ function stopDaemon(port = null) {
 
   if (!isRunning(rec.pid)) {
     cleanupPidFiles();
+    if (targetPort) {
+      const probe = probeHealthSync(targetPort);
+      if (probe.status === 'port_conflict') {
+        return {
+          status: 'port_conflict',
+          port: targetPort,
+          reason: probe.reason,
+          error: `Port conflict on 127.0.0.1:${targetPort}: another non-Intercom server is occupying this port (${probe.reason})`
+        };
+      }
+    }
     return { status: 'not_running' };
   }
 
   try {
-    // Attempt graceful HTTP shutdown before SIGTERM so SSE streams flush/close cleanly on Windows
-    if (targetPort) {
+    // 1. Verify daemon health before sending bearer credentials or signaling the tracked PID
+    const health = targetPort ? probeHealthSync(targetPort) : null;
+    if (health && health.status === 'port_conflict') {
+      return {
+        status: 'port_conflict',
+        port: targetPort,
+        pid: rec.pid,
+        reason: health.reason,
+        error: `Port conflict on 127.0.0.1:${targetPort}: another non-Intercom server is occupying this port (${health.reason})`
+      };
+    }
+
+    if (health && health.status === 'online' && health.pid !== rec.pid) {
+      return {
+        status: 'unverified_pid',
+        port: targetPort,
+        pid: rec.pid,
+        reason: 'pid_mismatch',
+        error: `Refusing to stop port ${targetPort}: health probe reported PID ${health.pid}, which does not match tracked PID ${rec.pid}`
+      };
+    }
+
+    const verifiedByHealth = Boolean(health && health.status === 'online' && health.pid === rec.pid);
+
+    // 2. Only attempt graceful HTTP shutdown with bearer credentials when health probe verified this Intercom daemon
+    if (verifiedByHealth && targetPort) {
       const sent = sendGracefulShutdownSync(targetPort);
       if (sent) {
         const deadline = Date.now() + 800;
@@ -421,7 +470,19 @@ function stopDaemon(port = null) {
       }
     }
 
+    // 3. Before sending SIGTERM to any live external PID, require verified ownership (health probe or OS process identity)
     if (rec.pid !== process.pid && isRunning(rec.pid)) {
+      const verifiedOwnership = verifiedByHealth || isIntercomDaemonProcess(rec.pid, targetPort);
+      if (!verifiedOwnership) {
+        return {
+          status: 'unverified_pid',
+          port: targetPort,
+          pid: rec.pid,
+          reason: 'process_identity_mismatch',
+          error: `Refusing to signal PID ${rec.pid}: process is not a verified Intercom daemon`
+        };
+      }
+
       try {
         process.kill(rec.pid, 'SIGTERM');
       } catch (killErr) {
