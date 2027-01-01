@@ -2344,7 +2344,8 @@ async function syncLiveRegistry(options = {}) {
         const started = Date.now();
         const res = await fetchWithTimeout(src.url, {
           timeoutMs,
-          fetchImpl: options.fetchImpl
+          fetchImpl: options.fetchImpl,
+          dnsLookup: options.dnsLookup
         });
         return { src, res, durationMs: Date.now() - started };
       })
