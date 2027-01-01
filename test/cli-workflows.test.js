@@ -21,7 +21,7 @@ const {
   startFileMeshWatcher
 } = require('../src/cli');
 const { getBrokerConnectTarget } = require('../src/config');
-const { writeMessage } = require('../src/core/mesh');
+const { writeMessage, getInboxDir, getInboxFile } = require('../src/core/mesh');
 const { MessageEnvelope } = require('../src/core/message');
 const { enqueueDlq } = require('../src/core/dlq');
 const { IntercomDaemon } = require('../src/core/daemon');
@@ -1159,3 +1159,111 @@ test('runDoctor hardens meshDir to 0o700, tightens existing 0o755, and rejects s
   assert.match(cap.out(), /Mesh Storage Permissions\s*:\s*UNAVAILABLE \/ READ-ONLY/);
   assert.match(cap.out(), /Result: UNHEALTHY - .*mesh directory not writable/);
 });
+
+test('intercom read defaults to deliverableOnly with --all opt-in, intercom check avoids mutating suppressed files, and startFileMeshWatcher emits legacy updates', async (t) => {
+  const cap = captureConsole(t);
+  const { meshDir } = withIsolatedMeshEnv(t, 'cli-delivery-filter-');
+  const agent = 'cli-deliver-agent';
+  const now = Date.now();
+
+  const expiredEnv = MessageEnvelope.create({
+    sender: 'lead',
+    recipient: agent,
+    payload: { message: 'expired-item' },
+    epochMs: now - 120_000,
+    ttl: 1000
+  });
+  const completedEnv = MessageEnvelope.create({
+    sender: 'lead',
+    recipient: agent,
+    payload: { message: 'completed-item' },
+    epochMs: now - 60_000,
+    status: 'COMPLETED'
+  });
+  const liveEnv = MessageEnvelope.create({
+    sender: 'lead',
+    recipient: agent,
+    payload: { message: 'live-item' },
+    epochMs: now - 5_000,
+    ttl: 300_000
+  });
+
+  for (const env of [expiredEnv, completedEnv, liveEnv]) {
+    await writeMessage(agent, env, { meshDir });
+  }
+
+  // Default read omits expired and COMPLETED
+  cap.reset();
+  await run(['read', agent]);
+  const defaultRead = JSON.parse(cap.out());
+  assert.deepStrictEqual(defaultRead.map((m) => m.id), [liveEnv.id]);
+
+  // --all flag works both before and after agent positional argument
+  cap.reset();
+  await run(['read', '--all', agent]);
+  const allBefore = JSON.parse(cap.out());
+  assert.strictEqual(allBefore.length, 3);
+
+  cap.reset();
+  await run(['read', agent, '--all']);
+  const allAfter = JSON.parse(cap.out());
+  assert.strictEqual(allAfter.length, 3);
+
+  // check marks only live envelope and leaves expired/completed files untouched
+  cap.reset();
+  await run(['check', agent]);
+  const checked = JSON.parse(cap.out());
+  assert.deepStrictEqual(checked.map((m) => m.id), [liveEnv.id]);
+  assert.strictEqual(checked[0].read, true);
+
+  const inboxDir = getInboxDir(agent, meshDir);
+  for (const id of [expiredEnv.id, completedEnv.id]) {
+    const f = fs.readdirSync(inboxDir).find((name) => name.includes(id));
+    const parsed = JSON.parse(fs.readFileSync(path.join(inboxDir, f), 'utf8'));
+    assert.strictEqual(parsed.read, false);
+  }
+
+  // startFileMeshWatcher delivers legacy message after discrete message populates seenIds
+  const watchAgent = 'cli-watch-legacy';
+  await writeMessage(watchAgent, MessageEnvelope.create({
+    sender: 'lead',
+    recipient: watchAgent,
+    payload: { message: 'discrete-before-legacy' },
+    epochMs: now - 1_000,
+    ttl: 300_000
+  }), { meshDir });
+
+  cap.reset();
+  const ac = new AbortController();
+  const watchPromise = startFileMeshWatcher(watchAgent, { signal: ac.signal });
+  t.after(async () => {
+    ac.abort();
+    await watchPromise;
+  });
+
+  await waitForCondition(() => cap.out().includes('discrete-before-legacy'), {
+    timeoutMs: 4000,
+    label: 'watcher prints discrete message'
+  });
+
+  fs.writeFileSync(getInboxFile(watchAgent, meshDir), JSON.stringify([
+    {
+      id: 'cli-watch-legacy-2',
+      from: 'lead',
+      to: watchAgent,
+      message: 'legacy-after-discrete',
+      epochMs: Date.now(),
+      ttl: 300_000,
+      read: false
+    }
+  ], null, 2));
+
+  await waitForCondition(() => cap.out().includes('legacy-after-discrete'), {
+    timeoutMs: 4000,
+    label: 'watcher prints legacy message after discrete'
+  });
+
+  ac.abort();
+  await watchPromise;
+});
+

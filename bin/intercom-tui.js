@@ -3470,7 +3470,7 @@ async function markPeerInboxRead(agentName) {
 
   let markedCount = 0;
   try {
-    const diskMsgs = readInboxSync(cleanAgent) || [];
+    const diskMsgs = readInboxSync(cleanAgent, { deliverableOnly: true }) || [];
     for (const m of diskMsgs) {
       if (m && m.id && !(m.read || (m.metadata && m.metadata.read))) {
         const updated = updateDiscreteEnvelopeSync(cleanAgent, m.id, (env) => ({
@@ -3491,7 +3491,7 @@ async function markPeerInboxRead(agentName) {
   const cleanSelf = getSafeSelfAgent();
   if (cleanSelf && cleanSelf.toLowerCase() !== cleanAgent.toLowerCase()) {
     try {
-      const selfDiskMsgs = readInboxSync(cleanSelf) || [];
+      const selfDiskMsgs = readInboxSync(cleanSelf, { deliverableOnly: true }) || [];
       const targetLower = cleanAgent.toLowerCase();
       for (const m of selfDiskMsgs) {
         if (!m || !m.id) continue;

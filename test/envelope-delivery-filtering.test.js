@@ -13,17 +13,21 @@ const {
   readInboxAsync,
   readInboxSync,
   readInbox,
+  checkAndMarkRead,
+  checkAndMarkReadAsync,
   waitForUnread,
   isSuppressedEnvelope,
   clearMeshCache,
+  getInboxDir,
   getInboxFile,
   getLegacyInboxLockKey,
   acquireLockSync,
   releaseLockSync
 } = require('../src/core/mesh');
+const { run: runCli, startFileMeshWatcher } = require('../src/cli');
 const { MessageEnvelope } = require('../src/core/message');
 const { PiIntercomClient } = require('../src/bridges/pi-intercom');
-const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
+const { withIsolatedMeshEnv, waitForCondition } = require('./helpers/isolated-env');
 
 const PY_SDK_PATH = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
 
@@ -877,4 +881,208 @@ test('Python antigravity-sdk.py check_inbox preserves raw payload and extracts m
   assert.strictEqual(topMsg.message, 'Top-level abort reason');
   assert.strictEqual(topMsg.payload, null);
 });
+
+test('CLI read/check and checkAndMarkRead enforce delivery filtering without mutating suppressed envelopes on disk', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-cli-filter-');
+  clearMeshCache();
+  const agent = 'cli-filter-agent';
+  const now = Date.now();
+
+  const expiredEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'expired-cli' },
+    epochMs: now - 120_000,
+    ttl: 1000
+  });
+  const completedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'completed-cli' },
+    epochMs: now - 90_000,
+    status: 'COMPLETED'
+  });
+  const ackedEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'acked-cli' },
+    epochMs: now - 80_000,
+    status: 'ACKNOWLEDGED'
+  });
+  const liveEnv = MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'live-cli' },
+    epochMs: now - 10_000,
+    ttl: 300_000
+  });
+
+  for (const env of [expiredEnv, completedEnv, ackedEnv, liveEnv]) {
+    await writeMessage(agent, env, { meshDir });
+  }
+
+  // Capture raw disk contents of suppressed discrete files before CLI read/check
+  const inboxDir = getInboxDir(agent, meshDir);
+  const readDiskById = (id) => {
+    const file = fs.readdirSync(inboxDir).find((f) => f.includes(id));
+    assert.ok(file, `Expected file on disk for ${id}`);
+    return JSON.parse(fs.readFileSync(path.join(inboxDir, file), 'utf8'));
+  };
+
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  t.after(() => { console.log = origLog; });
+
+  // 1. intercom read <agent> returns only live deliverable envelopes
+  await runCli(['read', agent]);
+  const defaultRead = JSON.parse(logs.join('\n'));
+  assert.deepStrictEqual(defaultRead.map((m) => m.id), [liveEnv.id]);
+
+  // 2. intercom read <agent> --all returns all raw envelopes without mutating disk
+  logs.length = 0;
+  await runCli(['read', agent, '--all']);
+  const allRead = JSON.parse(logs.join('\n'));
+  assert.strictEqual(allRead.length, 4);
+  assert.deepStrictEqual(
+    allRead.map((m) => m.id),
+    [expiredEnv.id, completedEnv.id, ackedEnv.id, liveEnv.id]
+  );
+
+  // 3. intercom check <agent> marks only live envelope read and leaves suppressed files untouched
+  logs.length = 0;
+  await runCli(['check', agent]);
+  const checked = JSON.parse(logs.join('\n'));
+  assert.deepStrictEqual(checked.map((m) => m.id), [liveEnv.id]);
+  assert.strictEqual(checked[0].read, true);
+  assert.strictEqual(checked[0].message, 'live-cli');
+
+  assert.strictEqual(readDiskById(liveEnv.id).read, true);
+  assert.strictEqual(readDiskById(expiredEnv.id).read, false);
+  assert.strictEqual(readDiskById(completedEnv.id).read, false);
+  assert.strictEqual(readDiskById(ackedEnv.id).read, false);
+
+  // 4. Subsequent check returns empty and raw readInboxSync/readInbox still return all 4
+  logs.length = 0;
+  await runCli(['check', agent]);
+  assert.deepStrictEqual(JSON.parse(logs.join('\n')), []);
+  assert.strictEqual(readInboxSync(agent, { meshDir }).length, 4);
+  assert.strictEqual(readInbox(agent, { meshDir }).length, 4);
+});
+
+test('checkAndMarkRead and checkAndMarkReadAsync leave suppressed discrete and legacy entries unmodified on disk', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-markread-suppress-');
+  clearMeshCache();
+  const now = Date.now();
+
+  for (const mode of ['sync', 'async']) {
+    const agent = `mark-${mode}-agent`;
+    const expiredEnv = MessageEnvelope.create({
+      sender: 'supervisor',
+      recipient: agent,
+      payload: { message: 'expired-disc' },
+      epochMs: now - 120_000,
+      ttl: 1000
+    });
+    const completedEnv = MessageEnvelope.create({
+      sender: 'supervisor',
+      recipient: agent,
+      payload: { message: 'completed-disc' },
+      epochMs: now - 90_000,
+      status: 'COMPLETED'
+    });
+    const liveEnv = MessageEnvelope.create({
+      sender: 'supervisor',
+      recipient: agent,
+      payload: { message: 'live-disc' },
+      epochMs: now - 5_000,
+      ttl: 300_000
+    });
+    for (const env of [expiredEnv, completedEnv, liveEnv]) {
+      await writeMessage(agent, env, { meshDir });
+    }
+
+    const legacyFile = getInboxFile(agent, meshDir);
+    fs.writeFileSync(legacyFile, JSON.stringify([
+      { id: `${mode}-leg-expired`, from: 'supervisor', to: agent, message: 'old', epochMs: now - 60_000, ttl: 1000, read: false },
+      { id: `${mode}-leg-acked`, from: 'supervisor', to: agent, message: 'acked', epochMs: now - 50_000, status: 'ACKNOWLEDGED', read: false },
+      { id: `${mode}-leg-live`, from: 'supervisor', to: agent, message: 'live-leg', epochMs: now - 2_000, ttl: 300_000, read: false }
+    ], null, 2));
+
+    const marked = mode === 'sync'
+      ? checkAndMarkRead(agent, { meshDir, now })
+      : await checkAndMarkReadAsync(agent, { meshDir, now });
+    assert.deepStrictEqual(marked.map((m) => m.id), [liveEnv.id, `${mode}-leg-live`]);
+
+    // Verify discrete suppressed files were not mutated to read: true
+    const inboxDir = getInboxDir(agent, meshDir);
+    for (const suppressedId of [expiredEnv.id, completedEnv.id]) {
+      const f = fs.readdirSync(inboxDir).find((name) => name.includes(suppressedId));
+      const disk = JSON.parse(fs.readFileSync(path.join(inboxDir, f), 'utf8'));
+      assert.strictEqual(disk.read, false, `${mode}: suppressed discrete ${suppressedId} must remain read: false`);
+      assert.strictEqual(disk.readAt, undefined, `${mode}: suppressed discrete ${suppressedId} must not get readAt`);
+    }
+
+    // Verify legacy suppressed entries were not mutated to read: true
+    const legacyDisk = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+    assert.strictEqual(legacyDisk.find((m) => m.id === `${mode}-leg-expired`).read, false);
+    assert.strictEqual(legacyDisk.find((m) => m.id === `${mode}-leg-acked`).read, false);
+    assert.strictEqual(legacyDisk.find((m) => m.id === `${mode}-leg-live`).read, true);
+  }
+});
+
+test('startFileMeshWatcher delivers legacy mesh/<agent>.json messages written after discrete messages populate seenIds', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-watch-legacy-');
+  clearMeshCache();
+  const agent = 'watch-mixed-agent';
+  const now = Date.now();
+
+  await writeMessage(agent, MessageEnvelope.create({
+    sender: 'supervisor',
+    recipient: agent,
+    payload: { message: 'first-discrete-msg' },
+    epochMs: now - 5_000,
+    ttl: 300_000
+  }), { meshDir });
+
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  t.after(() => { console.log = origLog; });
+
+  const ac = new AbortController();
+  const watchPromise = startFileMeshWatcher(agent, { signal: ac.signal });
+  t.after(async () => {
+    ac.abort();
+    await watchPromise;
+  });
+
+  await waitForCondition(() => logs.some((line) => line.includes('first-discrete-msg')), {
+    timeoutMs: 4000,
+    label: 'startFileMeshWatcher prints initial discrete message'
+  });
+
+  // Write a new legacy message while inbox/<agent> directory mtime stays unchanged
+  const legacyFile = getInboxFile(agent, meshDir);
+  fs.writeFileSync(legacyFile, JSON.stringify([
+    {
+      id: 'watch-legacy-2',
+      from: 'supervisor',
+      to: agent,
+      message: 'second-legacy-msg',
+      epochMs: Date.now(),
+      ttl: 300_000,
+      read: false
+    }
+  ], null, 2));
+
+  await waitForCondition(() => logs.some((line) => line.includes('second-legacy-msg')), {
+    timeoutMs: 4000,
+    label: 'startFileMeshWatcher prints legacy message written after discrete message'
+  });
+
+  ac.abort();
+  await watchPromise;
+});
+
 

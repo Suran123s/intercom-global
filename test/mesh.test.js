@@ -386,3 +386,81 @@ test('discrete inbox readers, mailbox listing, read-marking, compaction, and ack
   assert.strictEqual(compactReport.prunedExpired, 1);
   assert.deepStrictEqual(readInboxSync(agentName, { meshDir }).map((m) => m.id), ['task_99_sync']);
 });
+
+test('checkAndMarkRead and checkAndMarkReadAsync skip expired and terminal envelopes without mutating disk files', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-mesh-mark-filter-');
+  const now = Date.now();
+
+  const agentSync = 'sync-guard-agent';
+  const expiredSync = new MessageEnvelope({
+    id: 'sync-expired-1',
+    sender: 'alice',
+    recipient: agentSync,
+    payload: { message: 'expired' },
+    epochMs: now - 120_000,
+    ttl: 1000,
+    read: false
+  });
+  const completedSync = new MessageEnvelope({
+    id: 'sync-completed-1',
+    sender: 'alice',
+    recipient: agentSync,
+    payload: { message: 'completed' },
+    epochMs: now - 60_000,
+    status: 'COMPLETED',
+    read: false
+  });
+  const ackedSync = new MessageEnvelope({
+    id: 'sync-acked-1',
+    sender: 'alice',
+    recipient: agentSync,
+    payload: { message: 'acked' },
+    epochMs: now - 50_000,
+    status: 'ACKNOWLEDGED',
+    read: false
+  });
+  const liveSync = new MessageEnvelope({
+    id: 'sync-live-1',
+    sender: 'alice',
+    recipient: agentSync,
+    payload: { message: 'live' },
+    epochMs: now - 5_000,
+    ttl: 300_000,
+    read: false
+  });
+
+  for (const env of [expiredSync, completedSync, ackedSync, liveSync]) {
+    await writeMessage(agentSync, env, { meshDir });
+  }
+
+  // Raw defaults on readInboxSync / readInbox still return all 4 envelopes
+  assert.strictEqual(readInboxSync(agentSync, { meshDir }).length, 4);
+  assert.strictEqual(readInbox(agentSync, { meshDir }).length, 4);
+
+  // checkAndMarkRead only marks and returns the live envelope
+  const markedSync = checkAndMarkRead(agentSync, { meshDir, now });
+  assert.deepStrictEqual(markedSync.map((m) => m.id), ['sync-live-1']);
+
+  const syncDir = getInboxDir(agentSync, meshDir);
+  for (const suppressedId of ['sync-expired-1', 'sync-completed-1', 'sync-acked-1']) {
+    const f = fs.readdirSync(syncDir).find((name) => name.includes(suppressedId));
+    const disk = JSON.parse(fs.readFileSync(path.join(syncDir, f), 'utf8'));
+    assert.strictEqual(disk.read, false);
+  }
+
+  // Legacy-only suppressed file must not be rewritten by checkAndMarkRead or checkAndMarkReadAsync
+  const legacyOnlyAgent = 'legacy-suppressed-only';
+  const legacyFile = getInboxFile(legacyOnlyAgent, meshDir);
+  const initialLegacyContent = JSON.stringify([
+    { id: 'leg-exp', from: 'alice', to: legacyOnlyAgent, message: 'old', epochMs: now - 60_000, ttl: 1000, read: false },
+    { id: 'leg-done', from: 'alice', to: legacyOnlyAgent, message: 'done', epochMs: now - 50_000, status: 'COMPLETED', read: false }
+  ], null, 2);
+  fs.writeFileSync(legacyFile, initialLegacyContent, 'utf8');
+
+  assert.deepStrictEqual(checkAndMarkRead(legacyOnlyAgent, { meshDir, now }), []);
+  assert.strictEqual(fs.readFileSync(legacyFile, 'utf8'), initialLegacyContent);
+
+  assert.deepStrictEqual(await checkAndMarkReadAsync(legacyOnlyAgent, { meshDir, now }), []);
+  assert.strictEqual(fs.readFileSync(legacyFile, 'utf8'), initialLegacyContent);
+});
+

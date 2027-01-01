@@ -6203,6 +6203,9 @@ function checkAndMarkRead(agentName, options = {}) {
   const meshDir = (options && options.meshDir) || getMeshDir();
   const markedMessages = [];
   const seenIds = new Set();
+  const nowMs = (options && typeof options.now === 'number' && Number.isFinite(options.now))
+    ? options.now
+    : Date.now();
   const nowIso = new Date().toISOString();
 
   // 1. Mark unread discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
@@ -6251,9 +6254,7 @@ function checkAndMarkRead(agentName, options = {}) {
             assertNoSymlinkPathSync(fullPath, meshDir);
             const raw = retryNtfsOperationSync(() => safeReadFileSync(fullPath, 'utf8', { baseDir: meshDir }));
             const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== 'object') continue;
-            const alreadyRead = parsed.read === true || (parsed.metadata && parsed.metadata.read === true);
-            if (alreadyRead) continue;
+            if (isSuppressedEnvelope(parsed, nowMs)) continue;
 
             const updated = {
               ...parsed,
@@ -6293,14 +6294,19 @@ function checkAndMarkRead(agentName, options = {}) {
         const raw = retryNtfsOperationSync(() => safeReadFileSync(file, 'utf8', { baseDir: meshDir }));
         const list = JSON.parse(raw);
         if (!Array.isArray(list)) return [];
-        const unread = list.filter(m => m && !m.read);
-        if (unread.length > 0) {
-          list.forEach(m => {
-            if (m && !m.read) {
-              m.read = true;
-              if (!m.readAt) m.readAt = nowIso;
-            }
-          });
+        const unread = [];
+        let mutated = false;
+        for (const m of list) {
+          if (isSuppressedEnvelope(m, nowMs)) continue;
+          m.read = true;
+          if (!m.readAt) m.readAt = nowIso;
+          if (m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata)) {
+            m.metadata = { ...m.metadata, read: true };
+          }
+          unread.push(m);
+          mutated = true;
+        }
+        if (mutated) {
           atomicWriteFileSync(file, JSON.stringify(list, null, 2), { baseDir: meshDir });
         }
         return unread;
@@ -6331,9 +6337,10 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
     : 50;
   const markedMessages = [];
   const seenIds = new Set();
+  const nowMs = (options && typeof options.now === 'number' && Number.isFinite(options.now))
+    ? options.now
+    : Date.now();
   const nowIso = new Date().toISOString();
-
-  const isAlreadyRead = (obj) => Boolean(obj && (obj.read === true || (obj.metadata && obj.metadata.read === true)));
 
   // 1. Mark unread v2 discrete envelopes in inbox/<agent>/*.json atomically under mailbox lock
   let cleanDiscrete = null;
@@ -6402,7 +6409,7 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
             }
             const cachedFile = fileEnvelopeCache.get(fullPath);
             if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs) {
-              if (!isAlreadyRead(cachedFile.envelope)) {
+              if (!isSuppressedEnvelope(cachedFile.envelope, nowMs)) {
                 candidateFlags[idx] = true;
               }
               continue;
@@ -6411,10 +6418,10 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
               safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
             );
             const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== 'object') continue;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const env = freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed));
             fileEnvelopeCache.set(fullPath, { mtimeMs: fileStat.mtimeMs, envelope: env });
-            if (!isAlreadyRead(parsed)) {
+            if (!isSuppressedEnvelope(parsed, nowMs)) {
               candidateFlags[idx] = true;
             }
           } catch (err) {
@@ -6503,7 +6510,7 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
                   throw new SecurityError(`Symlink rejected in mesh path: "${fullPath}"`);
                 }
                 const cachedFile = fileEnvelopeCache.get(fullPath);
-                if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs && isAlreadyRead(cachedFile.envelope)) {
+                if (cachedFile && cachedFile.mtimeMs === fileStat.mtimeMs && isSuppressedEnvelope(cachedFile.envelope, nowMs)) {
                   continue;
                 }
 
@@ -6511,8 +6518,8 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
                   safeReadFile(fullPath, 'utf8', { baseDir: meshDir, skipParentWalk: true })
                 );
                 const parsed = JSON.parse(raw);
-                if (!parsed || typeof parsed !== 'object') continue;
-                if (isAlreadyRead(parsed)) {
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+                if (isSuppressedEnvelope(parsed, nowMs)) {
                   fileEnvelopeCache.set(fullPath, {
                     mtimeMs: fileStat.mtimeMs,
                     envelope: freezeEnvelopeDeep(buildEnvelopeFromParsed(parsed))
@@ -6608,12 +6615,14 @@ async function checkAndMarkReadAsync(agentName, options = {}) {
         const unread = [];
         let mutated = false;
         for (const m of list) {
-          if (m && !m.read) {
-            m.read = true;
-            if (!m.readAt) m.readAt = nowIso;
-            unread.push(m);
-            mutated = true;
+          if (isSuppressedEnvelope(m, nowMs)) continue;
+          m.read = true;
+          if (!m.readAt) m.readAt = nowIso;
+          if (m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata)) {
+            m.metadata = { ...m.metadata, read: true };
           }
+          unread.push(m);
+          mutated = true;
         }
         if (mutated) {
           if (lockHandle && lockHandle.leaseLost) {
