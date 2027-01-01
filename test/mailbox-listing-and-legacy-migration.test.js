@@ -520,3 +520,141 @@ test('migrating and fallback-merging timestampless legacy entries preserves orig
   const fallbackMerged = await readInboxAsync('orderfallback', { meshDir, migrationLockTimeoutMs: 60 });
   assert.deepStrictEqual(fallbackMerged.map((m) => m.id), expectedIds);
 });
+
+test('case-insensitive legacy mailbox deduplication preserves existing COMPLETED discrete envelopes and deduplicates mixed-case batches', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-legacy-case-dedup-');
+  clearMeshCache();
+
+  const lowerUuid = 'abcdef12-3456-4789-abcd-ef1234567890';
+  const upperUuid = lowerUuid.toUpperCase();
+  const mixedUuid = 'AbCdEf12-3456-4789-AbCd-Ef1234567890';
+  const ts = '2026-01-01T12:00:00.000Z';
+
+  // 1. Async migration must not overwrite an existing COMPLETED discrete envelope when legacy has uppercase UUID
+  const asyncAgent = 'caseasyncpeer';
+  await writeMessage(asyncAgent, new MessageEnvelope({
+    id: lowerUuid,
+    sender: 'planner',
+    recipient: asyncAgent,
+    timestamp: ts,
+    payload: { message: 'completed_discrete_copy' },
+    read: true,
+    status: 'COMPLETED'
+  }), { meshDir, _skipLegacyMigration: true });
+
+  fs.writeFileSync(getInboxFile(asyncAgent, meshDir), JSON.stringify([
+    {
+      id: upperUuid,
+      from: 'planner',
+      message: 'stale_legacy_copy',
+      timestamp: ts,
+      read: false,
+      status: 'PENDING'
+    }
+  ]));
+
+  const asyncMigrated = await migrateLegacyMailboxAsync(asyncAgent, { meshDir });
+  assert.strictEqual(asyncMigrated, 0, 'Uppercase legacy duplicate should not be re-written in async migration');
+  assert.strictEqual(fs.existsSync(getInboxFile(asyncAgent, meshDir)), false, 'Legacy file should be unlinked after async deduplication');
+  const asyncMsgs = await readInboxAsync(asyncAgent, { meshDir });
+  assert.strictEqual(asyncMsgs.length, 1);
+  assert.strictEqual(asyncMsgs[0].id, lowerUuid);
+  assert.strictEqual(asyncMsgs[0].read, true);
+  assert.strictEqual(asyncMsgs[0].status, 'COMPLETED');
+  assert.strictEqual(asyncMsgs[0].payload.message, 'completed_discrete_copy');
+
+  // 2. Sync migration must not overwrite an existing COMPLETED discrete envelope when legacy has uppercase UUID
+  const syncAgent = 'casesyncpeer';
+  await writeMessage(syncAgent, new MessageEnvelope({
+    id: lowerUuid,
+    sender: 'planner',
+    recipient: syncAgent,
+    timestamp: ts,
+    payload: { message: 'completed_discrete_copy' },
+    read: true,
+    status: 'COMPLETED'
+  }), { meshDir, _skipLegacyMigration: true });
+
+  fs.writeFileSync(getInboxFile(syncAgent, meshDir), JSON.stringify([
+    {
+      id: upperUuid,
+      from: 'planner',
+      message: 'stale_legacy_copy',
+      timestamp: ts,
+      read: false,
+      status: 'PENDING'
+    }
+  ]));
+
+  const syncMigrated = migrateLegacyMailboxSync(syncAgent, { meshDir });
+  assert.strictEqual(syncMigrated, 0, 'Uppercase legacy duplicate should not be re-written in sync migration');
+  assert.strictEqual(fs.existsSync(getInboxFile(syncAgent, meshDir)), false, 'Legacy file should be unlinked after sync deduplication');
+  const syncMsgs = readInboxSync(syncAgent, { meshDir });
+  assert.strictEqual(syncMsgs.length, 1);
+  assert.strictEqual(syncMsgs[0].id, lowerUuid);
+  assert.strictEqual(syncMsgs[0].read, true);
+  assert.strictEqual(syncMsgs[0].status, 'COMPLETED');
+  assert.strictEqual(syncMsgs[0].payload.message, 'completed_discrete_copy');
+
+  // 3. Mixed-case duplicate entries within the same legacy mailbox batch (async and sync)
+  const batchAsyncAgent = 'casemixedasync';
+  fs.writeFileSync(getInboxFile(batchAsyncAgent, meshDir), JSON.stringify([
+    { id: upperUuid, from: 'planner', message: 'first_entry', timestamp: ts, read: true, status: 'COMPLETED' },
+    { id: mixedUuid, from: 'planner', message: 'duplicate_mixed_case', timestamp: ts, read: false, status: 'PENDING' },
+    { id: lowerUuid, from: 'planner', message: 'duplicate_lower_case', timestamp: ts, read: false, status: 'PENDING' }
+  ]));
+  const batchAsyncCount = await migrateLegacyMailboxAsync(batchAsyncAgent, { meshDir });
+  assert.strictEqual(batchAsyncCount, 1, 'Async migration should write only the first of case-only duplicate legacy entries');
+  const batchAsyncMsgs = await readInboxAsync(batchAsyncAgent, { meshDir });
+  assert.strictEqual(batchAsyncMsgs.length, 1);
+  assert.strictEqual(batchAsyncMsgs[0].payload.message, 'first_entry');
+  assert.strictEqual(batchAsyncMsgs[0].status, 'COMPLETED');
+
+  const batchSyncAgent = 'casemixedsync';
+  fs.writeFileSync(getInboxFile(batchSyncAgent, meshDir), JSON.stringify([
+    { id: upperUuid, from: 'planner', message: 'first_sync_entry', timestamp: ts, read: true, status: 'COMPLETED' },
+    { id: mixedUuid, from: 'planner', message: 'duplicate_mixed_case', timestamp: ts, read: false, status: 'PENDING' },
+    { id: lowerUuid, from: 'planner', message: 'duplicate_lower_case', timestamp: ts, read: false, status: 'PENDING' }
+  ]));
+  const batchSyncCount = migrateLegacyMailboxSync(batchSyncAgent, { meshDir });
+  assert.strictEqual(batchSyncCount, 1, 'Sync migration should write only the first of case-only duplicate legacy entries');
+  const batchSyncMsgs = readInboxSync(batchSyncAgent, { meshDir });
+  assert.strictEqual(batchSyncMsgs.length, 1);
+  assert.strictEqual(batchSyncMsgs[0].payload.message, 'first_sync_entry');
+  assert.strictEqual(batchSyncMsgs[0].status, 'COMPLETED');
+
+  // 4. Locked fallback read-merge skips case-only duplicates
+  const fallbackAgent = 'casefallbackpeer';
+  await writeMessage(fallbackAgent, new MessageEnvelope({
+    id: lowerUuid,
+    sender: 'planner',
+    recipient: fallbackAgent,
+    timestamp: ts,
+    payload: { message: 'discrete_authoritative' },
+    read: true,
+    status: 'COMPLETED'
+  }), { meshDir, _skipLegacyMigration: true });
+
+  fs.writeFileSync(getInboxFile(fallbackAgent, meshDir), JSON.stringify([
+    { id: upperUuid, from: 'planner', message: 'stale_legacy_copy', timestamp: ts, read: false, status: 'PENDING' },
+    { id: 'NEW-LEGACY-ID', from: 'planner', message: 'fresh_legacy_1', timestamp: '2026-01-01T12:01:00.000Z', read: false },
+    { id: 'new-legacy-id', from: 'planner', message: 'fresh_legacy_dup', timestamp: '2026-01-01T12:01:00.000Z', read: false }
+  ]));
+
+  const lockHandle = await acquireLock(fallbackAgent, { meshDir, ttlMs: 15000, timeoutMs: 5000 });
+  t.after(async () => {
+    try { await releaseLock(lockHandle); } catch {}
+  });
+
+  const fallbackAsyncMsgs = await readInboxAsync(fallbackAgent, { meshDir, migrationLockTimeoutMs: 60 });
+  assert.strictEqual(fallbackAsyncMsgs.length, 2, 'Async fallback read-merge should skip case-only duplicates');
+  assert.strictEqual(fallbackAsyncMsgs[0].id, lowerUuid);
+  assert.strictEqual(fallbackAsyncMsgs[0].status, 'COMPLETED');
+  assert.strictEqual(fallbackAsyncMsgs[1].payload.message, 'fresh_legacy_1');
+
+  const fallbackSyncMsgs = readInboxSync(fallbackAgent, { meshDir, migrationLockTimeoutMs: 60 });
+  assert.strictEqual(fallbackSyncMsgs.length, 2, 'Sync fallback read-merge should skip case-only duplicates');
+  assert.strictEqual(fallbackSyncMsgs[0].id, lowerUuid);
+  assert.strictEqual(fallbackSyncMsgs[0].status, 'COMPLETED');
+  assert.strictEqual(fallbackSyncMsgs[1].payload.message, 'fresh_legacy_1');
+});
