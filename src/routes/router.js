@@ -29,6 +29,7 @@ const {
 function createForbiddenError(message) {
   const err = new Error(message);
   err.statusCode = 403;
+  err.rpcCode = JSON_RPC_ERRORS.FORBIDDEN;
   return err;
 }
 
@@ -344,18 +345,6 @@ function isDlqEntryAccessibleByAgent(entry, agentName) {
 
 // 2. A2A Send Message / Create Task / JSON-RPC 2.0 Dispatcher
 async function handleA2ASendMessage(req, res, ctx) {
-  if (ctx.principal) {
-    if (ctx.principal.role === 'observer') {
-      return sendError(res, 'Forbidden: observer token is read-only', 403);
-    }
-    if (ctx.principal.role === 'admin') {
-      if (ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
-        return sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
-      }
-    } else if (ctx.principal.role !== 'agent') {
-      return sendError(res, 'Forbidden: unsupported token scope', 403);
-    }
-  }
   let parsed;
   try {
     parsed = await parseJsonBody(req);
@@ -375,15 +364,33 @@ async function handleA2ASendMessage(req, res, ctx) {
 
   if (isJsonRpcRequest(parsed)) {
     try {
-      const rpcResponse = await handleA2AJsonRpc(parsed, scopedDispatch, { principal: ctx.principal });
+      const rpcResponse = await handleA2AJsonRpc(parsed, scopedDispatch, {
+        principal: ctx.principal,
+        strictAgentAuth: ctx.strictAgentAuth
+      });
       return sendJson(res, 200, rpcResponse);
     } catch (err) {
       return sendError(res, err, err.statusCode || 400);
     }
   }
 
+  if (ctx.principal) {
+    if (ctx.principal.role === 'observer') {
+      return sendError(res, 'Forbidden: observer token is read-only', 403);
+    }
+    if (ctx.principal.role === 'admin') {
+      if (ctx.principal.isMaster && isStrictAgentAuthEnabled(ctx.strictAgentAuth)) {
+        return sendError(res, 'Forbidden: strict agent auth requires a scoped agent token', 403);
+      }
+    } else if (ctx.principal.role !== 'agent') {
+      return sendError(res, 'Forbidden: unsupported token scope', 403);
+    }
+  }
+
   try {
-    const task = await processA2AMessageAsync(parsed, scopedDispatch);
+    const task = await processA2AMessageAsync(parsed, scopedDispatch, {
+      principal: ctx.principal
+    });
     sendJson(res, 200, task);
   } catch (err) {
     sendError(res, err, err.statusCode || 400);

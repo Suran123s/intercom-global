@@ -27,7 +27,7 @@ const {
 const { CONTROL_CHARS_REGEX, DOS_DEVICE_REGEX } = require('../core/safe-fs');
 const { getMessageStatus, getMessageStatusAsync } = require('../core/dlq');
 const { getPort, getMeshDir } = require('../config');
-const { resolveCanonicalBaseUrl } = require('../core/auth');
+const { resolveCanonicalBaseUrl, isStrictAgentAuthEnabled } = require('../core/auth');
 const { metrics, logStructuredError } = require('../core/metrics');
 
 const DEFAULT_MAX_A2A_TASKS = 1000;
@@ -1436,7 +1436,7 @@ function extractA2AText(body) {
   return '';
 }
 
-function parseA2AMessageRequest(payload, dispatchFn) {
+function parseA2AMessageRequest(payload, dispatchFn, options = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw createValidationError("Invalid A2A request payload: payload must be a non-null JSON object");
   }
@@ -1452,12 +1452,22 @@ function parseA2AMessageRequest(payload, dispatchFn) {
     ? { ...payload, ...payload.params }
     : payload;
 
-  const rawFrom = body.sender
-    ?? body.from
-    ?? body.message?.sender
-    ?? body.metadata?.sender
-    ?? 'a2a-client';
-  const from = (typeof rawFrom === 'string' && rawFrom.trim()) ? rawFrom.trim() : 'a2a-client';
+  const principal = (options && typeof options === 'object' && options.principal !== undefined)
+    ? options.principal
+    : null;
+
+  const candidateSenders = [
+    body.sender,
+    body.from,
+    body.message?.sender,
+    body.metadata?.sender
+  ];
+  const explicitSender = candidateSenders.find((value) => typeof value === 'string' && value.trim().length > 0);
+  const from = explicitSender
+    ? explicitSender.trim()
+    : (principal && principal.role === 'agent' && typeof principal.agent === 'string' && principal.agent.trim())
+      ? principal.agent.trim()
+      : 'a2a-client';
 
   const rawTo = body.recipient
     ?? body.to
@@ -1501,8 +1511,8 @@ function buildA2ATaskRecord(taskId, from, to, resolvedDispatch) {
   };
 }
 
-function processA2AMessage(payload, dispatchFn) {
-  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn);
+function processA2AMessage(payload, dispatchFn, options = {}) {
+  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn, options);
   const taskId = `task-${crypto.randomUUID()}`;
   const dispatched = dispatchFn(from, to, text);
 
@@ -1519,8 +1529,8 @@ function processA2AMessage(payload, dispatchFn) {
   return finalizeTask(dispatched);
 }
 
-async function processA2AMessageAsync(payload, dispatchFn) {
-  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn);
+async function processA2AMessageAsync(payload, dispatchFn, options = {}) {
+  const { from, to, text } = parseA2AMessageRequest(payload, dispatchFn, options);
   const taskId = `task-${crypto.randomUUID()}`;
   const resolvedDispatch = await dispatchFn(from, to, text);
   const taskRecord = buildA2ATaskRecord(taskId, from, to, resolvedDispatch);
@@ -1797,6 +1807,9 @@ async function handleA2AJsonRpc(payload, dispatchFn, options = {}) {
   const principal = (options && typeof options === 'object' && options.principal !== undefined)
     ? options.principal
     : null;
+  const strictAgentAuth = isStrictAgentAuthEnabled(
+    (options && typeof options === 'object') ? options.strictAgentAuth : undefined
+  );
 
   if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
     return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, 'Invalid params: params must be a JSON object');
@@ -1809,14 +1822,18 @@ async function handleA2AJsonRpc(payload, dispatchFn, options = {}) {
           if (principal.role === 'observer') {
             return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: observer token is read-only');
           }
-          if (principal.role !== 'admin' && principal.role !== 'agent') {
+          if (principal.role === 'admin') {
+            if (principal.isMaster && strictAgentAuth) {
+              return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: strict agent auth requires a scoped agent token');
+            }
+          } else if (principal.role !== 'agent') {
             return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: unsupported token scope');
           }
         }
         if (!params || typeof params !== 'object') {
           return createJsonRpcError(id, JSON_RPC_ERRORS.INVALID_PARAMS, 'Invalid params: message/send requires a params object');
         }
-        const task = await processA2AMessageAsync(params, dispatchFn);
+        const task = await processA2AMessageAsync(params, dispatchFn, { principal });
         return createJsonRpcResult(id, task);
       }
 
@@ -1848,7 +1865,11 @@ async function handleA2AJsonRpc(payload, dispatchFn, options = {}) {
           if (principal.role === 'observer') {
             return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: observer token is read-only');
           }
-          if (principal.role !== 'admin' && principal.role !== 'agent') {
+          if (principal.role === 'admin') {
+            if (principal.isMaster && strictAgentAuth) {
+              return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: strict agent auth requires a scoped agent token');
+            }
+          } else if (principal.role !== 'agent') {
             return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, 'Forbidden: unsupported token scope');
           }
           if (principal.role === 'agent') {
@@ -1887,6 +1908,9 @@ async function handleA2AJsonRpc(payload, dispatchFn, options = {}) {
         });
       }
       return createJsonRpcError(id, err.rpcCode, err.message);
+    }
+    if (err && err.statusCode === 403) {
+      return createJsonRpcError(id, JSON_RPC_ERRORS.FORBIDDEN, err.message || 'Forbidden');
     }
     logStructuredError({
       event: 'a2a_internal_error',

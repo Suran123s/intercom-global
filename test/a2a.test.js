@@ -1104,3 +1104,132 @@ test('A2A REST GET /a2a/tasks/:taskId and /a2a/v1/tasks/:taskId enforce particip
     }
   }
 });
+
+test('handleA2AJsonRpc enforces strictAgentAuth, binds omitted senders for agents, and maps HTTP 403 without a2a_internal_error', async (t) => {
+  withIsolatedMeshEnv(t, 'intercom-a2a-central-auth-');
+  clearA2ATaskCache();
+
+  const masterAdmin = { role: 'admin', isMaster: true };
+  const observer = { role: 'observer', agent: null, isMaster: false };
+  const agentAlice = { role: 'agent', agent: 'alice', isMaster: false };
+
+  const dispatched = [];
+  const recordingDispatch = async (from, to, text) => {
+    dispatched.push({ from, to, text });
+    return dispatchMessage(from, to, text);
+  };
+
+  // 1. Scoped agent omitting sender/from binds both dispatch and persisted task.sender to principal.agent
+  const boundRpc = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'agent-omitted-sender',
+    method: 'message/send',
+    params: {
+      recipient: 'bob',
+      message: { content: { text: 'Hello without explicit sender' } }
+    }
+  }, recordingDispatch, { principal: agentAlice });
+  assert.strictEqual(boundRpc.error, undefined);
+  assert.strictEqual(boundRpc.result.sender, 'alice');
+  assert.strictEqual(dispatched[dispatched.length - 1].from, 'alice');
+
+  // 2. Unauthenticated and non-strict admin omitting sender preserve 'a2a-client' default
+  const unauthTask = await processA2AMessageAsync({
+    recipient: 'bob',
+    text: 'Unauthenticated default sender'
+  }, recordingDispatch);
+  assert.strictEqual(unauthTask.sender, 'a2a-client');
+  assert.strictEqual(dispatched[dispatched.length - 1].from, 'a2a-client');
+
+  const nonStrictAdminRpc = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'admin-default-sender',
+    method: 'message/send',
+    params: {
+      recipient: 'bob',
+      text: 'Admin default sender'
+    }
+  }, recordingDispatch, { principal: masterAdmin, strictAgentAuth: false });
+  assert.strictEqual(nonStrictAdminRpc.error, undefined);
+  assert.strictEqual(nonStrictAdminRpc.result.sender, 'a2a-client');
+  assert.strictEqual(dispatched[dispatched.length - 1].from, 'a2a-client');
+
+  // 3. Strict-mode master admin succeeds on tasks/get, rejected with FORBIDDEN on message/send and tasks/cancel
+  const strictAdminGet = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'strict-admin-get',
+    method: 'tasks/get',
+    params: { id: boundRpc.result.taskId }
+  }, recordingDispatch, { principal: masterAdmin, strictAgentAuth: true });
+  assert.strictEqual(strictAdminGet.error, undefined);
+  assert.strictEqual(strictAdminGet.result.taskId, boundRpc.result.taskId);
+
+  const strictAdminSend = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'strict-admin-send',
+    method: 'message/send',
+    params: { recipient: 'bob', text: 'Blocked under strict auth' }
+  }, recordingDispatch, { principal: masterAdmin, strictAgentAuth: true });
+  assert.strictEqual(strictAdminSend.result, undefined);
+  assert.strictEqual(strictAdminSend.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+  const strictAdminCancel = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'strict-admin-cancel',
+    method: 'tasks/cancel',
+    params: { id: boundRpc.result.taskId }
+  }, recordingDispatch, { principal: masterAdmin, strictAgentAuth: true });
+  assert.strictEqual(strictAdminCancel.result, undefined);
+  assert.strictEqual(strictAdminCancel.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+  assert.strictEqual((await getA2ATaskAsync(boundRpc.result.taskId)).status, 'SUBMITTED');
+
+  // 4. Observer succeeds on tasks/get, rejected with FORBIDDEN on message/send and tasks/cancel
+  const obsGet = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'obs-get',
+    method: 'tasks/get',
+    params: { id: boundRpc.result.taskId }
+  }, recordingDispatch, { principal: observer });
+  assert.strictEqual(obsGet.error, undefined);
+  assert.strictEqual(obsGet.result.taskId, boundRpc.result.taskId);
+
+  const obsSend = await handleA2AJsonRpc({
+    jsonrpc: '2.0',
+    id: 'obs-send',
+    method: 'message/send',
+    params: { recipient: 'bob', text: 'Observer write attempt' }
+  }, recordingDispatch, { principal: observer });
+  assert.strictEqual(obsSend.result, undefined);
+  assert.strictEqual(obsSend.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+
+  // 5. HTTP 403 error without rpcCode maps to JSON-RPC FORBIDDEN (-32003) without logging a2a_internal_error
+  const stderrChunks = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, encoding, cb) => {
+    stderrChunks.push(String(chunk));
+    if (typeof encoding === 'function') encoding();
+    else if (typeof cb === 'function') cb();
+    return true;
+  };
+  try {
+    const forbidden403 = await handleA2AJsonRpc({
+      jsonrpc: '2.0',
+      id: 'err-403-no-rpccode',
+      method: 'message/send',
+      params: { sender: 'bob', recipient: 'carol', text: 'Spoofed sender' }
+    }, async () => {
+      const err = new Error('Forbidden: sender does not match authenticated agent');
+      err.statusCode = 403;
+      throw err;
+    }, { principal: agentAlice });
+
+    assert.strictEqual(forbidden403.result, undefined);
+    assert.strictEqual(forbidden403.error.code, JSON_RPC_ERRORS.FORBIDDEN);
+    assert.match(forbidden403.error.message, /sender does not match/i);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+
+  const stderrText = stderrChunks.join('');
+  assert.strictEqual(stderrText.includes('a2a_internal_error'), false, 'HTTP 403 must not emit a2a_internal_error');
+});
