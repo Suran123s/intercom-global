@@ -40,8 +40,19 @@ const {
   safeUnlink,
   safeUnlinkSync,
   DIR_MODE,
-  SecurityError
+  SecurityError,
+  LockLeaseLostError
 } = require('./mesh');
+
+const DEFAULT_DLQ_IO_CONCURRENCY = 32;
+const MAX_DLQ_IO_CONCURRENCY = 64;
+
+function resolveDlqConcurrency(options) {
+  if (options && typeof options.concurrency === 'number' && Number.isFinite(options.concurrency)) {
+    return Math.max(1, Math.min(MAX_DLQ_IO_CONCURRENCY, Math.floor(options.concurrency)));
+  }
+  return DEFAULT_DLQ_IO_CONCURRENCY;
+}
 
 const TRANSIENT_PATTERNS = [
   /EBUSY/i,
@@ -206,10 +217,18 @@ function withDlqLockSync(fn) {
 
 /**
  * Executes an async function holding the CAS lock for the dead-letter queue
- * without blocking the event loop (uses setTimeout jittered backoff).
+ * without blocking the event loop (uses setTimeout jittered backoff) and with
+ * cooperative lease renewal enabled so long-running sweeps retain ownership.
+ * @param {Function} fn
+ * @param {object} [options]
  */
-async function withDlqLockAsync(fn) {
-  return withLockAsync('dlq_storage', fn, { ttlMs: 5000, timeoutMs: 10000 });
+async function withDlqLockAsync(fn, options = {}) {
+  return withLockAsync('dlq_storage', (lockHandle) => fn(lockHandle), {
+    ttlMs: 5000,
+    timeoutMs: 10000,
+    renew: true,
+    ...options
+  });
 }
 
 /**
@@ -312,31 +331,57 @@ function getDlq() {
 
 /**
  * Asynchronously reads all dead-letter messages sorted chronologically by enqueue time.
+ * Validates dlqDir once and reads discrete .json files in bounded concurrent batches
+ * using skipParentWalk: true.
+ * @param {object} [options]
+ * @param {number} [options.concurrency=32]
  * @returns {Promise<Array<object>>}
  */
-async function getDlqAsync() {
+async function getDlqAsync(options = {}) {
   const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
   const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
   const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
+  const concurrency = resolveDlqConcurrency(options);
   const items = [];
   const seenIds = new Set();
 
   try {
     await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: dlqBaseDir });
     const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
-    for (const f of files) {
-      if (!f.endsWith('.json') || f.startsWith('.tmp')) continue;
-      try {
-        const content = await safeReadFile(path.join(dlqDir, f), 'utf8', { baseDir: dlqDir });
-        const parsed = JSON.parse(content);
+    const jsonFiles = files.filter((f) => f.endsWith('.json') && !f.startsWith('.tmp'));
+
+    let securityError = null;
+    for (let cursor = 0; cursor < jsonFiles.length; cursor += concurrency) {
+      const batch = jsonFiles.slice(cursor, cursor + concurrency);
+      const batchResults = await Promise.all(
+        batch.map(async (f) => {
+          try {
+            const content = await safeReadFile(path.join(dlqDir, f), 'utf8', {
+              baseDir: dlqDir,
+              skipParentWalk: true
+            });
+            const parsed = JSON.parse(content);
+            return (parsed && parsed.id) ? parsed : null;
+          } catch (err) {
+            if (err instanceof SecurityError) {
+              if (!securityError) securityError = err;
+            }
+            return null;
+          }
+        })
+      );
+
+      if (securityError) {
+        throw securityError;
+      }
+
+      for (const parsed of batchResults) {
         if (parsed && parsed.id) {
           items.push(parsed);
           seenIds.add(String(parsed.id));
         }
-      } catch (err) {
-        if (err instanceof SecurityError) throw err;
       }
     }
   } catch (err) {
@@ -448,48 +493,77 @@ function clearDlq() {
 }
 
 /**
- * Asynchronously clears all dead-letter messages under async directory CAS lock.
+ * Asynchronously clears all dead-letter messages under a lease-renewed async directory CAS lock.
+ * Validates dlqDir once under the lock and unlinks eligible files in bounded concurrent batches
+ * using single-pass leaf symlink verification, aborting immediately on SecurityError or lease loss.
+ * @param {object} [options]
+ * @param {number} [options.concurrency=32]
+ * @param {object} [options.lockOptions]
  */
-async function clearDlqAsync() {
+async function clearDlqAsync(options = {}) {
   const meshDir = getMeshDir();
   const dlqDir = getDlqDir();
   const dlqBaseDir = getDlqBaseDir(dlqDir, meshDir);
   const dlqFile = getDlqFile();
   const dlqFileBase = getDlqFileBaseDir(dlqFile, meshDir);
+  const concurrency = resolveDlqConcurrency(options);
+  const lockOptions = (options && options.lockOptions && typeof options.lockOptions === 'object')
+    ? options.lockOptions
+    : undefined;
   await safeMkdir(dlqDir, { recursive: true, mode: DIR_MODE, baseDir: dlqBaseDir });
 
-  await withDlqLockAsync(async () => {
+  await withDlqLockAsync(async (lockHandle) => {
+    const assertLeaseOwned = () => {
+      if (lockHandle && lockHandle.leaseLost) {
+        throw lockHandle.leaseError || new LockLeaseLostError(
+          'Lock lease lost for resource "dlq_storage" during clearDlqAsync'
+        );
+      }
+    };
+
+    assertLeaseOwned();
     await assertNoSymlinkPath(dlqDir, dlqBaseDir);
     try {
       const files = await retryNtfsOperation(() => fs.promises.readdir(dlqDir));
-      for (const f of files) {
-        if (f.endsWith('.json') || f.startsWith('.tmp')) {
-          const target = path.join(dlqDir, f);
-          try {
-            await assertNoSymlinkPath(target, dlqDir);
-            const st = await fs.promises.lstat(target);
-            if (st.isSymbolicLink()) {
-              throw new SecurityError(`Symlink rejected during DLQ clear: "${target}"`);
+      const eligibleFiles = files.filter((f) => f.endsWith('.json') || f.startsWith('.tmp'));
+
+      let securityError = null;
+      for (let cursor = 0; cursor < eligibleFiles.length; cursor += concurrency) {
+        assertLeaseOwned();
+        const batch = eligibleFiles.slice(cursor, cursor + concurrency);
+        await Promise.all(
+          batch.map(async (f) => {
+            const target = path.join(dlqDir, f);
+            try {
+              await retryNtfsOperation(() => safeUnlink(target, {
+                baseDir: dlqDir,
+                skipParentWalk: true
+              }));
+            } catch (err) {
+              if (err instanceof SecurityError) {
+                if (!securityError) securityError = err;
+              }
             }
-            if (!st.isFile()) continue;
-            await retryNtfsOperation(() => safeUnlink(target, { baseDir: dlqDir }));
-          } catch (err) {
-            if (err instanceof SecurityError) throw err;
-          }
+          })
+        );
+        if (securityError) {
+          throw securityError;
         }
       }
     } catch (err) {
-      if (err instanceof SecurityError) throw err;
+      if (err instanceof SecurityError || err instanceof LockLeaseLostError) throw err;
     }
 
+    assertLeaseOwned();
     await assertNoSymlinkPath(dlqFile, dlqFileBase);
     try {
       await fs.promises.access(dlqFile);
+      assertLeaseOwned();
       await atomicWriteFile(dlqFile, JSON.stringify([], null, 2), { baseDir: dlqFileBase });
     } catch (err) {
-      if (err instanceof SecurityError) throw err;
+      if (err instanceof SecurityError || err instanceof LockLeaseLostError) throw err;
     }
-  });
+  }, lockOptions);
 }
 
 /**

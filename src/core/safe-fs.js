@@ -857,12 +857,27 @@ function safeReadReverseChunksSync(filePath, onChunk, options = {}) {
 
 /**
  * Safely unlinks a file after symlink verification on the path and its ancestors.
+ * When options.skipParentWalk is true (caller already validated the parent directory),
+ * performs a single leaf lstat check to reject symlinks with SecurityError before unlinking.
  * @param {string} filePath
  * @param {object} [options]
  */
 async function safeUnlink(filePath, options = {}) {
-  const baseDir = (options && options.baseDir) || null;
-  await assertNoSymlinkPath(filePath, baseDir);
+  const opts = options || {};
+  const baseDir = opts.baseDir || null;
+  if (!opts.skipParentWalk) {
+    await assertNoSymlinkPath(filePath, baseDir);
+  } else {
+    const st = await fs.promises.lstat(filePath);
+    if (st.isSymbolicLink()) {
+      throw new SecurityError(`Symlink rejected during unlink: "${filePath}"`);
+    }
+    if (st.isDirectory()) {
+      const err = new Error(`EISDIR: illegal operation on a directory, unlink '${filePath}'`);
+      err.code = 'EISDIR';
+      throw err;
+    }
+  }
   await fs.promises.unlink(filePath);
 }
 
