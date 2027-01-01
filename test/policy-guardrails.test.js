@@ -17,11 +17,14 @@ const {
 const {
   validateAllowedCommand,
   validateSpawnArgs,
+  sanitizeChildEnv,
   fetchValidatedEndpoint,
   isRedirectBlockedError,
   DEFAULT_ALLOWED_BRIDGE_COMMANDS,
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
-  NODE_FORBIDDEN_FLAGS
+  NODE_FORBIDDEN_FLAGS,
+  CHILD_ENV_FORBIDDEN_LOADER_VARS,
+  CHILD_ENV_CONTROL_PLANE_SECRETS
 } = require('../src/core/policy');
 const {
   wakeOpenCodeAgent,
@@ -400,7 +403,7 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
   assert.throws(() => startSessionBridge('agent', 's1', 'node', ['-v']), /not in the allowlist/i);
   assert.throws(() => startSessionBridge('agent', 's1', 'node.exe', ['-v']), /not in the allowlist/i);
 
-  // 1b. NODE_FORBIDDEN_FLAGS includes hardened stdin, REPL, inspect, env, config, entry-url, and debug-port flags
+  // 1b. NODE_FORBIDDEN_FLAGS includes hardened stdin, REPL, inspect, env, config, entry-url, debug-port, code-executing, and file-writing flags
   for (const expectedFlag of [
     '-',
     '-i',
@@ -412,7 +415,23 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     '--experimental-config-file',
     '--entry-url',
     '--experimental-default-config-file',
-    '--debug-port'
+    '--debug-port',
+    '--openssl-config',
+    '--build-snapshot-config',
+    '--snapshot-blob',
+    '--experimental-sea-config',
+    '--redirect-warnings',
+    '--report-dir',
+    '--report-directory',
+    '--report-filename',
+    '--diagnostic-dir',
+    '--cpu-prof-dir',
+    '--cpu-prof-name',
+    '--heap-prof-dir',
+    '--heap-prof-name',
+    '--trace-event-file-pattern',
+    '--localstorage-file',
+    '--tls-keylog'
   ]) {
     assert.strictEqual(
       NODE_FORBIDDEN_FLAGS.has(expectedFlag),
@@ -500,6 +519,58 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--build-snapshot', '--inspect=127.0.0.1:0', '/dev/null'],
     ['--build_snapshot', '--eval=console.log(1)', '/dev/null'],
     ['--build_snapshot', '--inspect=127.0.0.1:0', '/dev/null'],
+    // Code-executing OpenSSL/snapshot/SEA flags (space, =value, underscore forms paired with script)
+    ['--openssl-config', 'evil.cnf', 'script.js'],
+    ['--openssl-config=evil.cnf', 'script.js'],
+    ['--openssl_config', 'evil.cnf', 'script.js'],
+    ['--openssl_config=evil.cnf', 'script.js'],
+    ['--build-snapshot-config', 'snapshot.json', 'script.js'],
+    ['--build-snapshot-config=snapshot.json', 'script.js'],
+    ['--build_snapshot_config', 'snapshot.json', 'script.js'],
+    ['--build_snapshot_config=snapshot.json', 'script.js'],
+    ['--snapshot-blob', 'evil.blob', 'script.js'],
+    ['--snapshot-blob=evil.blob', 'script.js'],
+    ['--snapshot_blob=evil.blob', 'script.js'],
+    ['--experimental-sea-config', 'sea.json', 'script.js'],
+    ['--experimental-sea-config=sea.json', 'script.js'],
+    ['--experimental_sea_config=sea.json', 'script.js'],
+    // File-writing diagnostic/profiling/keylog/storage flags (space, =value, underscore forms paired with script)
+    ['--redirect-warnings', '/tmp/warn.log', 'script.js'],
+    ['--redirect-warnings=/tmp/warn.log', 'script.js'],
+    ['--redirect_warnings=/tmp/warn.log', 'script.js'],
+    ['--report-dir', '/tmp/reports', 'script.js'],
+    ['--report-dir=/tmp/reports', 'script.js'],
+    ['--report_dir=/tmp/reports', 'script.js'],
+    ['--report-directory', '/tmp/reports', 'script.js'],
+    ['--report-directory=/tmp/reports', 'script.js'],
+    ['--report_directory=/tmp/reports', 'script.js'],
+    ['--report-filename', '/tmp/report.json', 'script.js'],
+    ['--report-filename=/tmp/report.json', 'script.js'],
+    ['--report_filename=/tmp/report.json', 'script.js'],
+    ['--diagnostic-dir', '/tmp/diag', 'script.js'],
+    ['--diagnostic-dir=/tmp/diag', 'script.js'],
+    ['--diagnostic_dir=/tmp/diag', 'script.js'],
+    ['--cpu-prof-dir', '/tmp/cpu', 'script.js'],
+    ['--cpu-prof-dir=/tmp/cpu', 'script.js'],
+    ['--cpu_prof_dir=/tmp/cpu', 'script.js'],
+    ['--cpu-prof-name', 'cpu.cpuprofile', 'script.js'],
+    ['--cpu-prof-name=cpu.cpuprofile', 'script.js'],
+    ['--cpu_prof_name=cpu.cpuprofile', 'script.js'],
+    ['--heap-prof-dir', '/tmp/heap', 'script.js'],
+    ['--heap-prof-dir=/tmp/heap', 'script.js'],
+    ['--heap_prof_dir=/tmp/heap', 'script.js'],
+    ['--heap-prof-name', 'heap.heapprofile', 'script.js'],
+    ['--heap-prof-name=heap.heapprofile', 'script.js'],
+    ['--heap_prof_name=heap.heapprofile', 'script.js'],
+    ['--trace-event-file-pattern', '/tmp/trace.log', 'script.js'],
+    ['--trace-event-file-pattern=/tmp/trace.log', 'script.js'],
+    ['--trace_event_file_pattern=/tmp/trace.log', 'script.js'],
+    ['--localstorage-file', '/tmp/ls.sqlite', 'script.js'],
+    ['--localstorage-file=/tmp/ls.sqlite', 'script.js'],
+    ['--localstorage_file=/tmp/ls.sqlite', 'script.js'],
+    ['--tls-keylog', '/tmp/keys.log', 'script.js'],
+    ['--tls-keylog=/tmp/keys.log', 'script.js'],
+    ['--tls_keylog=/tmp/keys.log', 'script.js'],
     // Stdin dash after double-dash must still be rejected
     ['--', '-'],
     ['--no-warnings', '--', '-']
@@ -538,7 +609,6 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--watch-path', 'foo', 'inspect'],
     ['--watch_path', 'foo', 'inspect'],
     ['--test-name-pattern', 'foo', 'inspect', 'script.js'],
-    ['--build-snapshot-config', 'snapshot.json', 'inspect', 'script.js'],
     ['--', 'inspect', 'script.js']
   ];
 
@@ -579,7 +649,6 @@ test('default bridge allowlist rejects node/node.exe and validateSpawnArgs block
     ['--watch-path'],
     ['--allow-fs-read', '.'],
     ['--test-reporter', 'spec'],
-    ['--build-snapshot-config', 'snapshot.json'],
     [''],
     ['--', '']
   ];
@@ -953,4 +1022,115 @@ test('wakeCloudAgent passes redirect:error to fetch when DEVIN_API_KEY is set', 
   assert.strictEqual(capturedCalls.length, 1);
   assert.strictEqual(capturedCalls[0].url, 'https://api.devin.ai/v1/sessions');
   assert.strictEqual(capturedCalls[0].opts.redirect, 'error');
+});
+
+test('sanitizeChildEnv strips loader injection vars and Intercom control-plane secrets on POSIX and Windows casing', () => {
+  const sourceEnv = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/home/dev',
+    LANG: 'en_US.UTF-8',
+    INTERCOM_AGENT_TOKEN: 'scoped-agent-token',
+    INTERCOM_MESH_DIR: '/tmp/mesh',
+    CUSTOM_PROVIDER_KEY: 'keep-me'
+  };
+
+  for (const key of CHILD_ENV_FORBIDDEN_LOADER_VARS) {
+    sourceEnv[key] = `injected-${key}`;
+  }
+  for (const key of CHILD_ENV_CONTROL_PLANE_SECRETS) {
+    sourceEnv[key] = `secret-${key}`;
+  }
+
+  const posixClean = sanitizeChildEnv(sourceEnv, { platform: 'linux' });
+  assert.strictEqual(Object.getPrototypeOf(posixClean), null, 'Expected null-prototype object');
+  assert.strictEqual(posixClean.PATH, '/usr/bin:/bin');
+  assert.strictEqual(posixClean.HOME, '/home/dev');
+  assert.strictEqual(posixClean.LANG, 'en_US.UTF-8');
+  assert.strictEqual(posixClean.INTERCOM_AGENT_TOKEN, 'scoped-agent-token');
+  assert.strictEqual(posixClean.INTERCOM_MESH_DIR, '/tmp/mesh');
+  assert.strictEqual(posixClean.CUSTOM_PROVIDER_KEY, 'keep-me');
+
+  for (const key of CHILD_ENV_FORBIDDEN_LOADER_VARS) {
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(posixClean, key), false, `Expected ${key} stripped on POSIX`);
+  }
+  for (const key of CHILD_ENV_CONTROL_PLANE_SECRETS) {
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(posixClean, key), false, `Expected ${key} stripped on POSIX`);
+  }
+
+  // Windows case-insensitive stripping
+  const winSource = {
+    Path: 'C:\\Windows\\System32',
+    node_options: '--require evil.js',
+    Ld_Preload: 'evil.dll',
+    dyld_insert_libraries: 'evil.dylib',
+    PythonStartup: 'evil.py',
+    intercom_api_token: 'admin-secret',
+    Intercom_Cloud_Wake_Token: 'wake-secret',
+    intercom_shutdown_token: 'shutdown-secret',
+    Intercom_Mcp_Acl: 'acl-secret',
+    intercom_mcp_acl_file: '/tmp/acl.json',
+    Devin_Api_Key: 'devin-secret',
+    pi_intercom_token: 'pi-secret',
+    Pi_Intercom_Secret_File: '/tmp/pi.secret'
+  };
+
+  const winClean = sanitizeChildEnv(winSource, { platform: 'win32' });
+  assert.strictEqual(Object.getPrototypeOf(winClean), null);
+  assert.strictEqual(winClean.Path, 'C:\\Windows\\System32');
+  assert.deepStrictEqual(Object.keys(winClean), ['Path']);
+
+  // Daemon mode strips loader vars while preserving Intercom daemon config & tokens
+  const daemonEnv = sanitizeChildEnv(sourceEnv, { mode: 'daemon', platform: 'linux' });
+  for (const key of CHILD_ENV_FORBIDDEN_LOADER_VARS) {
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(daemonEnv, key), false, `Expected ${key} stripped in daemon mode`);
+  }
+  for (const key of CHILD_ENV_CONTROL_PLANE_SECRETS) {
+    assert.strictEqual(daemonEnv[key], `secret-${key}`, `Expected ${key} preserved in daemon mode`);
+  }
+  assert.strictEqual(daemonEnv.INTERCOM_MESH_DIR, '/tmp/mesh');
+});
+
+test('sanitizeChildEnv blocks override re-injection of NODE_OPTIONS/LD_PRELOAD and never mutates process.env', (t) => {
+  const prevNodeOpts = process.env.NODE_OPTIONS;
+  const prevApiToken = process.env.INTERCOM_API_TOKEN;
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.INTERCOM_API_TOKEN = 'super-secret-admin-token';
+  t.after(() => {
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prevNodeOpts;
+    if (prevApiToken === undefined) delete process.env.INTERCOM_API_TOKEN; else process.env.INTERCOM_API_TOKEN = prevApiToken;
+  });
+
+  const cleanPosix = sanitizeChildEnv(process.env, {
+    platform: 'linux',
+    overrides: {
+      INTERCOM_SHUTDOWN_TOKEN: 'scoped-shutdown-token',
+      NODE_OPTIONS: '--require /tmp/reinject.js',
+      LD_PRELOAD: '/tmp/libevil.so',
+      BASH_ENV: '/tmp/evil.sh'
+    }
+  });
+
+  assert.strictEqual(cleanPosix.INTERCOM_SHUTDOWN_TOKEN, 'scoped-shutdown-token');
+  assert.strictEqual(cleanPosix.NODE_OPTIONS, undefined);
+  assert.strictEqual(cleanPosix.LD_PRELOAD, undefined);
+  assert.strictEqual(cleanPosix.BASH_ENV, undefined);
+  assert.strictEqual(cleanPosix.INTERCOM_API_TOKEN, undefined);
+
+  // Windows mixed-case override re-injection attempt must also be blocked
+  const cleanWin = sanitizeChildEnv(process.env, {
+    platform: 'win32',
+    overrides: {
+      node_options: '--require /tmp/reinject-win.js',
+      ld_preload: 'evil.dll',
+      INTERCOM_AGENT_TOKEN: 'scoped-agent-win'
+    }
+  });
+  assert.strictEqual(cleanWin.INTERCOM_AGENT_TOKEN, 'scoped-agent-win');
+  assert.strictEqual(cleanWin.node_options, undefined);
+  assert.strictEqual(cleanWin.NODE_OPTIONS, undefined);
+  assert.strictEqual(cleanWin.ld_preload, undefined);
+
+  // process.env must never be mutated in place
+  assert.strictEqual(process.env.NODE_OPTIONS, '--require /tmp/evil.js');
+  assert.strictEqual(process.env.INTERCOM_API_TOKEN, 'super-secret-admin-token');
 });

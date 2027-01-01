@@ -8,6 +8,7 @@ const {
   DEFAULT_ALLOWED_SPAWN_COMMANDS,
   validateAllowedCommand,
   validateSpawnArgs,
+  sanitizeChildEnv,
   createSafeProfileMap,
   getSafeProfile,
   validateEndpointUrl,
@@ -124,6 +125,7 @@ async function launchChild(command, args, spawnOptions) {
 
   const child = cp.spawn(file, spawnArgs, {
     ...spawnOptions,
+    env: (spawnOptions && spawnOptions.env) || sanitizeChildEnv(process.env),
     shell: false
   });
 
@@ -286,7 +288,8 @@ async function spawnAgent(agentName, options = {}) {
     detached: true,
     stdio: 'ignore',
     shell: false,
-    windowsHide: !options.visible
+    windowsHide: !options.visible,
+    env: sanitizeChildEnv(process.env)
   };
 
   try {

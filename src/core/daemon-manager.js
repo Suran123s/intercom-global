@@ -5,6 +5,7 @@ const childProcess = require('child_process');
 const path = require('path');
 const { getMeshDir } = require('../config');
 const { loadAuthToken } = require('./auth');
+const { sanitizeChildEnv } = require('./policy');
 const { logStructuredError } = require('./metrics');
 const { MAX_HEALTH_RESPONSE_BYTES, isValidIntercomHealthPayload } = require('./daemon');
 const {
@@ -163,7 +164,8 @@ function probeHealthSync(port) {
       encoding: 'utf8',
       maxBuffer: 256 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true
+      windowsHide: true,
+      env: sanitizeChildEnv(process.env)
     });
   } catch (err) {
     return {
@@ -232,7 +234,7 @@ function sendGracefulShutdownSync(port) {
       timeout: 1200,
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env, INTERCOM_SHUTDOWN_TOKEN: token }
+      env: sanitizeChildEnv(process.env, { overrides: { INTERCOM_SHUTDOWN_TOKEN: token } })
     });
     return true;
   } catch {
@@ -273,7 +275,8 @@ function startDaemon(port = 4150) {
     child = childProcess.spawn(process.execPath, [BIN_FILE, '__daemon_run', `--port=${normalizedPort}`], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
-      windowsHide: true
+      windowsHide: true,
+      env: sanitizeChildEnv(process.env, { mode: 'daemon' })
     });
   } finally {
     closeFdSafe(logFd);
@@ -480,4 +483,4 @@ function daemonStatus(port = null) {
   return { status: 'online', pid: rec.pid };
 }
 
-module.exports = { startDaemon, stopDaemon, daemonStatus, readPid, normalizePort, probeHealthSync };
+module.exports = { startDaemon, stopDaemon, daemonStatus, readPid, normalizePort, probeHealthSync, sendGracefulShutdownSync };

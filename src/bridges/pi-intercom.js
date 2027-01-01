@@ -26,7 +26,7 @@ const {
 const { MessageEnvelope } = require('../core/message');
 const { verifyBearerToken } = require('../core/auth');
 const { safeReadFileSync, safeAtomicWriteFileSync, assertNoSymlinkPathSync } = require('../core/safe-fs');
-const { assertSafeConfigFile, validateSpawnArgs } = require('../core/policy');
+const { assertSafeConfigFile, validateSpawnArgs, sanitizeChildEnv } = require('../core/policy');
 const { metrics, createErrorLogThrottler } = require('../core/metrics');
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MiB strict frame cap
@@ -336,7 +336,8 @@ function tryAutoSpawnPiBroker() {
         detached: true,
         stdio: 'ignore',
         cwd: extensionDir,
-        windowsHide: true
+        windowsHide: true,
+        env: sanitizeChildEnv(process.env)
       }
     );
     child.unref();

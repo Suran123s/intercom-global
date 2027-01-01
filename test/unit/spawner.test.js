@@ -392,3 +392,58 @@ test('resolveCommandInvocation rejects unsafe batch command names on win32 and p
   const posix = resolveCommandInvocation('opencode', ['serve', '--port', '4096'], { platform: 'linux' });
   assert.deepEqual(posix, { file: 'opencode', spawnArgs: ['serve', '--port', '4096'] });
 });
+
+test('spawnAgent passes a sanitized env without NODE_OPTIONS, loader vars, or control-plane secrets', async (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-spawner-env-');
+  writeConfig(meshDir, {
+    envcheck: {
+      name: 'Env Check Agent',
+      command: 'opencode',
+      args: ['serve']
+    }
+  });
+
+  const saved = {
+    NODE_OPTIONS: process.env.NODE_OPTIONS,
+    LD_PRELOAD: process.env.LD_PRELOAD,
+    INTERCOM_API_TOKEN: process.env.INTERCOM_API_TOKEN,
+    DEVIN_API_KEY: process.env.DEVIN_API_KEY,
+    PI_INTERCOM_TOKEN: process.env.PI_INTERCOM_TOKEN,
+    INTERCOM_CLOUD_WAKE_TOKEN: process.env.INTERCOM_CLOUD_WAKE_TOKEN,
+    INTERCOM_MCP_ACL: process.env.INTERCOM_MCP_ACL
+  };
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.LD_PRELOAD = '/tmp/libevil.so';
+  process.env.INTERCOM_API_TOKEN = 'admin-secret-token';
+  process.env.DEVIN_API_KEY = 'devin-secret';
+  process.env.PI_INTERCOM_TOKEN = 'pi-secret';
+  process.env.INTERCOM_CLOUD_WAKE_TOKEN = 'wake-secret';
+  process.env.INTERCOM_MCP_ACL = 'acl-secret';
+
+  const origSpawn = cp.spawn;
+  let capturedEnv = null;
+  cp.spawn = (_file, _args, opts) => {
+    capturedEnv = opts && opts.env;
+    return createMockChild(9090);
+  };
+
+  t.after(() => {
+    cp.spawn = origSpawn;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  const res = await spawnAgent('envcheck');
+  assert.equal(res.success, true);
+  assert.ok(capturedEnv, 'Expected spawnAgent to pass an explicit env object');
+  assert.equal(Object.getPrototypeOf(capturedEnv), null);
+  assert.equal(capturedEnv.NODE_OPTIONS, undefined);
+  assert.equal(capturedEnv.LD_PRELOAD, undefined);
+  assert.equal(capturedEnv.INTERCOM_API_TOKEN, undefined);
+  assert.equal(capturedEnv.DEVIN_API_KEY, undefined);
+  assert.equal(capturedEnv.PI_INTERCOM_TOKEN, undefined);
+  assert.equal(capturedEnv.INTERCOM_CLOUD_WAKE_TOKEN, undefined);
+  assert.equal(capturedEnv.INTERCOM_MCP_ACL, undefined);
+  assert.equal(capturedEnv.INTERCOM_MESH_DIR, meshDir);
+});

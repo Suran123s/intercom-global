@@ -31,6 +31,7 @@ const { IntercomDaemon, startDaemon, stopDaemon, getDaemonStatus } = require('./
 const { runDoctorDiagnostics } = require('./core/doctor');
 const { fetchLoopbackDaemon, METRICS_MAX_DAEMON_RESPONSE_BYTES } = require('./core/daemon-client');
 const { getAgentAuthHeaders } = require('./core/auth');
+const { sanitizeChildEnv } = require('./core/policy');
 const { safeMkdirSync, DIR_MODE, SecurityError } = require('./core/safe-fs');
 const { metrics, logStructuredError } = require('./core/metrics');
 const {
@@ -564,7 +565,8 @@ async function run(rawArgv = process.argv.slice(2)) {
             child = spawn(process.execPath, [__filename, '__daemon_run', `--port=${port}`], {
               detached: true,
               stdio: ['ignore', logFd, logFd],
-              windowsHide: true
+              windowsHide: true,
+              env: sanitizeChildEnv(process.env, { mode: 'daemon' })
             });
           } finally {
             closeFdSafe(logFd);
@@ -1841,7 +1843,11 @@ async function runDoctor() {
   // 3. External Cloud & Harness Integrations
   console.log(`[EXTERNAL CLOUD & HARNESS INTEGRATIONS]`);
   try {
-    const out = execSync('jules --version', { stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500 });
+    const out = execSync('jules --version', {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+      env: sanitizeChildEnv(process.env)
+    });
     console.log(`  Google Jules CLI             : DETECTED (${out.toString().trim()})`);
   } catch {
     console.log(`  Google Jules CLI             : NOT DETECTED (Fallback to local subagents active)`);

@@ -1,5 +1,6 @@
 // src/core/notifications.js - Cross-Platform OS Desktop Toast Notifications (Audio Purged)
 const childProcess = require('child_process');
+const { sanitizeChildEnv } = require('./policy');
 
 function sanitizeAppleScript(str) {
   return String(str || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -32,11 +33,12 @@ function showDesktopNotification(title, message, options = {}) {
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
       {
         windowsHide: true,
-        env: {
-          ...process.env,
-          INTERCOM_TITLE: safeTitle,
-          INTERCOM_MSG: safeMessage
-        }
+        env: sanitizeChildEnv(process.env, {
+          overrides: {
+            INTERCOM_TITLE: safeTitle,
+            INTERCOM_MSG: safeMessage
+          }
+        })
       },
       () => {}
     );
@@ -44,10 +46,10 @@ function showDesktopNotification(title, message, options = {}) {
     // macOS AppleScript Notification — silent (sound removed completely per user directive)
     const macScript = `display notification "${sanitizeAppleScript(safeMessage)}" with title "${sanitizeAppleScript(safeTitle)}"`;
 
-    childProcess.execFile('osascript', ['-e', macScript], () => {});
+    childProcess.execFile('osascript', ['-e', macScript], { env: sanitizeChildEnv(process.env) }, () => {});
   } else {
     // Linux notify-send with '--' to prevent option injection
-    childProcess.execFile('notify-send', ['--', safeTitle, safeMessage], () => {});
+    childProcess.execFile('notify-send', ['--', safeTitle, safeMessage], { env: sanitizeChildEnv(process.env) }, () => {});
   }
 }
 

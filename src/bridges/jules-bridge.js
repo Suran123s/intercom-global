@@ -3,6 +3,7 @@ const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { metrics, logStructuredError } = require('../core/metrics');
+const { sanitizeChildEnv } = require('../core/policy');
 
 function recordJulesCliError(operation, err) {
   metrics.recordBackgroundError('jules_bridge');
@@ -108,7 +109,8 @@ function execFileAsync(command, args = [], options = {}) {
         shell: false,
         windowsHide: true,
         timeout: options.timeout ?? 5000,
-        maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024
+        maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
+        env: sanitizeChildEnv(process.env)
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -232,7 +234,8 @@ async function newSession(prompt, options = {}) {
     const child = spawn(invocation.file, invocation.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
-      windowsHide: true
+      windowsHide: true,
+      env: sanitizeChildEnv(process.env)
     });
 
     let stdout = '';
@@ -330,7 +333,8 @@ async function listSessions(options = {}) {
     const child = spawn(invocation.file, invocation.args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
-      windowsHide: true
+      windowsHide: true,
+      env: sanitizeChildEnv(process.env)
     });
 
     let stdout = '';

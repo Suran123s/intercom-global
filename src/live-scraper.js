@@ -10,6 +10,7 @@ const { PORT, MESH_DIR, ROOT_DIR, getMeshDir } = require('./config');
 const { isEphemeralMailboxName, retryNtfsOperationSync } = require('./core/mesh');
 const { safeAtomicWriteFileSync, safeReaddirSync, safeReadFileSync, FILE_MODE } = require('./core/safe-fs');
 const { getLedgerPath } = require('./core/jules-delegator');
+const { sanitizeChildEnv } = require('./core/policy');
 
 const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
@@ -2685,10 +2686,11 @@ function scheduleBackgroundSync(options = {}) {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      env: {
-        ...process.env,
-        INTERCOM_SCRAPE_CACHE: cachePath
-      }
+      env: sanitizeChildEnv(process.env, {
+        overrides: {
+          INTERCOM_SCRAPE_CACHE: cachePath
+        }
+      })
     });
     if (typeof child.unref === 'function') {
       child.unref();

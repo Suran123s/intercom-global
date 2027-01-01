@@ -47,13 +47,28 @@ test('session bridge spawns process with shell set to false', (t) => {
     return fakeChild;
   };
 
+  const prevNodeOpts = process.env.NODE_OPTIONS;
+  const prevApiToken = process.env.INTERCOM_API_TOKEN;
+  const prevLdPreload = process.env.LD_PRELOAD;
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.INTERCOM_API_TOKEN = 'admin-secret-token';
+  process.env.LD_PRELOAD = '/tmp/libevil.so';
+
   try {
     delete require.cache[require.resolve('../src/bridges/session-bridge')];
     const { startSessionBridge: freshStart } = require('../src/bridges/session-bridge');
     freshStart('test-agent', 's-test123', 'node', ['-v'], { allowedCommands: ['node'] });
     assert.ok(capturedOptions, 'spawn should have been called');
     assert.strictEqual(capturedOptions.shell, false, 'shell option should be false to prevent command injection');
+    assert.ok(capturedOptions.env, 'spawn should receive an explicit sanitized env object');
+    assert.strictEqual(Object.getPrototypeOf(capturedOptions.env), null);
+    assert.strictEqual(capturedOptions.env.NODE_OPTIONS, undefined);
+    assert.strictEqual(capturedOptions.env.INTERCOM_API_TOKEN, undefined);
+    assert.strictEqual(capturedOptions.env.LD_PRELOAD, undefined);
   } finally {
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prevNodeOpts;
+    if (prevApiToken === undefined) delete process.env.INTERCOM_API_TOKEN; else process.env.INTERCOM_API_TOKEN = prevApiToken;
+    if (prevLdPreload === undefined) delete process.env.LD_PRELOAD; else process.env.LD_PRELOAD = prevLdPreload;
     if (fakeChild) fakeChild.emit('close', 0);
     childProcess.spawn = originalSpawn;
     process.exit = originalExit;

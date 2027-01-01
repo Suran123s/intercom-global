@@ -589,3 +589,79 @@ test('normalizeSessionStatus and parseSessionListOutput enforce column-aware exa
     }
   );
 });
+
+test('jules-bridge execFileAsync, newSession, and listSessions pass sanitized env without NODE_OPTIONS or secrets', async (t) => {
+  const childProcess = require('child_process');
+  const { EventEmitter } = require('events');
+  const origExecFile = childProcess.execFile;
+  const origSpawn = childProcess.spawn;
+
+  const saved = {
+    NODE_OPTIONS: process.env.NODE_OPTIONS,
+    LD_PRELOAD: process.env.LD_PRELOAD,
+    INTERCOM_API_TOKEN: process.env.INTERCOM_API_TOKEN,
+    DEVIN_API_KEY: process.env.DEVIN_API_KEY
+  };
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.LD_PRELOAD = '/tmp/libevil.so';
+  process.env.INTERCOM_API_TOKEN = 'admin-secret';
+  process.env.DEVIN_API_KEY = 'devin-secret';
+
+  const capturedExecEnvs = [];
+  const capturedSpawnEnvs = [];
+
+  childProcess.execFile = (_file, _args, opts, cb) => {
+    capturedExecEnvs.push(opts && opts.env);
+    cb(null, 'ok\n', '');
+  };
+  childProcess.spawn = (_file, args, opts) => {
+    capturedSpawnEnvs.push(opts && opts.env);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = {
+      on() {},
+      write() {},
+      end() {}
+    };
+    child.kill = () => {};
+    setImmediate(() => {
+      if (args.includes('new')) {
+        child.stdout.emit('data', Buffer.from('Created session: s_env_check_1\n'));
+      } else {
+        child.stdout.emit('data', Buffer.from('ID STATUS TITLE\ns_env_check_1 COMPLETED Done\n'));
+      }
+      child.emit('close', 0);
+    });
+    return child;
+  };
+
+  t.after(() => {
+    childProcess.execFile = origExecFile;
+    childProcess.spawn = origSpawn;
+    delete require.cache[require.resolve('../src/bridges/jules-bridge')];
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  delete require.cache[require.resolve('../src/bridges/jules-bridge')];
+  const freshBridge = require('../src/bridges/jules-bridge');
+
+  await freshBridge.execFileAsync('jules', ['--version']);
+  const created = await freshBridge.newSession('run env check');
+  assert.strictEqual(created.sessionId, 's_env_check_1');
+  const listed = await freshBridge.listSessions();
+  assert.strictEqual(listed.length, 1);
+
+  assert.strictEqual(capturedExecEnvs.length, 1);
+  assert.strictEqual(capturedSpawnEnvs.length, 2);
+  for (const envObj of [...capturedExecEnvs, ...capturedSpawnEnvs]) {
+    assert.ok(envObj, 'Expected sanitized env object');
+    assert.strictEqual(Object.getPrototypeOf(envObj), null);
+    assert.strictEqual(envObj.NODE_OPTIONS, undefined);
+    assert.strictEqual(envObj.LD_PRELOAD, undefined);
+    assert.strictEqual(envObj.INTERCOM_API_TOKEN, undefined);
+    assert.strictEqual(envObj.DEVIN_API_KEY, undefined);
+  }
+});

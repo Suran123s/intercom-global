@@ -58,6 +58,11 @@ test('showDesktopNotification invokes execFile with safe EncodedCommand, env var
     if (typeof callback === 'function') callback();
   };
 
+  const prevNodeOpts = process.env.NODE_OPTIONS;
+  const prevApiToken = process.env.INTERCOM_API_TOKEN;
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.INTERCOM_API_TOKEN = 'admin-secret';
+
   try {
     showDesktopNotification('WinTitle', 'WinMessage; calc.exe');
 
@@ -79,7 +84,11 @@ test('showDesktopNotification invokes execFile with safe EncodedCommand, env var
     assert.strictEqual(calledOptions.windowsHide, true);
     assert.strictEqual(calledOptions.env.INTERCOM_TITLE, 'WinTitle');
     assert.strictEqual(calledOptions.env.INTERCOM_MSG, 'WinMessage; calc.exe');
+    assert.strictEqual(calledOptions.env.NODE_OPTIONS, undefined);
+    assert.strictEqual(calledOptions.env.INTERCOM_API_TOKEN, undefined);
   } finally {
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prevNodeOpts;
+    if (prevApiToken === undefined) delete process.env.INTERCOM_API_TOKEN; else process.env.INTERCOM_API_TOKEN = prevApiToken;
     child_process.execFile = originalExecFile;
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
   }

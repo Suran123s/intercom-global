@@ -8,7 +8,8 @@ const {
   stopDaemon,
   daemonStatus,
   readPid,
-  probeHealthSync
+  probeHealthSync,
+  sendGracefulShutdownSync
 } = require('../src/core/daemon-manager');
 const { IntercomDaemon, stopDaemon: stopCoreDaemon, MAX_HEALTH_RESPONSE_BYTES } = require('../src/core/daemon');
 const { withIsolatedMeshEnv, getFreePort } = require('./helpers/isolated-env');
@@ -687,4 +688,79 @@ test('stopDaemon logs structured SecurityError records when PID files become sym
   assert.ok(parsedEvents.length >= 2, `Expected >= 2 daemon_pid_security_error records, got ${parsedEvents.length}`);
   assert.ok(parsedEvents.some((r) => /SecurityError removing PID file/.test(r.message)));
   assert.ok(parsedEvents.some((r) => /SecurityError cleaning default PID file/.test(r.message)));
+});
+
+test('probeHealthSync, sendGracefulShutdownSync, and startDaemon sanitize child environments appropriately', (t) => {
+  const { meshDir } = withIsolatedMeshEnv(t, 'intercom-daemon-env-');
+  const saved = {
+    NODE_OPTIONS: process.env.NODE_OPTIONS,
+    LD_PRELOAD: process.env.LD_PRELOAD,
+    INTERCOM_API_TOKEN: process.env.INTERCOM_API_TOKEN,
+    DEVIN_API_KEY: process.env.DEVIN_API_KEY
+  };
+  process.env.NODE_OPTIONS = '--require /tmp/evil.js';
+  process.env.LD_PRELOAD = '/tmp/libevil.so';
+  process.env.INTERCOM_API_TOKEN = 'daemon-admin-token-xyz';
+  process.env.DEVIN_API_KEY = 'devin-secret-key';
+
+  const origExecFileSync = childProcess.execFileSync;
+  const origSpawn = childProcess.spawn;
+  const capturedExecOpts = [];
+  let capturedSpawnOpts = null;
+
+  childProcess.execFileSync = (_file, _args, opts) => {
+    capturedExecOpts.push(opts);
+    return JSON.stringify({ kind: 'response', statusCode: 200, body: JSON.stringify({ status: 'ONLINE', pid: 12345 }) });
+  };
+  childProcess.spawn = (_file, _args, opts) => {
+    capturedSpawnOpts = opts;
+    const err = new Error('stubbed spawn exit');
+    err.code = 'E_STUB';
+    return { pid: 999999, unref() {} };
+  };
+
+  t.after(() => {
+    childProcess.execFileSync = origExecFileSync;
+    childProcess.spawn = origSpawn;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  // 1. probeHealthSync strips NODE_OPTIONS, loader vars, and control-plane secrets
+  const probe = probeHealthSync(4155);
+  assert.strictEqual(probe.status, 'online');
+  assert.strictEqual(capturedExecOpts.length, 1);
+  const probeEnv = capturedExecOpts[0].env;
+  assert.ok(probeEnv);
+  assert.strictEqual(Object.getPrototypeOf(probeEnv), null);
+  assert.strictEqual(probeEnv.NODE_OPTIONS, undefined);
+  assert.strictEqual(probeEnv.LD_PRELOAD, undefined);
+  assert.strictEqual(probeEnv.INTERCOM_API_TOKEN, undefined);
+  assert.strictEqual(probeEnv.DEVIN_API_KEY, undefined);
+
+  // 2. sendGracefulShutdownSync sets INTERCOM_SHUTDOWN_TOKEN while stripping NODE_OPTIONS, INTERCOM_API_TOKEN, DEVIN_API_KEY
+  const sent = sendGracefulShutdownSync(4155);
+  assert.strictEqual(sent, true);
+  assert.strictEqual(capturedExecOpts.length, 2);
+  const shutdownEnv = capturedExecOpts[1].env;
+  assert.ok(shutdownEnv);
+  assert.strictEqual(Object.getPrototypeOf(shutdownEnv), null);
+  assert.strictEqual(shutdownEnv.INTERCOM_SHUTDOWN_TOKEN, 'daemon-admin-token-xyz');
+  assert.strictEqual(shutdownEnv.NODE_OPTIONS, undefined);
+  assert.strictEqual(shutdownEnv.LD_PRELOAD, undefined);
+  assert.strictEqual(shutdownEnv.INTERCOM_API_TOKEN, undefined);
+  assert.strictEqual(shutdownEnv.DEVIN_API_KEY, undefined);
+
+  // 3. startDaemon strips NODE_OPTIONS & LD_PRELOAD while preserving daemon INTERCOM_* configuration
+  // Make probeHealthSync return offline so startDaemon proceeds to spawn and exits cleanly
+  childProcess.execFileSync = () => JSON.stringify({ kind: 'error', reason: 'ECONNREFUSED' });
+  startDaemon(4156);
+  assert.ok(capturedSpawnOpts && capturedSpawnOpts.env);
+  const daemonEnv = capturedSpawnOpts.env;
+  assert.strictEqual(Object.getPrototypeOf(daemonEnv), null);
+  assert.strictEqual(daemonEnv.NODE_OPTIONS, undefined);
+  assert.strictEqual(daemonEnv.LD_PRELOAD, undefined);
+  assert.strictEqual(daemonEnv.INTERCOM_MESH_DIR, meshDir);
+  assert.strictEqual(daemonEnv.INTERCOM_API_TOKEN, 'daemon-admin-token-xyz');
 });
