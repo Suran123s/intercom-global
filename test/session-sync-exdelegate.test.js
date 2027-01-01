@@ -135,7 +135,7 @@ describe('syncFromExdelegate & listSynchronizedSessions', () => {
     const missingDir = path.join(root, 'does-not-exist');
 
     const report = await syncFromExdelegate(missingDir, meshDir);
-    assert.deepEqual(report, { synced: 0, updated: 0, activeSessions: [] });
+    assert.deepEqual(report, { synced: 0, updated: 0, skipped: 0, unchanged: 0, errors: [], activeSessions: [] });
     assert.deepEqual(listSynchronizedSessions(meshDir), []);
   });
 
@@ -329,5 +329,180 @@ describe('syncFromExdelegate & listSynchronizedSessions', () => {
       (err) => err instanceof SecurityError
     );
     assert.deepEqual(listSynchronizedSessions(meshDir), []);
+  });
+
+  test('preserves existing completed session state when syncing a minimal untimestamped external record', async (t) => {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sync-no-clobber-');
+    const ledger = new SessionLedgerSync(meshDir);
+    const existing = ledger.recordSession({
+      sessionId: 'sess_completed_01',
+      harness: 'claude',
+      model: 'claude-opus-4',
+      agent: 'architect',
+      status: 'completed',
+      taskIds: ['task-1', 'task-2'],
+      metadata: { pr: 42, summary: 'done' },
+      createdAt: '2026-11-02T10:00:00Z',
+      updatedAt: '2026-11-02T12:00:00Z'
+    });
+
+    const exDir = path.join(root, 'exdelegate-minimal');
+    fs.mkdirSync(path.join(exDir, 'sessions'), { recursive: true });
+    fs.writeFileSync(
+      path.join(exDir, 'sessions', 'sess_completed_01.json'),
+      JSON.stringify({ sessionId: 'sess_completed_01' }),
+      'utf8'
+    );
+
+    const report = await syncFromExdelegate(exDir, meshDir);
+    assert.equal(report.synced, 0);
+    assert.equal(report.updated, 0);
+    assert.equal(report.unchanged, 1);
+    assert.equal(report.skipped, 0);
+    assert.deepEqual(report.errors, []);
+
+    const persisted = ledger.getSession('sess_completed_01');
+    assert.equal(persisted.status, 'completed');
+    assert.equal(persisted.model, 'claude-opus-4');
+    assert.deepEqual(persisted.taskIds, ['task-1', 'task-2']);
+    assert.deepEqual(persisted.metadata, { pr: 42, summary: 'done' });
+    assert.equal(persisted.updatedAt, existing.updatedAt);
+
+    // A newer partial external update merges non-destructively without replacing omitted fields with defaults
+    fs.writeFileSync(
+      path.join(exDir, 'sessions', 'sess_completed_01.json'),
+      JSON.stringify({
+        sessionId: 'sess_completed_01',
+        status: 'archived',
+        updatedAt: '2026-11-02T13:00:00Z'
+      }),
+      'utf8'
+    );
+
+    const updateReport = await syncFromExdelegate(exDir, meshDir);
+    assert.equal(updateReport.synced, 0);
+    assert.equal(updateReport.updated, 1);
+    assert.equal(updateReport.unchanged, 0);
+
+    const merged = ledger.getSession('sess_completed_01');
+    assert.equal(merged.status, 'archived');
+    assert.equal(merged.updatedAt, '2026-11-02T13:00:00Z');
+    assert.equal(merged.model, 'claude-opus-4');
+    assert.deepEqual(merged.taskIds, ['task-1', 'task-2']);
+    assert.deepEqual(merged.metadata, { pr: 42, summary: 'done' });
+  });
+
+  test('prefers fresher or timestamped source across sessions-index.json and sessions/<id>.json', async (t) => {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sync-fresher-');
+    const exDir = path.join(root, 'exdelegate-fresher');
+    const exSessionsDir = path.join(exDir, 'sessions');
+    fs.mkdirSync(exSessionsDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(exDir, 'sessions-index.json'),
+      JSON.stringify([
+        {
+          sessionId: 'sess_fresher_file',
+          status: 'active',
+          model: 'old-model',
+          updatedAt: '2026-11-02T10:00:00Z'
+        },
+        {
+          sessionId: 'sess_timestamped_file',
+          status: 'active',
+          name: 'Untimestamped Index Entry'
+        },
+        {
+          sessionId: 'sess_timestamped_index',
+          status: 'completed',
+          name: 'Timestamped Index Entry',
+          updatedAt: '2026-11-02T10:30:00Z'
+        }
+      ]),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(exSessionsDir, 'sess_fresher_file.json'),
+      JSON.stringify({
+        sessionId: 'sess_fresher_file',
+        status: 'completed',
+        model: 'new-model',
+        updatedAt: '2026-11-02T11:00:00Z'
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(exSessionsDir, 'sess_timestamped_file.json'),
+      JSON.stringify({
+        sessionId: 'sess_timestamped_file',
+        status: 'completed',
+        name: 'Timestamped File Entry',
+        updatedAt: '2026-11-02T10:45:00Z'
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(exSessionsDir, 'sess_timestamped_index.json'),
+      JSON.stringify({
+        sessionId: 'sess_timestamped_index',
+        status: 'active',
+        name: 'Untimestamped File Entry'
+      }),
+      'utf8'
+    );
+
+    const report = await syncFromExdelegate(exDir, meshDir);
+    assert.equal(report.synced, 3);
+    assert.equal(report.skipped, 0);
+
+    const ledger = new SessionLedgerSync(meshDir);
+    const fresherFile = ledger.getSession('sess_fresher_file');
+    assert.equal(fresherFile.status, 'completed');
+    assert.equal(fresherFile.model, 'new-model');
+    assert.equal(fresherFile.updatedAt, '2026-11-02T11:00:00Z');
+
+    const timestampedFile = ledger.getSession('sess_timestamped_file');
+    assert.equal(timestampedFile.status, 'completed');
+    assert.equal(timestampedFile.name, 'Timestamped File Entry');
+
+    const timestampedIndex = ledger.getSession('sess_timestamped_index');
+    assert.equal(timestampedIndex.status, 'completed');
+    assert.equal(timestampedIndex.name, 'Timestamped Index Entry');
+  });
+
+  test('isolates invalid session IDs in batch write loop and persists valid sessions', async (t) => {
+    const { root, meshDir } = withIsolatedMeshEnv(t, 'intercom-sync-batch-iso-');
+    const exDir = path.join(root, 'exdelegate-batch');
+    fs.mkdirSync(exDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(exDir, 'sessions-index.json'),
+      JSON.stringify([
+        { sessionId: 'valid_before', status: 'active', updatedAt: '2026-11-02T10:00:00Z' },
+        { sessionId: '../bad-id', status: 'active', updatedAt: '2026-11-02T10:01:00Z' },
+        { sessionId: 'CON', status: 'active', updatedAt: '2026-11-02T10:02:00Z' },
+        { sessionId: 'valid_after', status: 'completed', updatedAt: '2026-11-02T10:03:00Z' }
+      ]),
+      'utf8'
+    );
+
+    const report = await syncFromExdelegate(exDir, meshDir);
+    assert.equal(report.synced, 2);
+    assert.equal(report.updated, 0);
+    assert.equal(report.skipped, 2);
+    assert.equal(report.errors.length, 2);
+    assert.deepEqual(
+      report.errors.map((e) => e.sessionId),
+      ['../bad-id', 'CON']
+    );
+    assert.equal(report.activeSessions.length, 2);
+
+    const sessions = listSynchronizedSessions(meshDir);
+    assert.equal(sessions.length, 2);
+    assert.deepEqual(
+      sessions.map((s) => s.sessionId).sort(),
+      ['valid_after', 'valid_before']
+    );
   });
 });
