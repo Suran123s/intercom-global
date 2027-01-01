@@ -269,6 +269,7 @@ function logStructuredError(fields = {}) {
 function createErrorLogThrottler(options = {}) {
   const defaultWindowMs = 60000;
   const maxKeys = (Number.isFinite(options.maxKeys) && options.maxKeys > 0) ? Math.floor(options.maxKeys) : 500;
+  const clock = typeof options.now === 'function' ? options.now : Date.now;
   const lastLoggedAt = new Map();
 
   const resolveWindowMs = () => {
@@ -284,7 +285,7 @@ function createErrorLogThrottler(options = {}) {
 
   return {
     log(key, fields) {
-      const now = Date.now();
+      const now = clock();
       const windowMs = resolveWindowMs();
       const normalizedKey = String(key || 'default');
       const prev = lastLoggedAt.get(normalizedKey);

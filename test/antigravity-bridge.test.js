@@ -2,10 +2,12 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const {
   getAntigravityConfig,
+  resetAntigravityConfigCache,
   getDualMailboxDirs,
   routeMessageToAntigravity,
   readAntigravityInboxSync
@@ -15,6 +17,20 @@ const { SecurityError } = require('../src/core/safe-fs');
 const { withIsolatedMeshEnv } = require('./helpers/isolated-env');
 
 const PY_SDK_PATH = path.resolve(__dirname, '..', 'src', 'bridges', 'antigravity-sdk.py');
+
+async function startLoopbackHttpServer(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+  const { port } = server.address();
+  return { server, port, baseUrl: `http://127.0.0.1:${port}` };
+}
 
 function runPythonAsync(pyScript, args, options) {
   return new Promise((resolve, reject) => {
@@ -41,15 +57,196 @@ test('antigravity-bridge: getDualMailboxDirs returns user and workspace inboxes'
   assert(dirs.some(d => d.includes('antigravity')), 'Should point to antigravity inbox');
 });
 
-test('antigravity-bridge: getAntigravityConfig probes 58055 and extracts csrfToken if live', async () => {
-  const result = await getAntigravityConfig({ timeoutMs: 2000 });
-  assert(typeof result === 'object', 'Result should be an object');
-  assert('online' in result, 'Result should have online flag');
-  if (result.online) {
-    assert(result.csrfToken, 'If online, csrfToken should be extracted from window.__APP_CONFIG__');
-    assert.strictEqual(typeof result.csrfToken, 'string');
-    assert(result.config, 'Config object should be populated');
-  }
+test('antigravity-bridge: getAntigravityConfig parses window.__APP_CONFIG__, caches online response, and honors forceRefresh', async (t) => {
+  resetAntigravityConfigCache();
+  t.after(() => resetAntigravityConfigCache());
+
+  let requestCount = 0;
+  const { baseUrl } = await startLoopbackHttpServer(t, (_req, res) => {
+    requestCount++;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      `<html><script>window.__APP_CONFIG__ = {"csrfToken":"tok-${requestCount}","version":"2.0"};</script></html>`
+    );
+  });
+
+  const url = `${baseUrl}/app`;
+  const first = await getAntigravityConfig({ url, timeoutMs: 1000 });
+  assert.strictEqual(first.online, true);
+  assert.strictEqual(first.csrfToken, 'tok-1');
+  assert.deepStrictEqual(first.config, { csrfToken: 'tok-1', version: '2.0' });
+  assert.strictEqual(first.url, url);
+  assert.strictEqual(requestCount, 1);
+
+  // Second call hits online configCache without making an HTTP request
+  const cached = await getAntigravityConfig({ url, timeoutMs: 1000 });
+  assert.strictEqual(cached.online, true);
+  assert.strictEqual(cached.csrfToken, 'tok-1');
+  assert.strictEqual(requestCount, 1);
+
+  // forceRefresh bypasses cache and updates existing entry
+  const refreshed = await getAntigravityConfig({ url, timeoutMs: 1000, forceRefresh: true });
+  assert.strictEqual(refreshed.online, true);
+  assert.strictEqual(refreshed.csrfToken, 'tok-2');
+  assert.deepStrictEqual(refreshed.config, { csrfToken: 'tok-2', version: '2.0' });
+  assert.strictEqual(requestCount, 2);
+});
+
+test('antigravity-bridge: getAntigravityConfig falls back to standalone csrfToken and handles tokenless 200 HTML', async (t) => {
+  resetAntigravityConfigCache();
+  t.after(() => resetAntigravityConfigCache());
+
+  const { baseUrl } = await startLoopbackHttpServer(t, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/fallback') {
+      res.end('<html><script>window.__APP_CONFIG__ = {invalid json}; const csrfToken = "fallback-csrf-99";</script></html>');
+      return;
+    }
+    res.end('<html><body>No token here</body></html>');
+  });
+
+  const fallbackRes = await getAntigravityConfig({ url: `${baseUrl}/fallback`, timeoutMs: 1000 });
+  assert.strictEqual(fallbackRes.online, true);
+  assert.strictEqual(fallbackRes.csrfToken, 'fallback-csrf-99');
+  assert.deepStrictEqual(fallbackRes.config, { csrfToken: 'fallback-csrf-99' });
+
+  const emptyRes = await getAntigravityConfig({ url: `${baseUrl}/empty`, timeoutMs: 1000 });
+  assert.strictEqual(emptyRes.online, true);
+  assert.strictEqual(emptyRes.csrfToken, null);
+  assert.deepStrictEqual(emptyRes.config, { csrfToken: null });
+});
+
+test('antigravity-bridge: getAntigravityConfig handles non-2xx responses, offline cache hits, and forceRefresh recovery', async (t) => {
+  resetAntigravityConfigCache();
+  t.after(() => resetAntigravityConfigCache());
+
+  let requestCount = 0;
+  let statusCode = 503;
+  const { baseUrl } = await startLoopbackHttpServer(t, (_req, res) => {
+    requestCount++;
+    res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (statusCode >= 200 && statusCode < 400) {
+      res.end('<script>window.__APP_CONFIG__ = {"csrfToken":"recovered-tok"};</script>');
+    } else {
+      res.end('Service Unavailable');
+    }
+  });
+
+  const url = `${baseUrl}/status`;
+  const offlineFirst = await getAntigravityConfig({ url, timeoutMs: 1000 });
+  assert.strictEqual(offlineFirst.online, false);
+  assert.strictEqual(offlineFirst.csrfToken, null);
+  assert.strictEqual(offlineFirst.config, null);
+  assert.strictEqual(offlineFirst.error, 'HTTP 503');
+  assert.strictEqual(requestCount, 1);
+
+  // Subsequent call hits offlineCache without hitting server
+  const offlineCached = await getAntigravityConfig({ url, timeoutMs: 1000 });
+  assert.strictEqual(offlineCached.online, false);
+  assert.strictEqual(offlineCached.error, 'HTTP 503');
+  assert.strictEqual(requestCount, 1);
+
+  // Recover with forceRefresh once server returns 200
+  statusCode = 200;
+  const recovered = await getAntigravityConfig({ url, timeoutMs: 1000, forceRefresh: true });
+  assert.strictEqual(recovered.online, true);
+  assert.strictEqual(recovered.csrfToken, 'recovered-tok');
+  assert.strictEqual(requestCount, 2);
+});
+
+test('antigravity-bridge: getAntigravityConfig enforces request timeout and maxResponseBytes cap truncation', async (t) => {
+  resetAntigravityConfigCache();
+  t.after(() => resetAntigravityConfigCache());
+
+  const { baseUrl } = await startLoopbackHttpServer(t, (req, res) => {
+    if (req.url === '/slow') {
+      // Intentionally hang without ending the response so client timeout triggers
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('x'.repeat(256));
+  });
+
+  const timedOut = await getAntigravityConfig({ url: `${baseUrl}/slow`, timeoutMs: 50 });
+  assert.strictEqual(timedOut.online, false);
+  assert.strictEqual(timedOut.error, 'Connection timeout');
+
+  const truncated = await getAntigravityConfig({
+    url: `${baseUrl}/large`,
+    timeoutMs: 1000,
+    maxResponseBytes: 64
+  });
+  assert.strictEqual(truncated.online, false);
+  assert.strictEqual(truncated.error, 'Response exceeded 64 byte cap');
+});
+
+test('antigravity-bridge: getAntigravityConfig evicts oldest URL entries when maxCacheEntries is exceeded', async (t) => {
+  resetAntigravityConfigCache();
+  t.after(() => resetAntigravityConfigCache());
+
+  const hits = new Map();
+  const { baseUrl } = await startLoopbackHttpServer(t, (req, res) => {
+    hits.set(req.url, (hits.get(req.url) || 0) + 1);
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<script>window.__APP_CONFIG__ = {"csrfToken":"tok-${req.url.slice(1)}-${hits.get(req.url)}"};</script>`);
+  });
+
+  const urlA = `${baseUrl}/a`;
+  const urlB = `${baseUrl}/b`;
+  const urlC = `${baseUrl}/c`;
+
+  const resA1 = await getAntigravityConfig({ url: urlA, maxCacheEntries: 2 });
+  const resB1 = await getAntigravityConfig({ url: urlB, maxCacheEntries: 2 });
+  assert.strictEqual(resA1.csrfToken, 'tok-a-1');
+  assert.strictEqual(resB1.csrfToken, 'tok-b-1');
+  assert.strictEqual(hits.get('/a'), 1);
+  assert.strictEqual(hits.get('/b'), 1);
+
+  // Adding urlC with maxCacheEntries=2 evicts oldest entry (urlA)
+  const resC1 = await getAntigravityConfig({ url: urlC, maxCacheEntries: 2 });
+  assert.strictEqual(resC1.csrfToken, 'tok-c-1');
+  assert.strictEqual(hits.get('/c'), 1);
+
+  // urlB is still cached (hit count remains 1)
+  const resB2 = await getAntigravityConfig({ url: urlB, maxCacheEntries: 2 });
+  assert.strictEqual(resB2.csrfToken, 'tok-b-1');
+  assert.strictEqual(hits.get('/b'), 1);
+
+  // urlA was evicted and must re-fetch from server (hit count becomes 2)
+  const resA2 = await getAntigravityConfig({ url: urlA, maxCacheEntries: 2 });
+  assert.strictEqual(resA2.csrfToken, 'tok-a-2');
+  assert.strictEqual(hits.get('/a'), 2);
+});
+
+test('antigravity-bridge: getAntigravityConfig validates URL security and handles loopback HTTPS option cleanly', async (t) => {
+  resetAntigravityConfigCache();
+  const prevInsecureTls = process.env.ANTIGRAVITY_ALLOW_INSECURE_TLS;
+  t.after(() => {
+    resetAntigravityConfigCache();
+    if (prevInsecureTls === undefined) delete process.env.ANTIGRAVITY_ALLOW_INSECURE_TLS;
+    else process.env.ANTIGRAVITY_ALLOW_INSECURE_TLS = prevInsecureTls;
+  });
+
+  await assert.rejects(() => getAntigravityConfig({ url: 'not-a-valid-url' }), SecurityError);
+  await assert.rejects(() => getAntigravityConfig({ url: 'ftp://127.0.0.1:8080/' }), SecurityError);
+  await assert.rejects(() => getAntigravityConfig({ url: 'http://example.com/' }), SecurityError);
+
+  // Obtain an unused ephemeral loopback port (bound then immediately closed) to exercise HTTPS + ECONNREFUSED path without probing any fixed port
+  const probeServer = http.createServer();
+  await new Promise((resolve) => probeServer.listen(0, '127.0.0.1', resolve));
+  const unusedPort = probeServer.address().port;
+  await new Promise((resolve) => probeServer.close(resolve));
+
+  process.env.ANTIGRAVITY_ALLOW_INSECURE_TLS = '1';
+  const offlineHttps = await getAntigravityConfig({
+    url: `https://127.0.0.1:${unusedPort}/`,
+    timeoutMs: 500
+  });
+  assert.strictEqual(offlineHttps.online, false);
+  assert.strictEqual(offlineHttps.csrfToken, null);
+  assert.strictEqual(typeof offlineHttps.error, 'string');
+  assert.ok(offlineHttps.error.length > 0);
 });
 
 test('antigravity-bridge: routeMessageToAntigravity delivers to dual mailboxes', async (t) => {
